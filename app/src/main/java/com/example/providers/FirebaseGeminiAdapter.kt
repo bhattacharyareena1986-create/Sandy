@@ -1,0 +1,261 @@
+package com.example.providers
+
+import android.util.Log
+import com.example.models.HostingProvider
+import com.example.thinking.NativeThinkingAdapter
+import com.google.firebase.Firebase
+import com.google.firebase.ai.GenerativeModel
+import com.google.firebase.ai.ai
+import com.google.firebase.ai.type.Content
+import com.google.firebase.ai.type.QuotaExceededException
+import com.google.firebase.ai.type.RequestTimeoutException
+import com.google.firebase.ai.type.ServerException
+import com.google.firebase.ai.type.ThinkingLevel
+import com.google.firebase.ai.type.content
+import com.google.firebase.ai.type.generationConfig
+import com.google.firebase.ai.type.thinkingConfig
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.withTimeout
+import java.util.concurrent.ConcurrentHashMap
+
+private const val TAG = "FirebaseGeminiAdapter"
+
+/**
+ * Native Firebase AI Logic adapter for Google Gemini free-tier models.
+ * Secured via Firebase App Check (no API key embedded in APK).
+ */
+class FirebaseGeminiAdapter : AIProviderAdapter {
+
+    override val hostingProvider: HostingProvider = HostingProvider.FIREBASE_AI_LOGIC
+
+    private val modelCache = ConcurrentHashMap<String, GenerativeModel>()
+
+    override fun isConfigured(): Boolean = true
+
+    private fun defaultThinkingLevelFor(modelId: String): ThinkingLevel = when (modelId) {
+        "gemini-3.5-flash-lite" -> ThinkingLevel.MINIMAL
+        // gemini-4-hydrogen and gemini-3.8-flash reject MINIMAL with HTTP 400; use LOW.
+        else -> ThinkingLevel.LOW
+    }
+
+    private fun thinkingLevelLabel(level: ThinkingLevel): String = when (level) {
+        ThinkingLevel.MINIMAL -> "MINIMAL"
+        ThinkingLevel.LOW -> "LOW"
+        ThinkingLevel.MEDIUM -> "MEDIUM"
+        ThinkingLevel.HIGH -> "HIGH"
+        else -> level.toString()
+    }
+
+    private fun getOrCreateModel(
+        modelId: String,
+        systemInstruction: String?,
+        thinkingLevel: ThinkingLevel = defaultThinkingLevelFor(modelId)
+    ): GenerativeModel {
+        val cacheKey = "$modelId::${thinkingLevelLabel(thinkingLevel)}::${systemInstruction.orEmpty().hashCode()}"
+        return modelCache.getOrPut(cacheKey) {
+            Firebase.ai.generativeModel(
+                modelName = modelId,
+                generationConfig = generationConfig {
+                    thinkingConfig = thinkingConfig {
+                        this.thinkingLevel = thinkingLevel
+                    }
+                },
+                systemInstruction = systemInstruction?.takeIf { it.isNotBlank() }?.let { sys ->
+                    content { text(sys) }
+                }
+            )
+        }
+    }
+
+    override suspend fun testConnection(): ConnectionTestResult {
+        val start = System.currentTimeMillis()
+        return try {
+            val testModel = getOrCreateModel("gemini-3.5-flash-lite", null, ThinkingLevel.MINIMAL)
+            val response = withTimeout(15_000L) {
+                testModel.generateContent("Respond with OK.")
+            }
+            val latency = System.currentTimeMillis() - start
+            val text = response.text.orEmpty().trim()
+            if (text.isNotEmpty()) {
+                ConnectionTestResult(
+                    success = true,
+                    message = "Connected via Firebase AI Logic + App Check (${latency}ms).",
+                    latencyMs = latency,
+                    quotaNote = QUOTA_UNAVAILABLE_MSG
+                )
+            } else {
+                ConnectionTestResult(
+                    success = false,
+                    message = "Firebase AI Logic returned an empty response.",
+                    latencyMs = latency
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val latency = System.currentTimeMillis() - start
+            Log.e(TAG, "Firebase Gemini connection test failed", e)
+            val mapped = mapException(e)
+            ConnectionTestResult(
+                success = false,
+                message = mapped.message,
+                latencyMs = latency
+            )
+        }
+    }
+
+    override fun streamChat(request: ProviderRequest): Flow<ProviderStreamEvent> = flow {
+        val start = System.currentTimeMillis()
+        val reasoningCfg = NativeThinkingAdapter.resolveForModel(
+            model = request.model,
+            thinkingMode = request.thinkingMode,
+            powerStop = request.powerStop
+        )
+        val resolvedThinkingLevel = reasoningCfg.firebaseThinkingLevel
+            ?: defaultThinkingLevelFor(request.model.officialModelId)
+        try {
+            val result = withTimeout(request.timeoutMs) {
+                val model = getOrCreateModel(
+                    modelId = request.model.officialModelId,
+                    systemInstruction = request.systemInstruction,
+                    thinkingLevel = resolvedThinkingLevel
+                )
+                val fullBuffer = StringBuilder()
+
+                val streamFlow = if (request.imageBitmap != null) {
+                    val promptContent = content {
+                        image(request.imageBitmap)
+                        text(request.prompt)
+                    }
+                    model.generateContentStream(promptContent)
+                } else if (request.history.isNotEmpty()) {
+                    val geminiHistory: List<Content> = request.history.takeLast(12).map { turn ->
+                        val mappedRole = if (turn.role == "user") "user" else "model"
+                        content(mappedRole) { text(turn.text) }
+                    }
+                    val chat = model.startChat(history = geminiHistory)
+                    chat.sendMessageStream(request.prompt)
+                } else {
+                    model.generateContentStream(request.prompt)
+                }
+
+                streamFlow.collect { chunk ->
+                    val delta = chunk.text
+                    if (!delta.isNullOrEmpty()) {
+                        fullBuffer.append(delta)
+                        emit(ProviderStreamEvent.TextDelta(delta))
+                    }
+                }
+
+                val finalText = fullBuffer.toString()
+                if (finalText.isBlank()) {
+                    throw ProviderException(
+                        httpCode = null,
+                        isTransient = true,
+                        message = "Gemini returned an empty response."
+                    )
+                }
+                ProviderCompletionResult(
+                    text = finalText,
+                    promptTokens = null,
+                    completionTokens = null,
+                    quotaNote = QUOTA_UNAVAILABLE_MSG,
+                    latencyMs = System.currentTimeMillis() - start,
+                    appliedReasoningConfig = reasoningCfg.appliedModeLabel,
+                    serverReturnedModelId = request.model.officialModelId
+                )
+            }
+            emit(ProviderStreamEvent.Completed(result))
+        } catch (e: TimeoutCancellationException) {
+            throw ProviderException(
+                httpCode = 504,
+                isTransient = true,
+                message = "Gemini request timed out after ${request.timeoutMs}ms.",
+                cause = e
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: ProviderException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Firebase Gemini streamChat failed", e)
+            throw mapException(e)
+        }
+    }
+
+    override suspend fun generateChat(request: ProviderRequest): ProviderCompletionResult {
+        var completion: ProviderCompletionResult? = null
+        streamChat(request).collect { event ->
+            if (event is ProviderStreamEvent.Completed) {
+                completion = event.result
+            }
+        }
+        return completion ?: throw ProviderException(
+            httpCode = null,
+            isTransient = true,
+            message = "Gemini completed without output."
+        )
+    }
+
+    override suspend fun fetchModelCatalog(): Result<List<RemoteModelDescriptor>> {
+        // Firebase AI Logic client SDK does not expose a dynamic /models REST catalog endpoint;
+        // models are maintained via official Firebase AI Logic documentation & registry checks.
+        return Result.success(
+            listOf(
+                RemoteModelDescriptor("gemini-4-hydrogen", 0.0, 0.0, 1_048_576),
+                RemoteModelDescriptor("gemini-3.5-flash-lite", 0.0, 0.0, 1_048_576),
+                RemoteModelDescriptor("gemini-3.8-flash", 0.0, 0.0, 1_048_576)
+            )
+        )
+    }
+
+    private fun mapException(e: Exception): ProviderException {
+        val msg = e.message.orEmpty()
+        val lower = msg.lowercase()
+        return when {
+            e is TimeoutCancellationException || e is RequestTimeoutException -> ProviderException(
+                httpCode = 504,
+                isTransient = true,
+                message = "Gemini request timed out. Please try again.",
+                cause = e
+            )
+            e is QuotaExceededException || "429" in lower || "quota" in lower || "resource_exhausted" in lower ->
+                ProviderException(
+                    httpCode = 429,
+                    isRateLimit = true,
+                    isTransient = true,
+                    message = "Gemini free-tier rate limit reached (HTTP 429). Wait briefly or use another free provider.",
+                    cause = e
+                )
+            "app check" in lower || "403" in lower -> ProviderException(
+                httpCode = 403,
+                isAuthFailure = true,
+                isTransient = false,
+                message = "Firebase App Check attestation error (HTTP 403): ${msg.ifBlank { "Verify App Check registration." }}",
+                cause = e
+            )
+            e is ServerException && ("503" in lower || "504" in lower || "unavailable" in lower || "overloaded" in lower) ->
+                ProviderException(
+                    httpCode = 503,
+                    isTransient = true,
+                    message = "Gemini service temporarily busy (503). Failing over.",
+                    cause = e
+                )
+            "400" in lower -> ProviderException(
+                httpCode = 400,
+                isTransient = false,
+                message = "Invalid request sent to Gemini (HTTP 400): $msg",
+                cause = e
+            )
+            else -> ProviderException(
+                httpCode = 500,
+                isTransient = true,
+                message = msg.ifBlank { "Firebase Gemini request failed." },
+                cause = e
+            )
+        }
+    }
+}

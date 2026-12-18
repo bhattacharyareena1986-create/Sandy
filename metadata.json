@@ -1,0 +1,6 @@
+{
+  "name": "Super Mixed Multi Model",
+  "description": "Unified free-tier multi-provider AI orchestration engine for Android with intelligent routing, multi-model synthesis, and strict zero-cost enforcement.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,288 @@
+package com.example.di
+
+import android.content.Context
+import com.example.R
+import com.example.audit.APIRequestInspector
+import com.example.audit.CapabilityExecutionVerifier
+import com.example.audit.ModelCapabilityManager
+import com.example.audit.ModelPowerAuditEngine
+import com.example.benchmark.ModelBenchmarkEngine
+import com.example.benchmark.ModelPerformanceEvaluator
+import com.example.database.SuperMixedDatabase
+import com.example.database.UsageRecordEntity
+import com.example.fusion.ApiKeyVaultRouter
+import com.example.fusion.ContextManagementEngine
+import com.example.fusion.CostGovernanceManager
+import com.example.fusion.ToolExecutionEngine
+import com.example.models.HostingProvider
+import com.example.orchestration.EnsembleCoordinator
+import com.example.orchestration.IntelligentRouter
+import com.example.orchestration.ModelRegistry
+import com.example.orchestration.ModelUpdateManager
+import com.example.orchestration.QuotaManager
+import com.example.orchestration.SuperMixedEngine
+import com.example.providers.AIProviderAdapter
+import com.example.providers.AnthropicClaudeAdapter
+import com.example.providers.FirebaseGeminiAdapter
+import com.example.providers.GeminiPlatformAdapter
+import com.example.providers.OpenAiCompatibleAdapter
+import com.example.providers.OpenAiResponsesAdapter
+import com.example.providers.ProviderDiscoveryService
+import com.example.providers.ProviderManager
+import com.example.quota.DeferredModelExecutionQueue
+import com.example.quota.ModelCooldownRegistry
+import com.example.quota.QuotaRecoveryManager
+import com.example.quota.QuotaRecoveryRuntimeBridge
+import com.example.quota.WorkManagerQuotaResetScheduler
+import com.example.repositories.AppPreferencesRepository
+import com.example.repositories.ConversationRepository
+import com.example.repositories.FirestoreSyncRepository
+import com.example.research.GitHubImportService
+import com.example.research.GoogleDriveImportService
+import com.example.research.SuperMixedResearchEngine
+import com.example.security.GoogleAuthManager
+import com.example.security.OwnerAuthManager
+import com.example.security.SecureCredentialStore
+import com.example.workspace.ProjectVersionManager
+import com.example.workspace.ProjectWorkspaceManager
+import com.google.firebase.firestore.FirebaseFirestore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+
+/**
+ * Manual dependency injection container wiring all V3 engines, stores, Cloud Vault,
+ * Carbon Fusion Cost Governance, Context Engine, Tool Engine, and commercial/free adapters.
+ */
+class AppContainer(context: Context) {
+    private val appContext = context.applicationContext
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    val database: SuperMixedDatabase by lazy { SuperMixedDatabase.getInstance(appContext) }
+    val preferencesRepository: AppPreferencesRepository by lazy {
+        AppPreferencesRepository(appContext)
+    }
+    val firestore: FirebaseFirestore by lazy {
+        FirebaseFirestore.getInstance(appContext.getString(R.string.firestore_database_id))
+    }
+    val firestoreSyncRepository: FirestoreSyncRepository by lazy {
+        FirestoreSyncRepository(
+            db = firestore,
+            conversationDao = database.conversationDao(),
+            projectVersionDao = database.projectVersionDao(),
+            preferencesRepository = preferencesRepository
+        )
+    }
+    val googleAuthManager: GoogleAuthManager by lazy {
+        GoogleAuthManager(appContext)
+    }
+    val conversationRepository: ConversationRepository by lazy {
+        ConversationRepository(database.conversationDao(), firestoreSyncRepository)
+    }
+
+    val credentialStore: SecureCredentialStore by lazy { SecureCredentialStore(appContext) }
+    val ownerAuthManager: OwnerAuthManager by lazy { OwnerAuthManager(credentialStore) }
+    val costGovernanceManager: CostGovernanceManager by lazy {
+        CostGovernanceManager(
+            prefs = appContext.getSharedPreferences("carbon_fusion_cost_governance", Context.MODE_PRIVATE)
+        )
+    }
+    val contextEngine: ContextManagementEngine by lazy { ContextManagementEngine() }
+    val toolExecutionEngine: ToolExecutionEngine by lazy { ToolExecutionEngine() }
+
+    val modelRegistry: ModelRegistry by lazy { ModelRegistry() }
+    val modelUpdateManager: ModelUpdateManager by lazy { ModelUpdateManager(modelRegistry) }
+    val requestInspector: APIRequestInspector by lazy { APIRequestInspector() }
+    val capabilityManager: ModelCapabilityManager by lazy { ModelCapabilityManager(modelRegistry) }
+    val performanceEvaluator: ModelPerformanceEvaluator by lazy {
+        ModelPerformanceEvaluator(modelRegistry, capabilityManager)
+    }
+    val researchEngine: SuperMixedResearchEngine by lazy { SuperMixedResearchEngine() }
+    val gitHubImportService: GitHubImportService by lazy { GitHubImportService() }
+    val googleDriveImportService: GoogleDriveImportService by lazy { GoogleDriveImportService() }
+    val modelCooldownRegistry: ModelCooldownRegistry by lazy { ModelCooldownRegistry() }
+
+    val quotaManager: QuotaManager by lazy {
+        QuotaManager(
+            usageSink = { event ->
+                database.usageDao().insertRecord(
+                    UsageRecordEntity(
+                        providerId = event.providerId,
+                        modelId = event.modelId,
+                        taskCategory = event.taskCategory,
+                        success = event.success,
+                        httpStatus = event.httpStatus,
+                        latencyMs = event.latencyMs,
+                        promptTokens = event.promptTokens,
+                        completionTokens = event.completionTokens,
+                        timestamp = event.timestamp
+                    )
+                )
+            }
+        )
+    }
+
+    private val adapters: Map<HostingProvider, AIProviderAdapter> by lazy {
+        mapOf(
+            HostingProvider.FIREBASE_AI_LOGIC to FirebaseGeminiAdapter(),
+            HostingProvider.OPENROUTER_FREE to OpenAiCompatibleAdapter(
+                hostingProvider = HostingProvider.OPENROUTER_FREE,
+                apiKeyProvider = { credentialStore.getApiKey(HostingProvider.OPENROUTER_FREE) }
+            ),
+            HostingProvider.NVIDIA_NIM to OpenAiCompatibleAdapter(
+                hostingProvider = HostingProvider.NVIDIA_NIM,
+                apiKeyProvider = { credentialStore.getApiKey(HostingProvider.NVIDIA_NIM) }
+            ),
+            HostingProvider.GROQ to OpenAiCompatibleAdapter(
+                hostingProvider = HostingProvider.GROQ,
+                apiKeyProvider = { credentialStore.getApiKey(HostingProvider.GROQ) }
+            ),
+            HostingProvider.MISTRAL_DIRECT to OpenAiCompatibleAdapter(
+                hostingProvider = HostingProvider.MISTRAL_DIRECT,
+                apiKeyProvider = { credentialStore.getApiKey(HostingProvider.MISTRAL_DIRECT) }
+            ),
+            HostingProvider.CEREBRAS to OpenAiCompatibleAdapter(
+                hostingProvider = HostingProvider.CEREBRAS,
+                apiKeyProvider = { credentialStore.getApiKey(HostingProvider.CEREBRAS) }
+            ),
+            HostingProvider.GITHUB_MODELS to OpenAiCompatibleAdapter(
+                hostingProvider = HostingProvider.GITHUB_MODELS,
+                apiKeyProvider = { credentialStore.getApiKey(HostingProvider.GITHUB_MODELS) }
+            ),
+            HostingProvider.OPENAI_DIRECT to OpenAiResponsesAdapter(
+                apiKeyProvider = { credentialStore.getApiKey(HostingProvider.OPENAI_DIRECT) }
+            ),
+            HostingProvider.ANTHROPIC_DIRECT to AnthropicClaudeAdapter(
+                apiKeyProvider = { credentialStore.getApiKey(HostingProvider.ANTHROPIC_DIRECT) }
+            ),
+            HostingProvider.GEMINI_PLATFORM_DIRECT to GeminiPlatformAdapter(
+                apiKeyProvider = { credentialStore.getPaidGeminiKey() }
+            )
+        )
+    }
+
+    val providerManager: ProviderManager by lazy {
+        ProviderManager(
+            adapters = adapters,
+            modelRegistry = modelRegistry,
+            quotaManager = quotaManager,
+            modelUpdateManager = modelUpdateManager
+        )
+    }
+
+    val discoveryService: ProviderDiscoveryService by lazy {
+        ProviderDiscoveryService(providerManager, modelRegistry, modelUpdateManager)
+    }
+
+    val deferredQueue: DeferredModelExecutionQueue by lazy {
+        DeferredModelExecutionQueue(database.deferredTaskDao())
+    }
+
+    val quotaRecoveryManager: QuotaRecoveryManager by lazy {
+        QuotaRecoveryManager(
+            modelRegistry = modelRegistry,
+            quotaManager = quotaManager,
+            deferredQueue = deferredQueue,
+            scheduler = WorkManagerQuotaResetScheduler(appContext)
+        )
+    }
+
+    val capabilityVerifier: CapabilityExecutionVerifier by lazy {
+        CapabilityExecutionVerifier(
+            providerManager = providerManager,
+            capabilityManager = capabilityManager,
+            requestInspector = requestInspector
+        )
+    }
+
+    val powerAuditEngine: ModelPowerAuditEngine by lazy {
+        ModelPowerAuditEngine(modelRegistry, capabilityVerifier)
+    }
+
+    val benchmarkEngine: ModelBenchmarkEngine by lazy {
+        ModelBenchmarkEngine(
+            modelRegistry = modelRegistry,
+            providerManager = providerManager,
+            evaluator = performanceEvaluator,
+            capabilityManager = capabilityManager,
+            requestInspector = requestInspector
+        )
+    }
+
+    val projectVersionManager: ProjectVersionManager by lazy {
+        ProjectVersionManager(
+            dao = database.projectVersionDao(),
+            onVersionSaved = { version -> firestoreSyncRepository.pushProjectVersion(version) }
+        )
+    }
+
+    val workspaceManager: ProjectWorkspaceManager by lazy {
+        ProjectWorkspaceManager(projectVersionManager)
+    }
+
+    val router: IntelligentRouter by lazy {
+        IntelligentRouter(
+            modelRegistry = modelRegistry,
+            modelCooldownRegistry = modelCooldownRegistry
+        )
+    }
+    val coordinator: EnsembleCoordinator by lazy {
+        EnsembleCoordinator(
+            providerManager = providerManager,
+            modelRegistry = modelRegistry,
+            quotaManager = quotaManager,
+            researchEngine = researchEngine,
+            requestInspector = requestInspector,
+            quotaRecoveryManager = quotaRecoveryManager,
+            modelCooldownRegistry = modelCooldownRegistry,
+            costGovernanceManager = costGovernanceManager,
+            contextEngine = contextEngine
+        )
+    }
+
+    val apiKeyVaultRouter: ApiKeyVaultRouter by lazy {
+        ApiKeyVaultRouter(
+            modelRegistry = modelRegistry,
+            credentialStore = credentialStore,
+            quotaManager = quotaManager,
+            cooldownRegistry = modelCooldownRegistry
+        )
+    }
+
+    val superMixedEngine: SuperMixedEngine by lazy {
+        SuperMixedEngine(
+            modelRegistry = modelRegistry,
+            router = router,
+            coordinator = coordinator,
+            providerManager = providerManager,
+            quotaManager = quotaManager,
+            apiKeyVaultRouter = apiKeyVaultRouter,
+            costGovernanceManager = costGovernanceManager,
+            contextEngine = contextEngine
+        )
+    }
+
+    init {
+        providerManager.refreshConfigurationStates()
+        QuotaRecoveryRuntimeBridge.providerManager = providerManager
+        QuotaRecoveryRuntimeBridge.quotaRecoveryManager = quotaRecoveryManager
+        quotaRecoveryManager.recomputeUnifiedAvailability(providerManager.getConfiguredProviders())
+        powerAuditEngine.refreshStaticSnapshot()
+        ioScope.launch {
+            deferredQueue.refreshFromStorage()
+            val rows = database.usageDao().getAggregatedUsageByProvider()
+            rows.forEach { row ->
+                quotaManager.seedPersistedCounts(
+                    providerId = row.providerId,
+                    total = row.totalRequests,
+                    successes = row.successfulRequests,
+                    failures = row.failedRequests,
+                    rateLimits = row.rateLimitErrors,
+                    avgLatencyMs = row.avgLatencyMs.toLong(),
+                    totalTokens = row.totalTokens
+                )
+            }
+        }
+    }
+}

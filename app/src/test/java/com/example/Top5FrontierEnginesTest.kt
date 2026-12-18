@@ -1,0 +1,494 @@
+package com.example
+
+import android.content.Context
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
+import androidx.room.Room
+import androidx.test.core.app.ApplicationProvider
+import com.example.data.models.PipelineEvent
+import com.example.data.models.PowerStop
+import com.example.data.models.TargetFramework
+import com.example.data.models.ThinkingMode
+import com.example.database.SuperMixedDatabase
+import com.example.fusion.ApiKeyVaultRouter
+import com.example.fusion.Astra63Blueprints
+import com.example.fusion.Astra63Engine
+import com.example.fusion.AstraRequestPayload
+import com.example.fusion.Carbon4Blueprints
+import com.example.fusion.EngineControlOverrides
+import com.example.fusion.EngineTierMode
+import com.example.fusion.FableApiRequestPayload
+import com.example.fusion.FrontierEngineCatalog
+import com.example.fusion.FrontierEngineId
+import com.example.fusion.MultiEngineGuard
+import com.example.fusion.Neon4Engine
+import com.example.fusion.NeonRequestPayload
+import com.example.fusion.Opus55Engine
+import com.example.fusion.OpusRequestPayload
+import com.example.fusion.ThinkingBlockEntry
+import com.example.models.HostingProvider
+import com.example.models.ModelAvailabilityStatus
+import com.example.orchestration.EnsembleCoordinator
+import com.example.orchestration.IntelligentRouter
+import com.example.orchestration.ModelRegistry
+import com.example.orchestration.ModelUpdateManager
+import com.example.orchestration.QuotaManager
+import com.example.orchestration.SuperMixedEngine
+import com.example.providers.AIProviderAdapter
+import com.example.providers.OpenAiCompatibleAdapter
+import com.example.providers.ProviderManager
+import com.example.quota.ModelCooldownRegistry
+import com.example.repositories.AppPreferencesRepository
+import com.example.repositories.ConversationRepository
+import com.example.security.KeyCipher
+import com.example.security.OwnerAuthManager
+import com.example.security.SecureCredentialStore
+import com.example.ui.screens.ChatScreen
+import com.example.ui.screens.SettingsScreen
+import com.example.ui.state.ChatViewModel
+import com.example.ui.state.SettingsViewModel
+import com.example.ui.theme.SuperMixedTheme
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.runBlocking
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [33], qualifiers = "w411dp-h891dp")
+class Top5FrontierEnginesTest {
+
+    @get:Rule
+    val composeRule = createComposeRule()
+
+    private lateinit var context: Context
+    private lateinit var database: SuperMixedDatabase
+    private lateinit var server: MockWebServer
+
+    private class PlainCipher : KeyCipher {
+        override fun encrypt(plaintext: String): String = "enc:$plaintext"
+        override fun decrypt(ciphertext: String): String? =
+            if (ciphertext.startsWith("enc:")) ciphertext.removePrefix("enc:") else null
+    }
+
+    @Before
+    fun setUp() {
+        context = ApplicationProvider.getApplicationContext()
+        database = Room.inMemoryDatabaseBuilder(context, SuperMixedDatabase::class.java)
+            .allowMainThreadQueries()
+            .build()
+        server = MockWebServer().apply { start() }
+    }
+
+    @After
+    fun tearDown() {
+        database.close()
+        server.shutdown()
+    }
+
+    @Test
+    fun `top 5 ranking order and model dropdown cleanliness`() {
+        val top5 = FrontierEngineCatalog.topFiveEngines
+        assertEquals(5, top5.size)
+        assertEquals(
+            listOf(
+                FrontierEngineId.CARBON_4,
+                FrontierEngineId.FABLE_5_2,
+                FrontierEngineId.NEON_4,
+                FrontierEngineId.ASTRA_6_3,
+                FrontierEngineId.OPUS_5_5
+            ),
+            top5.map { it.id }
+        )
+        assertEquals(listOf(1, 2, 3, 4, 5), top5.map { it.rank })
+        assertTrue(top5.first().isDefault)
+        assertEquals("gemini-4-carbon", top5[0].canonicalModelId)
+        assertEquals("claude-fable-5-2", top5[1].canonicalModelId)
+        assertEquals("gemini-4-neon", top5[2].canonicalModelId)
+        assertEquals("gpt-6.3-astra", top5[3].canonicalModelId)
+        assertEquals("claude-opus-5-5", top5[4].canonicalModelId)
+
+        val registry = ModelRegistry()
+        val quota = QuotaManager()
+        val providerManager = ProviderManager(emptyMap(), registry, quota, ModelUpdateManager(registry))
+        val router = IntelligentRouter(registry)
+        val engine = SuperMixedEngine(
+            modelRegistry = registry,
+            router = router,
+            coordinator = EnsembleCoordinator(providerManager, registry, quota),
+            providerManager = providerManager,
+            quotaManager = quota
+        )
+        val viewModel = ChatViewModel(
+            engine = engine,
+            conversationRepository = ConversationRepository(database.conversationDao()),
+            preferencesRepository = AppPreferencesRepository(context),
+            providerManager = providerManager
+        )
+
+        composeRule.setContent {
+            SuperMixedTheme(darkTheme = true) {
+                ChatScreen(viewModel = viewModel, onOpenSettings = {})
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("model_selector_pill").performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("model_option_carbon_4_compound").assertIsDisplayed()
+        composeRule.onNodeWithText("#1 Carbon 4").assertIsDisplayed()
+        composeRule.onNodeWithTag("model_option_fable_5_2_compound").assertIsDisplayed()
+        composeRule.onNodeWithText("#2 Fable 5.2").assertIsDisplayed()
+        composeRule.onNodeWithTag("model_option_neon_4_compound").assertIsDisplayed()
+        composeRule.onNodeWithText("#3 Gemini 4 Neon").assertIsDisplayed()
+        composeRule.onNodeWithTag("model_option_astra_6_3_compound").assertIsDisplayed()
+        composeRule.onNodeWithText("#4 GPT-6.3 Astra").assertIsDisplayed()
+        composeRule.onNodeWithTag("model_option_opus_5_5_compound").assertIsDisplayed()
+        composeRule.onNodeWithText("#5 Claude Opus 5.5").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("model_option_super_mixed").assertIsDisplayed()
+        composeRule.onNode(
+            hasText("SUPER MIXED MULTI MODEL") and hasAnyAncestor(hasTestTag("model_option_super_mixed")),
+            useUnmergedTree = true
+        ).assertIsDisplayed()
+        composeRule.onNodeWithTag("carbon_fusion_status_badge", useUnmergedTree = true).assertIsDisplayed()
+
+        // Strictly zero paid clutter tags
+        composeRule.onNodeWithText("Paid API Only", substring = true).assertDoesNotExist()
+        composeRule.onNodeWithText("· Paid", substring = true).assertDoesNotExist()
+    }
+
+    @Test
+    fun `astra payload sanitizer blocks pro ultrafast and omits reasoning effort when persistent mode active`() {
+        val unsafeStandard = AstraRequestPayload(
+            input = "Design an adaptive physics loop",
+            reasoningEffort = "xhigh",
+            reasoningMode = "pro",
+            serviceTier = "ultrafast",
+            persistentMode = false
+        )
+        val safeStandard = MultiEngineGuard.sanitizeAstraPayload(unsafeStandard)
+        assertNull(safeStandard.reasoningMode)
+        assertEquals("fast", safeStandard.serviceTier)
+        assertEquals("xhigh", safeStandard.reasoningEffort)
+        assertFalse(safeStandard.background)
+
+        val unsafePersistent = AstraRequestPayload(
+            input = "Refactor full multi-module Gradle build",
+            reasoningEffort = "high",
+            reasoningMode = "pro",
+            serviceTier = "ultrafast",
+            persistentMode = true
+        )
+        val safePersistent = MultiEngineGuard.sanitizeAstraPayload(unsafePersistent)
+        assertNull(safePersistent.reasoningEffort)
+        assertNull(safePersistent.reasoningMode)
+        assertEquals("fast", safePersistent.serviceTier)
+        assertTrue(safePersistent.background)
+        assertEquals("24h", safePersistent.experimentalPersistentDeadline)
+        assertTrue(safePersistent.includeClockTool)
+
+        val json = Astra63Engine.toResponsesApiJson(unsafePersistent)
+        assertEquals("gpt-6.3-astra", json.getString("model"))
+        assertEquals("fast", json.getString("service_tier"))
+        assertTrue(json.getBoolean("background"))
+        val reasoningObj = json.getJSONObject("reasoning")
+        assertFalse(reasoningObj.has("effort"))
+        assertFalse(reasoningObj.has("mode"))
+        assertEquals("24h", reasoningObj.getJSONObject("experimental").getJSONObject("persistent").getString("deadline"))
+        assertEquals("clock", json.getJSONArray("tools").getJSONObject(0).getString("type"))
+    }
+
+    @Test
+    fun `neon payload sanitizer upgrades minimal level omits sampling and cache fields and preserves continuation`() {
+        val unsafeNeon = NeonRequestPayload(
+            input = "Analyze 500k token codebase",
+            thinkingLevel = "minimal",
+            temperature = 0.7,
+            topP = 0.95,
+            topK = 40,
+            cachedContent = "cachedContents/explicit_forbidden",
+            previousInteractionId = "int_prev_987",
+            thoughtSignatures = listOf("sig_a", "sig_b", "sig_a"),
+            expectedOutputTokens = 70_000,
+            timeoutMs = 30_000L
+        )
+        val safeNeon = MultiEngineGuard.sanitizeNeonPayload(unsafeNeon)
+        assertEquals("medium", safeNeon.thinkingLevel)
+        assertNull(safeNeon.temperature)
+        assertNull(safeNeon.topP)
+        assertNull(safeNeon.topK)
+        assertNull(safeNeon.cachedContent)
+        assertEquals("int_prev_987", safeNeon.previousInteractionId)
+        assertEquals(listOf("sig_a", "sig_b"), safeNeon.thoughtSignatures)
+        assertTrue(safeNeon.background)
+        assertTrue(safeNeon.timeoutMs >= Neon4Engine.MIN_CLIENT_TIMEOUT_MS)
+
+        val json = Neon4Engine.toInteractionsApiJson(unsafeNeon)
+        assertEquals("gemini-4-neon", json.getString("model"))
+        assertEquals("medium", json.getJSONObject("generation_config").getString("thinking_level"))
+        assertFalse(json.has("temperature"))
+        assertFalse(json.has("top_p"))
+        assertFalse(json.has("top_k"))
+        assertFalse(json.has("cachedContent"))
+        assertEquals("int_prev_987", json.getString("previous_interaction_id"))
+        assertTrue(json.getBoolean("background"))
+        assertEquals(2, json.getJSONArray("thought_signatures").length())
+    }
+
+    @Test
+    fun `opus 55 payload sanitizer enforces adaptive thinking auto tool choice strips foreign blocks and fable guard omits sampling`() {
+        val unsafeOpus = OpusRequestPayload(
+            prompt = "Refactor orchestration pipeline",
+            effort = "max",
+            thinkingType = "disabled",
+            toolChoiceType = "any",
+            maxTokens = 4_096,
+            carriedThinkingBlocks = listOf(
+                ThinkingBlockEntry("claude-fable-5-2", "sig_foreign", "foreign thought"),
+                ThinkingBlockEntry("claude-opus-5-5", "sig_native", "native opus thought"),
+                ThinkingBlockEntry("gpt-6.3-astra", "sig_astra", "foreign astra thought")
+            )
+        )
+        val safeOpus = MultiEngineGuard.sanitizeOpusPayload(unsafeOpus)
+        assertEquals("claude-opus-5-5", safeOpus.model)
+        assertEquals("adaptive", safeOpus.thinkingType)
+        assertEquals("auto", safeOpus.toolChoiceType)
+        assertEquals(64_000, safeOpus.maxTokens)
+        assertEquals(1, safeOpus.carriedThinkingBlocks.size)
+        assertEquals("claude-opus-5-5", safeOpus.carriedThinkingBlocks.first().sourceModelId)
+
+        val opusJson = Opus55Engine.toMessagesApiJson(unsafeOpus)
+        assertEquals("adaptive", opusJson.getJSONObject("thinking").getString("type"))
+        assertEquals("auto", opusJson.getJSONObject("tool_choice").getString("type"))
+        assertEquals("max", opusJson.getJSONObject("output_config").getString("effort"))
+
+        val unsafeFable = FableApiRequestPayload(
+            prompt = "Solve graph problem",
+            effort = "xhigh",
+            temperature = 0.5,
+            topP = 0.9,
+            topK = 20,
+            toolChoiceType = "tool"
+        )
+        val safeFable = MultiEngineGuard.sanitizeFablePayload(unsafeFable)
+        assertNull(safeFable.temperature)
+        assertNull(safeFable.topP)
+        assertNull(safeFable.topK)
+        assertEquals("adaptive", safeFable.thinkingType)
+        assertEquals("auto", safeFable.toolChoiceType)
+        val fableJson = MultiEngineGuard.toFableMessagesJson(unsafeFable)
+        assertFalse(fableJson.has("temperature"))
+        assertFalse(fableJson.has("top_p"))
+        assertFalse(fableJson.has("top_k"))
+    }
+
+    @Test
+    fun `rate limit 429 self healing cooldown isolates failed model selects healthy failover and auto recovers`() {
+        val registry = ModelRegistry()
+        val cooldowns = ModelCooldownRegistry()
+        registry.updateProviderAvailability(HostingProvider.GROQ, ModelAvailabilityStatus.FREE_API_AVAILABLE)
+        registry.updateProviderAvailability(HostingProvider.OPENROUTER_FREE, ModelAvailabilityStatus.FREE_API_AVAILABLE)
+        val router = ApiKeyVaultRouter(registry, cooldownRegistry = cooldowns)
+
+        val configured = setOf(
+            HostingProvider.FIREBASE_AI_LOGIC,
+            HostingProvider.GROQ,
+            HostingProvider.OPENROUTER_FREE
+        )
+        val failedModel = registry.getModelById("groq_openai_gpt_oss_120b")!!
+        val startMs = 10_000_000L
+
+        router.recordRateLimitCooldown(
+            failedModel = failedModel,
+            retryAfterSeconds = 45L,
+            errorMessage = "HTTP 429 Too Many Requests",
+            nowEpochMs = startMs
+        )
+
+        assertFalse(router.isModelHealthy(failedModel, configured, startMs + 5_000L))
+        val failover = router.selectNextHealthyFailover(
+            excludedModelId = failedModel.internalId,
+            configuredProviders = configured,
+            nowEpochMs = startMs + 5_000L
+        )
+        assertNotNull(failover)
+        assertTrue(failover!!.internalId != failedModel.internalId)
+
+        // Automatically recovers cleanly after cooldown window expires
+        assertTrue(router.isModelHealthy(failedModel, configured, startMs + 46_000L))
+    }
+
+    @Test
+    fun `free to paid auto upgrade computes honest tier status and settings portal notice renders cleanly`() {
+        val prefs = context.getSharedPreferences("top5_frontier_secrets", Context.MODE_PRIVATE)
+        prefs.edit().clear().commit()
+        val credentialStore = SecureCredentialStore(prefs, PlainCipher())
+        val registry = ModelRegistry()
+        val quota = QuotaManager()
+        val cooldowns = ModelCooldownRegistry()
+        val vaultRouter = ApiKeyVaultRouter(registry, credentialStore, quota, cooldowns)
+        val configuredFree = setOf(HostingProvider.FIREBASE_AI_LOGIC, HostingProvider.GROQ)
+
+        // Initial default: strictly Free Pool
+        val initialStatus = vaultRouter.computeRuntimeStatus(configuredFree)
+        assertEquals(EngineTierMode.FREE_POOL, initialStatus.activeTier)
+        assertFalse(initialStatus.engines.fable52LiveApi)
+        assertFalse(initialStatus.engines.astra63LiveApi)
+        assertFalse(initialStatus.engines.neon4LiveApi)
+        assertFalse(initialStatus.engines.carbon4LiveApi)
+        assertFalse(initialStatus.engines.opus55LiveApi)
+        assertTrue(initialStatus.carbon4Ready)
+
+        // Save user-supplied official keys via Android Keystore abstraction (never hardcoded secrets)
+        credentialStore.saveApiKey(HostingProvider.OPENAI_DIRECT, "test-openai-placeholder-value")
+        credentialStore.savePaidGeminiKey("test-gemini-billing-placeholder")
+
+        val hybridStatus = vaultRouter.computeRuntimeStatus(configuredFree)
+        assertEquals(EngineTierMode.HYBRID, hybridStatus.activeTier)
+        assertTrue(hybridStatus.engines.astra63LiveApi)
+        assertTrue(hybridStatus.engines.neon4LiveApi)
+        assertTrue(hybridStatus.engines.carbon4LiveApi)
+        assertFalse(hybridStatus.engines.fable52LiveApi)
+
+        val paidOnlyStatus = vaultRouter.computeRuntimeStatus(emptySet())
+        assertEquals(EngineTierMode.PAID_FRONTIER, paidOnlyStatus.activeTier)
+
+        // Render SettingsScreen and verify official-portal security notice & zero Paid clutter tags
+        val providerManager = ProviderManager(emptyMap(), registry, quota, ModelUpdateManager(registry))
+        val settingsViewModel = SettingsViewModel(
+            credentialStore = credentialStore,
+            ownerAuthManager = OwnerAuthManager(credentialStore),
+            providerManager = providerManager,
+            modelRegistry = registry,
+            quotaManager = quota,
+            preferencesRepository = AppPreferencesRepository(context),
+            conversationRepository = ConversationRepository(database.conversationDao()),
+            usageDao = database.usageDao()
+        )
+        composeRule.setContent {
+            SuperMixedTheme(darkTheme = true) {
+                SettingsScreen(viewModel = settingsViewModel, onNavigateBack = {})
+            }
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("official_portal_security_notice"))
+        composeRule.onNodeWithTag("official_portal_security_notice").assertIsDisplayed()
+        composeRule.onNodeWithText("Paid API Only", substring = true).assertDoesNotExist()
+        composeRule.onNodeWithText("· Paid", substring = true).assertDoesNotExist()
+    }
+
+    @Test
+    fun `blueprint popover toggles modules executes astra route and scales directives across power stops`() = runBlocking {
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setHeader("Content-Type", "text/event-stream")
+                .setBody("data: {\"choices\":[{\"delta\":{\"content\":\"Astra architectural response complete.\"}}]}\n\ndata: [DONE]\n\n")
+        )
+
+        val registry = ModelRegistry()
+        val quota = QuotaManager()
+        val cooldowns = ModelCooldownRegistry()
+        val adapters: Map<HostingProvider, AIProviderAdapter> = mapOf(
+            HostingProvider.GROQ to OpenAiCompatibleAdapter(
+                HostingProvider.GROQ, { "test_free_key" }, server.url("/").toString()
+            )
+        )
+        val providerManager = ProviderManager(adapters, registry, quota, ModelUpdateManager(registry))
+        providerManager.refreshConfigurationStates()
+        val router = IntelligentRouter(registry, cooldowns)
+        val vaultRouter = ApiKeyVaultRouter(registry, null, quota, cooldowns)
+        val engine = SuperMixedEngine(
+            modelRegistry = registry,
+            router = router,
+            coordinator = EnsembleCoordinator(providerManager, registry, quota),
+            providerManager = providerManager,
+            quotaManager = quota,
+            apiKeyVaultRouter = vaultRouter
+        )
+
+        // All Top 5 engine IDs are recognized as compound engines by IntelligentRouter
+        FrontierEngineCatalog.topFiveEngines.forEach { desc ->
+            assertTrue(router.isCompoundEngine(desc.id))
+        }
+
+        // Directives respect module toggles and PowerStop scaling
+        val directive = Astra63Engine.buildCognitiveDirective(
+            powerStop = PowerStop.MAXIMUM_POWER,
+            tier = EngineTierMode.FREE_POOL,
+            overrides = EngineControlOverrides(
+                astraPersistentMode = true,
+                useMaxEffortCeiling = true,
+                disabledModuleIds = setOf(Astra63Blueprints.MODULE_PROGRESS_COMMENTARY)
+            )
+        )
+        assertTrue(directive.contains("effort=max"))
+        assertTrue(directive.contains("persistent=true"))
+        assertFalse(directive.contains("60s-Style Progress Commentary"))
+        assertTrue(Carbon4Blueprints.stageSummaryForPowerStop(PowerStop.MAXIMUM_POWER).contains("Stage 1 Web Ground"))
+
+        // Execute GPT-6.3 Astra end-to-end against MockWebServer
+        val events = engine.processPrompt(
+            prompt = "Architect a resilient telemetry ring buffer",
+            history = emptyList(),
+            collaborationEnabled = false,
+            thinkingMode = ThinkingMode.NORMAL,
+            powerStop = PowerStop.DEFAULT,
+            targetFramework = TargetFramework.WEB_APP_GAME,
+            selectedModelId = FrontierEngineId.ASTRA_6_3,
+            engineOverrides = EngineControlOverrides(astraPersistentMode = true)
+        ).toList()
+
+        val stageClassifier = events.filterIsInstance<PipelineEvent.StageStarted>().first { it.stage == "CLASSIFIER" }
+        assertTrue(stageClassifier.message.contains("GPT-6.3 Astra"))
+        val completed = events.filterIsInstance<PipelineEvent.Completed>().single()
+        assertTrue(completed.finalAnswerMarkdown.contains("Astra architectural response complete"))
+
+        // Verify Blueprints Popover renders cleanly in Compose UI and toggles Astra Persistent Mode
+        val viewModel = ChatViewModel(
+            engine = engine,
+            conversationRepository = ConversationRepository(database.conversationDao()),
+            preferencesRepository = AppPreferencesRepository(context),
+            providerManager = providerManager
+        )
+        viewModel.selectModelOrUnifiedEngine(FrontierEngineId.ASTRA_6_3)
+
+        composeRule.setContent {
+            SuperMixedTheme(darkTheme = true) {
+                ChatScreen(viewModel = viewModel, onOpenSettings = {})
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("engine_blueprints_button").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("engine_blueprints_dialog").assertIsDisplayed()
+        composeRule.onNodeWithText("#4 GPT-6.3 Astra Blueprints").assertIsDisplayed()
+        composeRule.onNodeWithTag("astra_persistent_mode_switch").performClick()
+        composeRule.waitForIdle()
+        assertTrue(viewModel.uiState.value.engineOverrides.astraPersistentMode)
+        composeRule.onNodeWithTag("engine_blueprints_close_button").performClick()
+        composeRule.waitForIdle()
+    }
+}

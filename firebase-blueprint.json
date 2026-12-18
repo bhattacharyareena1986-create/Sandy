@@ -1,0 +1,282 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated user's profile and synced workspace preferences stored at /users/{userId}.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User's chosen display name from Step 2 onboarding."
+        },
+        "email": {
+          "type": "string",
+          "description": "Authenticated Google email address."
+        },
+        "themeMode": {
+          "type": "string",
+          "description": "Preferred UI theme mode (DARK, LIGHT, SYSTEM)."
+        },
+        "preferredLanguage": {
+          "type": "string",
+          "description": "Preferred response language."
+        },
+        "selectedEngineId": {
+          "type": "string",
+          "description": "Selected model or unified Super Mixed engine ID."
+        },
+        "defaultThinkingMode": {
+          "type": "string",
+          "description": "Default thinking mode (STANDARD, CRITICAL, SUPER_EXTREME)."
+        },
+        "defaultPowerStop": {
+          "type": "string",
+          "description": "Default thinking power slider stop."
+        },
+        "targetFramework": {
+          "type": "string",
+          "description": "Default generated project target framework."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "userId",
+        "displayName",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CloudConversation": {
+      "title": "CloudConversation",
+      "description": "Persistent conversation thread metadata stored under /users/{userId}/conversations/{conversationId}.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "title": {
+          "type": "string",
+          "description": "Conversation title."
+        },
+        "lastMessagePreview": {
+          "type": "string",
+          "description": "Short preview snippet of the latest message."
+        },
+        "messageCount": {
+          "type": "integer",
+          "description": "Total number of messages in this conversation."
+        },
+        "updatedAtEpochMs": {
+          "type": "integer",
+          "description": "Client epoch timestamp in milliseconds for deterministic ordering."
+        },
+        "createdAtEpochMs": {
+          "type": "integer",
+          "description": "Client epoch timestamp in milliseconds when conversation started."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "userId",
+        "title",
+        "lastMessagePreview",
+        "messageCount",
+        "updatedAtEpochMs",
+        "createdAtEpochMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CloudMessage": {
+      "title": "CloudMessage",
+      "description": "Individual chat message stored under /users/{userId}/conversations/{conversationId}/messages/{messageId}.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "conversationId": {
+          "type": "string",
+          "description": "Parent conversation ID."
+        },
+        "role": {
+          "type": "string",
+          "enum": [
+            "user",
+            "assistant"
+          ],
+          "description": "Message sender role."
+        },
+        "content": {
+          "type": "string",
+          "description": "Full markdown/text content of the message."
+        },
+        "timestampEpochMs": {
+          "type": "integer",
+          "description": "Message timestamp in epoch milliseconds."
+        },
+        "taskCategory": {
+          "type": "string",
+          "description": "Optional classified task category."
+        },
+        "routingSummary": {
+          "type": "string",
+          "description": "Optional routing and latency metadata summary."
+        },
+        "latencyMs": {
+          "type": "integer",
+          "description": "Optional total latency in milliseconds."
+        },
+        "errorFlag": {
+          "type": "boolean",
+          "description": "Whether this message represents an error output."
+        },
+        "thinkingMode": {
+          "type": "string",
+          "description": "Optional applied thinking mode label."
+        },
+        "ensembleMode": {
+          "type": "string",
+          "description": "Optional applied ensemble mode label."
+        },
+        "tracesJson": {
+          "type": "string",
+          "description": "Optional JSON-serialized provider call traces."
+        },
+        "artifactsJson": {
+          "type": "string",
+          "description": "Optional JSON-serialized generated artifact files."
+        },
+        "previewHtml": {
+          "type": "string",
+          "description": "Optional generated HTML preview payload."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "userId",
+        "conversationId",
+        "role",
+        "content",
+        "timestampEpochMs",
+        "errorFlag",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CloudProjectVersion": {
+      "title": "CloudProjectVersion",
+      "description": "Generated code snapshot version stored under /users/{userId}/versions/{versionId}.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "conversationId": {
+          "type": "string",
+          "description": "Associated conversation ID."
+        },
+        "versionNumber": {
+          "type": "integer",
+          "description": "Sequential version number within the conversation."
+        },
+        "summary": {
+          "type": "string",
+          "description": "Short summary of this snapshot."
+        },
+        "filesJson": {
+          "type": "string",
+          "description": "JSON-serialized project artifact files."
+        },
+        "previewHtml": {
+          "type": "string",
+          "description": "Optional live preview HTML for this version."
+        },
+        "createdAtEpochMs": {
+          "type": "integer",
+          "description": "Client epoch timestamp in milliseconds."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "userId",
+        "conversationId",
+        "versionNumber",
+        "summary",
+        "filesJson",
+        "createdAtEpochMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserProfile"
+      },
+      "description": "Per-user profile and workspace preferences vault."
+    },
+    "/users/{userId}/conversations/{conversationId}": {
+      "schema": {
+        "$ref": "#/entities/CloudConversation"
+      },
+      "description": "User-owned conversation threads synced across reinstalls."
+    },
+    "/users/{userId}/conversations/{conversationId}/messages/{messageId}": {
+      "schema": {
+        "$ref": "#/entities/CloudMessage"
+      },
+      "description": "Messages belonging to a user's conversation thread."
+    },
+    "/users/{userId}/versions/{versionId}": {
+      "schema": {
+        "$ref": "#/entities/CloudProjectVersion"
+      },
+      "description": "Code workspace snapshots belonging to the authenticated user."
+    }
+  }
+}

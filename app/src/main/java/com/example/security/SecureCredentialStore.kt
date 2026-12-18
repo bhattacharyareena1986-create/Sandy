@@ -1,0 +1,237 @@
+package com.example.security
+
+import android.content.Context
+import android.content.SharedPreferences
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import com.example.BuildConfig
+import com.example.models.HostingProvider
+import java.nio.ByteBuffer
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+interface KeyCipher {
+    fun encrypt(plaintext: String): String
+    fun decrypt(ciphertext: String): String?
+}
+
+/**
+ * Hardware-backed Android Keystore AES-256-GCM cipher for local secret encryption.
+ */
+class AndroidKeystoreCipher(
+    private val keyAlias: String = "super_mixed_secret_master_key_v1"
+) : KeyCipher {
+
+    private fun getOrCreateKey(): SecretKey {
+        val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        val existing = keyStore.getKey(keyAlias, null) as? SecretKey
+        if (existing != null) return existing
+
+        val keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        val spec = KeyGenParameterSpec.Builder(
+            keyAlias,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .build()
+        keyGen.init(spec)
+        return keyGen.generateKey()
+    }
+
+    override fun encrypt(plaintext: String): String {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+        val iv = cipher.iv
+        val encrypted = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
+        val buffer = ByteBuffer.allocate(4 + iv.size + encrypted.size)
+        buffer.putInt(iv.size)
+        buffer.put(iv)
+        buffer.put(encrypted)
+        return Base64.encodeToString(buffer.array(), Base64.NO_WRAP)
+    }
+
+    override fun decrypt(ciphertext: String): String? = runCatching {
+        val raw = Base64.decode(ciphertext, Base64.NO_WRAP)
+        val buffer = ByteBuffer.wrap(raw)
+        val ivLen = buffer.int
+        if (ivLen !in 12..32 || ivLen > buffer.remaining()) return null
+        val iv = ByteArray(ivLen)
+        buffer.get(iv)
+        val encrypted = ByteArray(buffer.remaining())
+        buffer.get(encrypted)
+
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(128, iv))
+        String(cipher.doFinal(encrypted), Charsets.UTF_8)
+    }.getOrNull()
+}
+
+/**
+ * Stores user-supplied provider API keys and owner auth material encrypted at rest.
+ * Never logs or exposes secrets outside adapter headers.
+ */
+class SecureCredentialStore(
+    private val prefs: SharedPreferences,
+    private val cipher: KeyCipher = AndroidKeystoreCipher()
+) {
+    constructor(context: Context) : this(
+        prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
+        cipher = AndroidKeystoreCipher()
+    )
+
+    fun saveApiKey(provider: HostingProvider, rawKey: String) {
+        val trimmed = rawKey.trim()
+        if (trimmed.isEmpty()) {
+            clearApiKey(provider)
+            return
+        }
+        val encrypted = cipher.encrypt(trimmed)
+        prefs.edit().putString(keyPref(provider), encrypted).apply()
+    }
+
+    fun getApiKey(provider: HostingProvider): String? {
+        val stored = prefs.getString(keyPref(provider), null)
+        val decrypted = stored?.let { cipher.decrypt(it) }?.takeIf { it.isNotBlank() }
+        if (decrypted != null) return decrypted
+        return buildConfigFallbackKey(provider)
+    }
+
+    private fun buildConfigFallbackKey(provider: HostingProvider): String? {
+        val candidate = when (provider) {
+            HostingProvider.OPENROUTER_FREE -> BuildConfig.OPENROUTER_API_KEY
+            HostingProvider.NVIDIA_NIM -> BuildConfig.NVIDIA_API_KEY
+            HostingProvider.GROQ -> BuildConfig.GROQ_API_KEY
+            else -> ""
+        }.trim()
+        return candidate.takeIf {
+            it.isNotEmpty() &&
+                !it.endsWith("_DEFAULT_VALUE") &&
+                !it.equals("null", ignoreCase = true)
+        }
+    }
+
+    fun validateKeyPrefix(provider: HostingProvider, key: String): Pair<Boolean, String> {
+        val trimmed = key.trim()
+        if (trimmed.isEmpty()) return true to ""
+        return when (provider) {
+            HostingProvider.OPENROUTER_FREE -> {
+                val ok = trimmed.startsWith("sk-or-")
+                ok to if (ok) "" else "Wrong key format detected — expected sk-or-..."
+            }
+            HostingProvider.NVIDIA_NIM -> {
+                val ok = trimmed.startsWith("nvapi-")
+                ok to if (ok) "" else "Wrong key format detected — expected nvapi-..."
+            }
+            HostingProvider.GROQ -> {
+                val ok = trimmed.startsWith("gsk_")
+                ok to if (ok) "" else "Wrong key format detected — expected gsk_..."
+            }
+            HostingProvider.FIREBASE_AI_LOGIC -> {
+                val ok = trimmed.startsWith("AIza") || trimmed.length > 10
+                ok to if (ok) "" else "Wrong key format detected — expected AIza..."
+            }
+            else -> true to ""
+        }
+    }
+
+    fun hasApiKey(provider: HostingProvider): Boolean = !getApiKey(provider).isNullOrBlank()
+
+    fun clearApiKey(provider: HostingProvider) {
+        prefs.edit().remove(keyPref(provider)).apply()
+    }
+
+    fun clearAllProviderKeys() {
+        val editor = prefs.edit()
+        HostingProvider.entries.forEach { editor.remove(keyPref(it)) }
+        editor.remove(PAID_GEMINI_KEY)
+        editor.remove(GITHUB_TOKEN_KEY)
+        editor.remove(GOOGLE_DRIVE_TOKEN_KEY)
+        editor.apply()
+    }
+
+    fun savePaidGeminiKey(rawKey: String) {
+        val trimmed = rawKey.trim()
+        if (trimmed.isEmpty()) {
+            clearPaidGeminiKey()
+            return
+        }
+        prefs.edit().putString(PAID_GEMINI_KEY, cipher.encrypt(trimmed)).apply()
+    }
+
+    fun getPaidGeminiKey(): String? {
+        val stored = prefs.getString(PAID_GEMINI_KEY, null) ?: return null
+        return cipher.decrypt(stored)?.takeIf { it.isNotBlank() }
+    }
+
+    fun hasPaidGeminiBillingKey(): Boolean = !getPaidGeminiKey().isNullOrBlank()
+
+    fun clearPaidGeminiKey() {
+        prefs.edit().remove(PAID_GEMINI_KEY).apply()
+    }
+
+    fun saveGitHubToken(rawToken: String) {
+        val trimmed = rawToken.trim()
+        if (trimmed.isEmpty()) {
+            clearGitHubToken()
+            return
+        }
+        prefs.edit().putString(GITHUB_TOKEN_KEY, cipher.encrypt(trimmed)).apply()
+    }
+
+    fun getGitHubToken(): String? {
+        val stored = prefs.getString(GITHUB_TOKEN_KEY, null) ?: return null
+        return cipher.decrypt(stored)?.takeIf { it.isNotBlank() }
+    }
+
+    fun clearGitHubToken() {
+        prefs.edit().remove(GITHUB_TOKEN_KEY).apply()
+    }
+
+    fun saveGoogleDriveToken(rawToken: String) {
+        val trimmed = rawToken.trim()
+        if (trimmed.isEmpty()) {
+            clearGoogleDriveToken()
+            return
+        }
+        prefs.edit().putString(GOOGLE_DRIVE_TOKEN_KEY, cipher.encrypt(trimmed)).apply()
+    }
+
+    fun getGoogleDriveToken(): String? {
+        val stored = prefs.getString(GOOGLE_DRIVE_TOKEN_KEY, null) ?: return null
+        return cipher.decrypt(stored)?.takeIf { it.isNotBlank() }
+    }
+
+    fun clearGoogleDriveToken() {
+        prefs.edit().remove(GOOGLE_DRIVE_TOKEN_KEY).apply()
+    }
+
+    fun saveOwnerVerifier(encodedVerifier: String) {
+        val encrypted = cipher.encrypt(encodedVerifier)
+        prefs.edit().putString(OWNER_VERIFIER_KEY, encrypted).apply()
+    }
+
+    fun getOwnerVerifier(): String? {
+        val stored = prefs.getString(OWNER_VERIFIER_KEY, null) ?: return null
+        return cipher.decrypt(stored)
+    }
+
+    fun clearOwnerVerifier() {
+        prefs.edit().remove(OWNER_VERIFIER_KEY).apply()
+    }
+
+    private fun keyPref(provider: HostingProvider): String = "enc_api_key_${provider.id}"
+
+    companion object {
+        private const val PREFS_NAME = "super_mixed_keystore_secrets"
+        private const val OWNER_VERIFIER_KEY = "enc_owner_auth_verifier"
+        private const val PAID_GEMINI_KEY = "enc_paid_gemini_billing_key"
+        private const val GITHUB_TOKEN_KEY = "enc_github_pat_token"
+        private const val GOOGLE_DRIVE_TOKEN_KEY = "enc_google_drive_oauth_token"
+    }
+}

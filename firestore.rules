@@ -1,0 +1,212 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global deny-all safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Shared security primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // Domain validation helpers
+    function isValidUserProfile(data, userId) {
+      return data.userId == userId &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+             (!('email' in data) || (data.email is string && data.email.size() <= 160)) &&
+             (!('themeMode' in data) || (data.themeMode is string && data.themeMode.size() <= 32)) &&
+             (!('preferredLanguage' in data) || (data.preferredLanguage is string && data.preferredLanguage.size() <= 64)) &&
+             (!('selectedEngineId' in data) || (data.selectedEngineId is string && data.selectedEngineId.size() <= 128)) &&
+             (!('defaultThinkingMode' in data) || (data.defaultThinkingMode is string && data.defaultThinkingMode.size() <= 32)) &&
+             (!('defaultPowerStop' in data) || (data.defaultPowerStop is string && data.defaultPowerStop.size() <= 32)) &&
+             (!('targetFramework' in data) || (data.targetFramework is string && data.targetFramework.size() <= 32)) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidConversation(data, userId) {
+      return data.userId == userId &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
+             data.lastMessagePreview is string && data.lastMessagePreview.size() <= 300 &&
+             data.messageCount is int && data.messageCount >= 0 && data.messageCount <= 100000 &&
+             data.createdAtEpochMs is int && data.createdAtEpochMs >= 0 &&
+             data.updatedAtEpochMs is int && data.updatedAtEpochMs >= 0 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidMessage(data, userId, conversationId) {
+      return data.userId == userId &&
+             data.conversationId == conversationId &&
+             data.role is string && (data.role == 'user' || data.role == 'assistant') &&
+             data.content is string && data.content.size() <= 350000 &&
+             data.timestampEpochMs is int && data.timestampEpochMs >= 0 &&
+             data.errorFlag is bool &&
+             (!('taskCategory' in data) || (data.taskCategory is string && data.taskCategory.size() <= 128)) &&
+             (!('routingSummary' in data) || (data.routingSummary is string && data.routingSummary.size() <= 500)) &&
+             (!('latencyMs' in data) || (data.latencyMs is int && data.latencyMs >= 0)) &&
+             (!('thinkingMode' in data) || (data.thinkingMode is string && data.thinkingMode.size() <= 64)) &&
+             (!('ensembleMode' in data) || (data.ensembleMode is string && data.ensembleMode.size() <= 128)) &&
+             (!('tracesJson' in data) || (data.tracesJson is string && data.tracesJson.size() <= 150000)) &&
+             (!('artifactsJson' in data) || (data.artifactsJson is string && data.artifactsJson.size() <= 350000)) &&
+             (!('previewHtml' in data) || (data.previewHtml is string && data.previewHtml.size() <= 350000)) &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidProjectVersion(data, userId) {
+      return data.userId == userId &&
+             isValidId(data.conversationId) &&
+             data.versionNumber is int && data.versionNumber >= 1 && data.versionNumber <= 100000 &&
+             data.summary is string && data.summary.size() <= 200 &&
+             data.filesJson is string && data.filesJson.size() <= 400000 &&
+             (!('previewHtml' in data) || (data.previewHtml is string && data.previewHtml.size() <= 400000)) &&
+             data.createdAtEpochMs is int && data.createdAtEpochMs >= 0 &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    // 1. User Profile & Synced Preferences (/users/{userId})
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false; // Never list all users; PII isolation
+
+      allow create: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       incoming().keys().hasAll(['userId', 'displayName', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly([
+                         'userId', 'displayName', 'email', 'themeMode', 'preferredLanguage',
+                         'selectedEngineId', 'defaultThinkingMode', 'defaultPowerStop',
+                         'targetFramework', 'createdAt', 'updatedAt'
+                       ]) &&
+                       isValidUserProfile(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       isValidUserProfile(incoming(), userId) &&
+                       incoming().diff(existing()).affectedKeys().hasOnly([
+                         'displayName', 'email', 'themeMode', 'preferredLanguage',
+                         'selectedEngineId', 'defaultThinkingMode', 'defaultPowerStop',
+                         'targetFramework', 'updatedAt'
+                       ]);
+
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      // 2. Conversations (/users/{userId}/conversations/{conversationId})
+      match /conversations/{conversationId} {
+        allow get: if isOwner(userId) && isValidId(conversationId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(conversationId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'title', 'lastMessagePreview', 'messageCount',
+                           'createdAtEpochMs', 'updatedAtEpochMs', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'title', 'lastMessagePreview', 'messageCount',
+                           'createdAtEpochMs', 'updatedAtEpochMs', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidConversation(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(conversationId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().createdAtEpochMs == existing().createdAtEpochMs &&
+                         isValidConversation(incoming(), userId) &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'title', 'lastMessagePreview', 'messageCount', 'updatedAtEpochMs', 'updatedAt'
+                         ]);
+
+        allow delete: if isOwner(userId) && isValidId(conversationId);
+
+        // 3. Messages (/users/{userId}/conversations/{conversationId}/messages/{messageId})
+        match /messages/{messageId} {
+          allow get: if isOwner(userId) && isValidId(conversationId) && isValidId(messageId);
+          allow list: if isOwner(userId) && isValidId(conversationId);
+
+          allow create: if isOwner(userId) &&
+                           isValidId(conversationId) &&
+                           isValidId(messageId) &&
+                           incoming().keys().hasAll([
+                             'userId', 'conversationId', 'role', 'content',
+                             'timestampEpochMs', 'errorFlag', 'createdAt', 'updatedAt'
+                           ]) &&
+                           incoming().keys().hasOnly([
+                             'userId', 'conversationId', 'role', 'content', 'timestampEpochMs',
+                             'taskCategory', 'routingSummary', 'latencyMs', 'errorFlag',
+                             'thinkingMode', 'ensembleMode', 'tracesJson', 'artifactsJson',
+                             'previewHtml', 'createdAt', 'updatedAt'
+                           ]) &&
+                           isValidMessage(incoming(), userId, conversationId);
+
+          allow update: if isOwner(userId) &&
+                           isValidId(conversationId) &&
+                           isValidId(messageId) &&
+                           incoming().userId == existing().userId &&
+                           incoming().conversationId == existing().conversationId &&
+                           incoming().createdAt == existing().createdAt &&
+                           isValidMessage(incoming(), userId, conversationId) &&
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'content', 'taskCategory', 'routingSummary', 'latencyMs', 'errorFlag',
+                             'thinkingMode', 'ensembleMode', 'tracesJson', 'artifactsJson',
+                             'previewHtml', 'updatedAt'
+                           ]);
+
+          allow delete: if isOwner(userId) && isValidId(conversationId) && isValidId(messageId);
+        }
+      }
+
+      // 4. Project Versions (/users/{userId}/versions/{versionId})
+      match /versions/{versionId} {
+        allow get: if isOwner(userId) && isValidId(versionId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(versionId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'conversationId', 'versionNumber', 'summary',
+                           'filesJson', 'createdAtEpochMs', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'conversationId', 'versionNumber', 'summary',
+                           'filesJson', 'previewHtml', 'createdAtEpochMs', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidProjectVersion(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(versionId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().conversationId == existing().conversationId &&
+                         incoming().createdAt == existing().createdAt &&
+                         isValidProjectVersion(incoming(), userId) &&
+                         incoming().diff(existing()).affectedKeys().hasOnly([
+                           'versionNumber', 'summary', 'filesJson', 'previewHtml', 'updatedAt'
+                         ]);
+
+        allow delete: if isOwner(userId) && isValidId(versionId);
+      }
+    }
+  }
+}

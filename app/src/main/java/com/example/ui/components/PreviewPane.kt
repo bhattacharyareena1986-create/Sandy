@@ -1,0 +1,776 @@
+package com.example.ui.components
+
+import android.annotation.SuppressLint
+import android.webkit.ConsoleMessage
+import android.webkit.JavascriptInterface
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.outlined.AutoFixHigh
+import androidx.compose.material.icons.outlined.Code
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.Fullscreen
+import androidx.compose.material.icons.outlined.FullscreenExit
+import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.Preview
+import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.example.data.models.PowerStop
+import com.example.data.models.TargetFramework
+import com.example.ui.theme.JetBrainsMonoFontFamily
+import com.example.ui.theme.SuperMixedDesign
+import com.example.ui.theme.rememberReducedMotion
+import com.example.ui.theme.tactilePressScale
+import com.example.workspace.FrameworkTemplateRegistry
+import com.example.workspace.ProjectWorkspaceState
+
+import androidx.compose.runtime.LaunchedEffect
+
+enum class PreviewSubTab(val label: String) {
+    LIVE("Live Preview"),
+    CODE("Code"),
+    VERSIONS("Versions & Console")
+}
+
+private class PreviewJsErrorBridge(
+    private val onError: (String) -> Unit
+) {
+    @JavascriptInterface
+    fun onRuntimeError(message: String?) {
+        if (!message.isNullOrBlank()) {
+            onError(message)
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun PreviewPane(
+    workspaceState: ProjectWorkspaceState,
+    onSelectFile: (String) -> Unit,
+    onRefresh: () -> Unit,
+    onReportConsoleError: (String) -> Unit,
+    onClearConsoleErrors: () -> Unit,
+    onAutoFixError: () -> Unit,
+    onRollbackVersion: (String) -> Unit,
+    requestedSubTab: PreviewSubTab? = null,
+    onBackToChat: (() -> Unit)? = null,
+    activePowerStop: PowerStop? = null,
+    modifier: Modifier = Modifier
+) {
+    val tokens = SuperMixedDesign.tokens
+    val reducedMotion = rememberReducedMotion()
+    var selectedTab by remember { mutableStateOf(requestedSubTab ?: PreviewSubTab.LIVE) }
+    var isFullscreen by remember { mutableStateOf(false) }
+
+    LaunchedEffect(requestedSubTab) {
+        if (requestedSubTab != null) {
+            selectedTab = requestedSubTab
+        }
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(tokens.colors.primaryBackground)
+            .testTag("preview_pane")
+    ) {
+        // Preview Header Bar
+        Surface(
+            color = tokens.colors.surfaceBackground,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        if (onBackToChat != null) {
+                            IconButton(
+                                onClick = onBackToChat,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .tactilePressScale()
+                                    .testTag("preview_back_to_chat_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                    contentDescription = "Return to Chat",
+                                    tint = tokens.colors.primaryText
+                                )
+                            }
+                        }
+                        Icon(
+                            imageVector = Icons.Outlined.Preview,
+                            contentDescription = null,
+                            tint = tokens.colors.primaryAccent,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "PREVIEW WORKSPACE",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            color = tokens.colors.primaryText
+                        )
+                        if (workspaceState.activeVersionNumber > 0) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                shape = RoundedCornerShape(999.dp)
+                            ) {
+                                Text(
+                                    text = "v${workspaceState.activeVersionNumber}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = onRefresh,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .tactilePressScale()
+                                .testTag("preview_refresh_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Refresh,
+                                contentDescription = "Refresh preview",
+                                tint = tokens.colors.primaryAccent
+                            )
+                        }
+                        IconButton(
+                            onClick = { isFullscreen = true },
+                            enabled = workspaceState.previewHtml != null || workspaceState.files.isNotEmpty(),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .tactilePressScale(enabled = workspaceState.previewHtml != null || workspaceState.files.isNotEmpty())
+                                .testTag("preview_fullscreen_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Fullscreen,
+                                contentDescription = "Fullscreen preview"
+                            )
+                        }
+                    }
+                }
+
+                // Sub-tabs + Target Framework + MAX workflow indicator
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    PreviewSubTab.entries.forEach { tab ->
+                        FilterChip(
+                            selected = selectedTab == tab,
+                            onClick = { selectedTab = tab },
+                            label = { Text(tab.label, style = MaterialTheme.typography.labelMedium) },
+                            modifier = Modifier.testTag("preview_subtab_${tab.name.lowercase()}")
+                        )
+                    }
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier.testTag("preview_framework_badge")
+                    ) {
+                        Text(
+                            text = workspaceState.targetFramework.label,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
+                    if (activePowerStop == PowerStop.MAXIMUM_POWER || activePowerStop == PowerStop.ULTIMATE_MAX_POWER) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.tertiaryContainer,
+                            shape = RoundedCornerShape(999.dp),
+                            modifier = Modifier.testTag("preview_max_badge")
+                        ) {
+                            Text(
+                                text = "MAX",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
+
+                workspaceState.codeValidation?.let { valRes ->
+                    Surface(
+                        color = if (valRes.isValid) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.errorContainer,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = valRes.summary,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (valRes.isValid) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.error,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+
+                workspaceState.missingBuildPrerequisite?.let { prereq ->
+                    val hint = if (workspaceState.targetFramework == TargetFramework.ANDROID && workspaceState.files.isNotEmpty()) {
+                        FrameworkTemplateRegistry.getBlueprint(TargetFramework.ANDROID).buildAndRunCommandHint
+                    } else null
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("preview_prerequisite_banner")
+                    ) {
+                        Text(
+                            text = hint?.let { "$prereq $it" } ?: prereq,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        HorizontalDivider(color = tokens.colors.divider)
+
+        val combinedErrors = remember(workspaceState.runtimeConsoleErrors, workspaceState.codeValidation) {
+            (workspaceState.runtimeConsoleErrors + workspaceState.codeValidation?.errors.orEmpty()).distinct()
+        }
+        if (combinedErrors.isNotEmpty()) {
+            Surface(
+                color = MaterialTheme.colorScheme.errorContainer,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                shape = RoundedCornerShape(tokens.radii.sm)
+            ) {
+                Column(
+                    modifier = Modifier.padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.ErrorOutline,
+                            contentDescription = null,
+                            tint = tokens.colors.error,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "${combinedErrors.size} Runtime / Validation Issue(s)",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = tokens.colors.error
+                        )
+                    }
+                    Text(
+                        text = combinedErrors.first(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = tokens.colors.primaryText,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Button(
+                        onClick = onAutoFixError,
+                        modifier = Modifier
+                            .tactilePressScale()
+                            .testTag("preview_autofix_button")
+                    ) {
+                        Icon(Icons.Outlined.AutoFixHigh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.size(6.dp))
+                        Text("Auto-Fix with Super Mixed")
+                    }
+                }
+            }
+        }
+
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            AnimatedContent(
+                targetState = selectedTab,
+                transitionSpec = {
+                    val enterMs = if (reducedMotion) tokens.motion.microDurationMs else tokens.motion.standardDurationMs
+                    fadeIn(tween(enterMs, easing = tokens.motion.standardEasing)) togetherWith
+                        fadeOut(tween(tokens.motion.microDurationMs, easing = tokens.motion.decelerateEasing))
+                },
+                label = "preview_subtab_switch"
+            ) { tab ->
+                when (tab) {
+                    PreviewSubTab.LIVE -> LivePreviewBody(
+                        workspaceState = workspaceState,
+                        onReportConsoleError = onReportConsoleError
+                    )
+                    PreviewSubTab.CODE -> CodeInspectorBody(
+                        workspaceState = workspaceState,
+                        onSelectFile = onSelectFile
+                    )
+                    PreviewSubTab.VERSIONS -> VersionsAndConsoleBody(
+                        workspaceState = workspaceState,
+                        onClearConsoleErrors = onClearConsoleErrors,
+                        onRollbackVersion = onRollbackVersion
+                    )
+                }
+            }
+        }
+    }
+
+    if (isFullscreen) {
+        Dialog(
+            onDismissRequest = { isFullscreen = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Surface(
+                color = MaterialTheme.colorScheme.background,
+                modifier = Modifier.fillMaxSize()
+            ) {
+                Column(modifier = Modifier.fillMaxSize()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(MaterialTheme.colorScheme.surface)
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Fullscreen Live Preview",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                        IconButton(
+                            onClick = { isFullscreen = false },
+                            modifier = Modifier.minimumInteractiveComponentSize()
+                        ) {
+                            Icon(Icons.Outlined.FullscreenExit, contentDescription = "Exit fullscreen")
+                        }
+                    }
+                    LivePreviewBody(
+                        workspaceState = workspaceState,
+                        onReportConsoleError = onReportConsoleError,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LivePreviewBody(
+    workspaceState: ProjectWorkspaceState,
+    onReportConsoleError: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val html = workspaceState.previewHtml
+    val markdown = workspaceState.markdownSummary
+
+    when {
+        !html.isNullOrBlank() -> {
+            SandboxedHtmlWebView(
+                html = html,
+                refreshNonce = workspaceState.refreshNonce,
+                onRuntimeError = onReportConsoleError,
+                modifier = modifier.fillMaxSize()
+            )
+        }
+        workspaceState.files.isNotEmpty() -> {
+            CodeInspectorBody(workspaceState = workspaceState, onSelectFile = {}, modifier = modifier)
+        }
+        !markdown.isNullOrBlank() -> {
+            Column(
+                modifier = modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "Formatted Output Preview",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary
+                )
+                MarkdownMessageContent(markdown = markdown)
+            }
+        }
+        else -> {
+            Column(
+                modifier = modifier
+                    .fillMaxSize()
+                    .padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Code,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(40.dp)
+                )
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    text = "Live App & Output Preview",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "Ask Super Mixed to build a web app, interactive game, SVG graphic, or structured solution to preview it live right here.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun SandboxedHtmlWebView(
+    html: String,
+    refreshNonce: Int,
+    onRuntimeError: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val instrumentedHtml = remember(html) {
+        val bridgeScript = """
+            <script>
+            (function(){
+              if (window.__smErrBound) return;
+              window.__smErrBound = true;
+              window.addEventListener('error', function(e) {
+                if (window.AndroidPreviewBridge && window.AndroidPreviewBridge.onRuntimeError) {
+                  window.AndroidPreviewBridge.onRuntimeError((e.message || 'JS Error') + ' (line ' + (e.lineno || 0) + ')');
+                }
+              });
+              window.addEventListener('unhandledrejection', function(e) {
+                if (window.AndroidPreviewBridge && window.AndroidPreviewBridge.onRuntimeError) {
+                  window.AndroidPreviewBridge.onRuntimeError('Unhandled rejection: ' + (e.reason || 'unknown'));
+                }
+              });
+            })();
+            </script>
+        """.trimIndent()
+        if ("<head>" in html.lowercase()) {
+            html.replaceFirst("<head>", "<head>$bridgeScript", ignoreCase = true)
+        } else {
+            "$bridgeScript\n$html"
+        }
+    }
+
+    AndroidView(
+        modifier = modifier,
+        factory = { ctx ->
+            WebView(ctx).apply {
+                settings.javaScriptEnabled = true
+                settings.domStorageEnabled = true
+                settings.allowFileAccess = false
+                settings.allowContentAccess = false
+                settings.cacheMode = WebSettings.LOAD_NO_CACHE
+                addJavascriptInterface(PreviewJsErrorBridge(onRuntimeError), "AndroidPreviewBridge")
+                webChromeClient = object : WebChromeClient() {
+                    override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                        if (consoleMessage?.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+                            onRuntimeError("${consoleMessage.message()} (line ${consoleMessage.lineNumber()})")
+                        }
+                        return super.onConsoleMessage(consoleMessage)
+                    }
+                }
+                webViewClient = object : WebViewClient() {
+                    override fun onReceivedError(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                        error: WebResourceError?
+                    ) {
+                        error?.description?.toString()?.let(onRuntimeError)
+                    }
+                }
+            }
+        },
+        update = { webView ->
+            val tagKey = "${instrumentedHtml.hashCode()}_$refreshNonce"
+            if (webView.tag != tagKey) {
+                webView.tag = tagKey
+                webView.loadDataWithBaseURL(null, instrumentedHtml, "text/html", "UTF-8", null)
+            }
+        }
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun CodeInspectorBody(
+    workspaceState: ProjectWorkspaceState,
+    onSelectFile: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val clipboard = LocalClipboardManager.current
+    if (workspaceState.files.isEmpty()) {
+        Box(
+            modifier = modifier.fillMaxSize().padding(24.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = "No generated source files in the active turn yet.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        return
+    }
+
+    val activeFile = workspaceState.files.find { it.path == workspaceState.selectedFilePath }
+        ?: workspaceState.files.first()
+
+    Column(modifier = modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            workspaceState.files.forEach { file ->
+                FilterChip(
+                    selected = file.path == activeFile.path,
+                    onClick = { onSelectFile(file.path) },
+                    label = { Text(file.path, style = MaterialTheme.typography.labelSmall) }
+                )
+            }
+        }
+        Surface(
+            color = MaterialTheme.colorScheme.surface,
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(12.dp))
+        ) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "${activeFile.path} (${activeFile.language.uppercase()})",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    IconButton(
+                        onClick = { clipboard.setText(AnnotatedString(activeFile.content)) },
+                        modifier = Modifier.minimumInteractiveComponentSize()
+                    ) {
+                        Icon(Icons.Outlined.ContentCopy, contentDescription = "Copy file code", modifier = Modifier.size(16.dp))
+                    }
+                }
+                Text(
+                    text = activeFile.content,
+                    fontFamily = JetBrainsMonoFontFamily,
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier
+                        .weight(1f)
+                        .verticalScroll(rememberScrollState())
+                        .horizontalScroll(rememberScrollState())
+                        .padding(12.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun VersionsAndConsoleBody(
+    workspaceState: ProjectWorkspaceState,
+    onClearConsoleErrors: () -> Unit,
+    onRollbackVersion: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    LazyColumn(
+        modifier = modifier.fillMaxSize().padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Runtime Console (${workspaceState.runtimeConsoleErrors.size})",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold
+                )
+                if (workspaceState.runtimeConsoleErrors.isNotEmpty()) {
+                    TextButton(onClick = onClearConsoleErrors) {
+                        Text("Clear Console")
+                    }
+                }
+            }
+        }
+        if (workspaceState.runtimeConsoleErrors.isEmpty()) {
+            item {
+                Text(
+                    text = "No JavaScript/WebView runtime errors reported.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.secondary
+                )
+            }
+        } else {
+            items(workspaceState.runtimeConsoleErrors) { err ->
+                Surface(
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = err,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(8.dp)
+                    )
+                }
+            }
+        }
+
+        item {
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
+            Spacer(Modifier.height(6.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(Icons.Outlined.History, contentDescription = null, modifier = Modifier.size(18.dp))
+                Text(
+                    text = "Saved Project Versions (${workspaceState.versions.size})",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+
+        if (workspaceState.versions.isEmpty()) {
+            item {
+                Text(
+                    text = "Versions appear automatically whenever code or HTML artifacts are generated.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        } else {
+            items(workspaceState.versions, key = { it.id }) { ver ->
+                val isCurrent = ver.versionNumber == workspaceState.activeVersionNumber
+                Surface(
+                    color = if (isCurrent) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f) else MaterialTheme.colorScheme.surface,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(10.dp))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Version ${ver.versionNumber}" + if (isCurrent) " (Active)" else "",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = ver.summary,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (!isCurrent) {
+                            OutlinedButton(
+                                onClick = { onRollbackVersion(ver.id) },
+                                modifier = Modifier.testTag("rollback_version_${ver.versionNumber}")
+                            ) {
+                                Text("Rollback")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

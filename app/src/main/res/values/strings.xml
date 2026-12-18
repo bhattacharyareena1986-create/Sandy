@@ -1,0 +1,11 @@
+<resources>
+    <string name="app_name">Super Mixed Multi Model</string>
+    <string name="brand_header">SUPER MIXED MULTI MODEL</string>
+    <string name="unified_model_name">SUPER MIXED MULTI MODEL</string>
+    <string name="prompt_placeholder">Ask Super Mixed anything...</string>
+    <string name="settings_title">Settings &amp; Intelligence Core</string>
+    <string name="history_title">Conversation History</string>
+    <string name="new_conversation">New Conversation</string>
+    <string name="zero_cost_badge">$0.00 Free-Only Engine</string>
+    <string name="quota_unavailable">Quota information unavailable from provider.</string>
+</resources>
