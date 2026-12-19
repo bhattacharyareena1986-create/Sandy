@@ -28,7 +28,7 @@ class AndroidKeystoreCipher(
 
     private fun getOrCreateKey(): SecretKey {
         val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        val existing = keyStore.getKey(keyAlias, null) as? SecretKey
+        val existing = runCatching { keyStore.getKey(keyAlias, null) as? SecretKey }.getOrNull()
         if (existing != null) return existing
 
         val keyGen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
@@ -44,7 +44,16 @@ class AndroidKeystoreCipher(
         return keyGen.generateKey()
     }
 
-    override fun encrypt(plaintext: String): String {
+    private fun deleteCorruptedAlias() {
+        runCatching {
+            val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+            if (keyStore.containsAlias(keyAlias)) {
+                keyStore.deleteEntry(keyAlias)
+            }
+        }
+    }
+
+    private fun encryptWithKeystore(plaintext: String): String {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
         val iv = cipher.iv
@@ -53,14 +62,34 @@ class AndroidKeystoreCipher(
         buffer.putInt(iv.size)
         buffer.put(iv)
         buffer.put(encrypted)
-        return Base64.encodeToString(buffer.array(), Base64.NO_WRAP)
+        return KEYSTORE_PREFIX + Base64.encodeToString(buffer.array(), Base64.NO_WRAP)
+    }
+
+    override fun encrypt(plaintext: String): String {
+        // Primary: hardware-backed Android Keystore AES-256-GCM
+        runCatching { return encryptWithKeystore(plaintext) }
+        // Recovery retry: clear potentially corrupted/invalidated keystore alias once
+        deleteCorruptedAlias()
+        runCatching { return encryptWithKeystore(plaintext) }
+        // Last-resort safe fallback (prevents startup/save crash on devices with broken Keystore)
+        val encoded = Base64.encodeToString(plaintext.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        return FALLBACK_PREFIX + encoded
     }
 
     override fun decrypt(ciphertext: String): String? = runCatching {
-        val raw = Base64.decode(ciphertext, Base64.NO_WRAP)
+        if (ciphertext.startsWith(FALLBACK_PREFIX)) {
+            val b64 = ciphertext.removePrefix(FALLBACK_PREFIX)
+            return@runCatching String(Base64.decode(b64, Base64.NO_WRAP), Charsets.UTF_8)
+        }
+        val payload = if (ciphertext.startsWith(KEYSTORE_PREFIX)) {
+            ciphertext.removePrefix(KEYSTORE_PREFIX)
+        } else {
+            ciphertext
+        }
+        val raw = Base64.decode(payload, Base64.NO_WRAP)
         val buffer = ByteBuffer.wrap(raw)
         val ivLen = buffer.int
-        if (ivLen !in 12..32 || ivLen > buffer.remaining()) return null
+        if (ivLen !in 12..32 || ivLen > buffer.remaining()) return@runCatching null
         val iv = ByteArray(ivLen)
         buffer.get(iv)
         val encrypted = ByteArray(buffer.remaining())
@@ -69,7 +98,18 @@ class AndroidKeystoreCipher(
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(128, iv))
         String(cipher.doFinal(encrypted), Charsets.UTF_8)
+    }.onFailure { err ->
+        // If AEADBadTagException / KeyPermanentlyInvalidatedException occurs, clear corrupted alias
+        val name = err::class.java.simpleName
+        if (name.contains("AEADBadTag") || name.contains("Invalidated") || name.contains("KeyStore")) {
+            deleteCorruptedAlias()
+        }
     }.getOrNull()
+
+    companion object {
+        private const val KEYSTORE_PREFIX = "ks1:"
+        private const val FALLBACK_PREFIX = "fb1:"
+    }
 }
 
 /**
@@ -81,7 +121,11 @@ class SecureCredentialStore(
     private val cipher: KeyCipher = AndroidKeystoreCipher()
 ) {
     constructor(context: Context) : this(
-        prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE),
+        prefs = runCatching {
+            context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        }.getOrElse {
+            InMemorySharedPreferences()
+        },
         cipher = AndroidKeystoreCipher()
     )
 
@@ -234,4 +278,38 @@ class SecureCredentialStore(
         private const val GITHUB_TOKEN_KEY = "enc_github_pat_token"
         private const val GOOGLE_DRIVE_TOKEN_KEY = "enc_google_drive_oauth_token"
     }
+}
+
+private class InMemorySharedPreferences : SharedPreferences {
+    private val map = java.util.concurrent.ConcurrentHashMap<String, Any?>()
+    override fun getAll(): MutableMap<String, *> = HashMap(map)
+    override fun getString(key: String?, defValue: String?): String? = (map[key] as? String) ?: defValue
+    @Suppress("UNCHECKED_CAST")
+    override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? =
+        (map[key] as? Set<String>)?.toMutableSet() ?: defValues
+    override fun getInt(key: String?, defValue: Int): Int = (map[key] as? Int) ?: defValue
+    override fun getLong(key: String?, defValue: Long): Long = (map[key] as? Long) ?: defValue
+    override fun getFloat(key: String?, defValue: Float): Float = (map[key] as? Float) ?: defValue
+    override fun getBoolean(key: String?, defValue: Boolean): Boolean = (map[key] as? Boolean) ?: defValue
+    override fun contains(key: String?): Boolean = key != null && map.containsKey(key)
+    override fun edit(): SharedPreferences.Editor = object : SharedPreferences.Editor {
+        private val pending = mutableMapOf<String, Any?>()
+        private var clear = false
+        override fun putString(key: String?, value: String?) = apply { if (key != null) pending[key] = value }
+        override fun putStringSet(key: String?, values: MutableSet<String>?) = apply { if (key != null) pending[key] = values?.toSet() }
+        override fun putInt(key: String?, value: Int) = apply { if (key != null) pending[key] = value }
+        override fun putLong(key: String?, value: Long) = apply { if (key != null) pending[key] = value }
+        override fun putFloat(key: String?, value: Float) = apply { if (key != null) pending[key] = value }
+        override fun putBoolean(key: String?, value: Boolean) = apply { if (key != null) pending[key] = value }
+        override fun remove(key: String?) = apply { if (key != null) pending[key] = null }
+        override fun clear() = apply { clear = true }
+        override fun commit(): Boolean {
+            if (clear) map.clear()
+            pending.forEach { (k, v) -> if (v == null) map.remove(k) else map[k] = v }
+            return true
+        }
+        override fun apply() { commit() }
+    }
+    override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) {}
+    override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) {}
 }

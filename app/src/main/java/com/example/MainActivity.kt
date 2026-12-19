@@ -47,19 +47,36 @@ const val ROUTE_SETTINGS = "settings"
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
+        com.example.crash.CrashGuard.install(this)
         super.onCreate(savedInstanceState)
 
-        // Mandatory Step 1: Configure Firebase App Check with launch intent before Compose UI or ViewModels.
-        configureAppCheck(this, intent)
+        val safeModeActive = com.example.crash.CrashGuard.isSafeModeEnabled(this)
+
+        // Mandatory Step 1: Configure Firebase App Check (skipped when user explicitly chose Safe Mode).
+        if (!safeModeActive) {
+            configureAppCheck(this, intent)
+        }
 
         enableEdgeToEdge()
         val appContext = applicationContext
 
         setContent {
             // Initialize local DI container off the blocking critical draw path; never wait on network providers.
+            var initFailure by remember { mutableStateOf<String?>(null) }
             val appContainer by produceState<AppContainer?>(initialValue = null) {
-                value = withContext(Dispatchers.Default) {
-                    AppContainer.getInstance(appContext)
+                value = withContext(Dispatchers.IO) {
+                    try {
+                        AppContainer.getInstance(appContext)
+                    } catch (t: Throwable) {
+                        val report = com.example.crash.CrashGuard.recordCaughtException(
+                            context = appContext,
+                            stage = "AppContainer.getInstance",
+                            throwable = t,
+                            launchRecovery = true
+                        )
+                        initFailure = report
+                        null
+                    }
                 }
             }
 
@@ -82,18 +99,30 @@ class MainActivity : ComponentActivity() {
                         val currentUser by container.googleAuthManager.authStateFlow()
                             .collectAsStateWithLifecycle(initialValue = container.googleAuthManager.currentUser)
                         val bypassAuthInPreview = remember {
-                            PreviewRuntimeEnvironment.shouldBypassGoogleAuthInPreview()
+                            PreviewRuntimeEnvironment.shouldBypassGoogleAuthInPreview() || safeModeActive
                         }
 
                         val user = currentUser
                         if (user == null && bypassAuthInPreview) {
-                            val previewSession = remember { PreviewUserSession() }
+                            val previewSession = remember {
+                                if (safeModeActive) {
+                                    PreviewUserSession(
+                                        uid = "safe-mode-local-user",
+                                        displayName = "Safe Mode",
+                                        email = "local@safe.mode"
+                                    )
+                                } else {
+                                    PreviewUserSession()
+                                }
+                            }
                             LaunchedEffect(previewSession.uid) {
-                                container.preferencesRepository.setUserProfileForUid(
-                                    uid = previewSession.uid,
-                                    name = previewSession.displayName,
-                                    email = previewSession.email
-                                )
+                                runCatching {
+                                    container.preferencesRepository.setUserProfileForUid(
+                                        uid = previewSession.uid,
+                                        name = previewSession.displayName,
+                                        email = previewSession.email
+                                    )
+                                }
                             }
                             key(previewSession.uid) {
                                 SuperMixedAppRoot(
@@ -140,7 +169,7 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
-                    if (!startupSplashFinished) {
+                    if (!startupSplashFinished && initFailure == null) {
                         BrandedStartupOverlay(
                             isAppInitialized = container != null,
                             onRevealComplete = { startupSplashFinished = true }
@@ -162,10 +191,12 @@ fun SuperMixedAppRoot(
     val tokens = SuperMixedDesign.tokens
     val reducedMotion = rememberReducedMotion()
 
-    // Sync Cloud Vault automatically when entering a real Google-authenticated UID session
+    // Sync Cloud Vault automatically when entering a real Google-authenticated UID session (never in Safe Mode)
     LaunchedEffect(currentUserId, isPreviewSession) {
-        if (!isPreviewSession) {
-            appContainer.firestoreSyncRepository.syncWithCloudVault(currentUserId)
+        if (!isPreviewSession && !appContainer.isSafeModeActive) {
+            runCatching {
+                appContainer.firestoreSyncRepository.syncWithCloudVault(currentUserId)
+            }
         }
     }
 
@@ -187,7 +218,9 @@ fun SuperMixedAppRoot(
                 costGovernanceManager = appContainer.costGovernanceManager,
                 appScope = appContainer.applicationScope,
                 generationRegistry = appContainer.backgroundGenerationRegistry,
-                geminiTestRunner = appContainer.geminiTestRunner
+                geminiTestRunner = appContainer.geminiTestRunner,
+                networkMonitor = appContainer.networkMonitor,
+                liveNetEngine = appContainer.liveNetEngine
             )
         }
     )
@@ -215,7 +248,9 @@ fun SuperMixedAppRoot(
                 costGovernanceManager = appContainer.costGovernanceManager,
                 toolExecutionEngine = appContainer.toolExecutionEngine,
                 geminiTestRunner = appContainer.geminiTestRunner,
-                modelVerificationRunner = appContainer.modelVerificationRunner
+                modelVerificationRunner = appContainer.modelVerificationRunner,
+                networkMonitor = appContainer.networkMonitor,
+                liveNetEngine = appContainer.liveNetEngine
             )
         }
     )

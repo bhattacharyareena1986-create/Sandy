@@ -122,16 +122,40 @@ abstract class SuperMixedDatabase : RoomDatabase() {
         @Volatile
         private var INSTANCE: SuperMixedDatabase? = null
 
+        @Volatile
+        var isUsingFallbackInMemoryDb: Boolean = false
+            private set
+
+        @Volatile
+        var databaseFallbackReason: String? = null
+            private set
+
         fun getInstance(context: Context): SuperMixedDatabase {
+            val appContext = context.applicationContext
             return INSTANCE ?: synchronized(this) {
-                INSTANCE ?: Room.databaseBuilder(
-                    context.applicationContext,
-                    SuperMixedDatabase::class.java,
-                    "super_mixed_multi_model.db"
-                )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
-                    .build()
-                    .also { INSTANCE = it }
+                INSTANCE ?: run {
+                    val diskDb = runCatching {
+                        Room.databaseBuilder(
+                            appContext,
+                            SuperMixedDatabase::class.java,
+                            "super_mixed_multi_model.db"
+                        )
+                            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                            .fallbackToDestructiveMigration(dropAllTables = true)
+                            .build()
+                    }
+                    diskDb.getOrElse { err ->
+                        android.util.Log.e("SuperMixedDatabase", "Disk DB init failed; falling back to in-memory Room DB", err)
+                        isUsingFallbackInMemoryDb = true
+                        databaseFallbackReason = err.localizedMessage ?: err::class.java.simpleName
+                        Room.inMemoryDatabaseBuilder(
+                            appContext,
+                            SuperMixedDatabase::class.java
+                        )
+                            .fallbackToDestructiveMigration(dropAllTables = true)
+                            .build()
+                    }.also { INSTANCE = it }
+                }
             }
         }
     }

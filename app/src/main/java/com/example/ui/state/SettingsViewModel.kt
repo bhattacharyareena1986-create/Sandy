@@ -43,12 +43,17 @@ import com.example.providers.ModelProbeResult
 import com.example.providers.ProviderManager
 import com.example.quota.QuotaCooldownInfo
 import com.example.quota.QuotaRecoveryManager
+import com.example.network.LiveNetConnectionTestResult
+import com.example.network.LiveNetEngine
+import com.example.network.NetworkMonitor
+import com.example.network.NetworkStatus
 import com.example.repositories.AppPreferences
 import com.example.repositories.AppPreferencesRepository
 import com.example.repositories.AppThemeMode
 import com.example.repositories.CloudSyncStatus
 import com.example.repositories.ConversationRepository
 import com.example.repositories.FirestoreSyncRepository
+import com.example.repositories.NetMode
 import com.example.security.GoogleAuthManager
 import com.example.security.OwnerAuthManager
 import com.example.security.SecureCredentialStore
@@ -147,7 +152,11 @@ data class SettingsUiState(
     val verificationProgressText: String? = null,
     val modelVerificationSummary: ModelVerificationSummary = ModelVerificationSummary(),
     val isGitHubTokenSaved: Boolean = false,
-    val apkBuildState: com.example.workspace.ApkBuildState = com.example.workspace.ApkBuildState()
+    val apkBuildState: com.example.workspace.ApkBuildState = com.example.workspace.ApkBuildState(),
+    val networkStatus: NetworkStatus = NetworkStatus.ONLINE_WIFI,
+    val isTestingLiveNet: Boolean = false,
+    val liveNetTestResult: LiveNetConnectionTestResult? = null,
+    val liveNetCacheCount: Int = 0
 )
 
 class SettingsViewModel(
@@ -171,7 +180,9 @@ class SettingsViewModel(
     private val toolExecutionEngine: ToolExecutionEngine? = null,
     private val geminiTestRunner: GeminiTestRunner? = null,
     private val modelVerificationRunner: ModelVerificationRunner? = null,
-    private val gitHubApkBuilderService: com.example.workspace.GitHubApkBuilderService = com.example.workspace.GitHubApkBuilderService()
+    private val gitHubApkBuilderService: com.example.workspace.GitHubApkBuilderService = com.example.workspace.GitHubApkBuilderService(),
+    private val networkMonitor: NetworkMonitor? = null,
+    private val liveNetEngine: LiveNetEngine? = null
 ) : ViewModel() {
 
     private val probeResultsByModel = mutableMapOf<String, ModelProbeResult>()
@@ -250,9 +261,21 @@ class SettingsViewModel(
             }
         }
         viewModelScope.launch {
-            _uiState.update { it.copy(isGitHubTokenSaved = !credentialStore.getGitHubToken().isNullOrBlank()) }
+            _uiState.update {
+                it.copy(
+                    isGitHubTokenSaved = !credentialStore.getGitHubToken().isNullOrBlank(),
+                    liveNetCacheCount = liveNetEngine?.cacheSize() ?: 0
+                )
+            }
             gitHubApkBuilderService.state.collect { st ->
                 _uiState.update { it.copy(apkBuildState = st) }
+            }
+        }
+        networkMonitor?.let { nm ->
+            viewModelScope.launch {
+                nm.status.collect { st ->
+                    _uiState.update { it.copy(networkStatus = st) }
+                }
             }
         }
     }
@@ -1291,7 +1314,9 @@ class SettingsViewModel(
         private val costGovernanceManager: CostGovernanceManager? = null,
         private val toolExecutionEngine: ToolExecutionEngine? = null,
         private val geminiTestRunner: GeminiTestRunner? = null,
-        private val modelVerificationRunner: ModelVerificationRunner? = null
+        private val modelVerificationRunner: ModelVerificationRunner? = null,
+        private val networkMonitor: NetworkMonitor? = null,
+        private val liveNetEngine: LiveNetEngine? = null
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -1315,8 +1340,48 @@ class SettingsViewModel(
                 costGovernanceManager = costGovernanceManager,
                 toolExecutionEngine = toolExecutionEngine,
                 geminiTestRunner = geminiTestRunner,
-                modelVerificationRunner = modelVerificationRunner
+                modelVerificationRunner = modelVerificationRunner,
+                networkMonitor = networkMonitor,
+                liveNetEngine = liveNetEngine
             ) as T
+        }
+    }
+
+    fun setDefaultNetMode(mode: NetMode) {
+        viewModelScope.launch {
+            preferencesRepository.setDefaultNetMode(mode)
+        }
+    }
+
+    fun setWebContextBudget(budgetChars: Int) {
+        viewModelScope.launch {
+            preferencesRepository.setWebContextBudgetChars(budgetChars)
+        }
+    }
+
+    fun clearWebCache() {
+        liveNetEngine?.clearCache()
+        _uiState.update {
+            it.copy(
+                liveNetCacheCount = 0,
+                feedbackBanner = "Live Net web cache cleared."
+            )
+        }
+    }
+
+    fun testLiveNetConnection() {
+        val engine = liveNetEngine ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isTestingLiveNet = true, liveNetTestResult = null) }
+            val result = engine.testConnection()
+            _uiState.update {
+                it.copy(
+                    isTestingLiveNet = false,
+                    liveNetTestResult = result,
+                    liveNetCacheCount = engine.cacheSize(),
+                    feedbackBanner = result.message
+                )
+            }
         }
     }
 }

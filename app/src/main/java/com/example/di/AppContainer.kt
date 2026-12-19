@@ -49,6 +49,7 @@ import com.example.security.SecureCredentialStore
 import com.example.workspace.ProjectVersionManager
 import com.example.workspace.ProjectWorkspaceManager
 import com.google.firebase.firestore.FirebaseFirestore
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -60,19 +61,30 @@ import kotlinx.coroutines.launch
  */
 class AppContainer(context: Context) {
     private val appContext = context.applicationContext
-    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val ioExceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        android.util.Log.e("AppContainer", "Uncaught IO coroutine error absorbed safely", throwable)
+        com.example.crash.CrashGuard.recordCaughtException(appContext, "AppContainer.ioScope", throwable, launchRecovery = false)
+    }
+    private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + ioExceptionHandler)
     val applicationScope: CoroutineScope
         get() = ioScope
     val backgroundGenerationRegistry: BackgroundGenerationRegistry by lazy {
         BackgroundGenerationRegistry()
     }
 
+    val isSafeModeActive: Boolean
+        get() = com.example.crash.CrashGuard.isSafeModeEnabled(appContext)
+
     val database: SuperMixedDatabase by lazy { SuperMixedDatabase.getInstance(appContext) }
     val preferencesRepository: AppPreferencesRepository by lazy {
         AppPreferencesRepository(appContext)
     }
-    val firestore: FirebaseFirestore by lazy {
-        FirebaseFirestore.getInstance(appContext.getString(R.string.firestore_database_id))
+    val firestore: FirebaseFirestore? by lazy {
+        runCatching {
+            FirebaseFirestore.getInstance(appContext.getString(R.string.firestore_database_id))
+        }.onFailure { err ->
+            android.util.Log.e("AppContainer", "Firestore unavailable on this device; continuing local-only", err)
+        }.getOrNull()
     }
     val firestoreSyncRepository: FirestoreSyncRepository by lazy {
         FirestoreSyncRepository(
@@ -93,7 +105,9 @@ class AppContainer(context: Context) {
     val ownerAuthManager: OwnerAuthManager by lazy { OwnerAuthManager(credentialStore) }
     val costGovernanceManager: CostGovernanceManager by lazy {
         CostGovernanceManager(
-            prefs = appContext.getSharedPreferences("carbon_fusion_cost_governance", Context.MODE_PRIVATE)
+            prefs = runCatching {
+                appContext.getSharedPreferences("carbon_fusion_cost_governance", Context.MODE_PRIVATE)
+            }.getOrNull()
         )
     }
     val contextEngine: ContextManagementEngine by lazy { ContextManagementEngine() }
@@ -107,6 +121,14 @@ class AppContainer(context: Context) {
         ModelPerformanceEvaluator(modelRegistry, capabilityManager)
     }
     val researchEngine: SuperMixedResearchEngine by lazy { SuperMixedResearchEngine() }
+    val networkMonitor: com.example.network.NetworkMonitor by lazy {
+        com.example.network.NetworkMonitor(appContext)
+    }
+    val liveNetEngine: com.example.network.LiveNetEngine by lazy {
+        com.example.network.LiveNetEngine(
+            networkOnlineProvider = { networkMonitor.isCurrentlyOnline() }
+        )
+    }
     val gitHubImportService: GitHubImportService by lazy { GitHubImportService() }
     val googleDriveImportService: GoogleDriveImportService by lazy { GoogleDriveImportService() }
     val modelCooldownRegistry: ModelCooldownRegistry by lazy { ModelCooldownRegistry() }
@@ -114,19 +136,21 @@ class AppContainer(context: Context) {
     val quotaManager: QuotaManager by lazy {
         QuotaManager(
             usageSink = { event ->
-                database.usageDao().insertRecord(
-                    UsageRecordEntity(
-                        providerId = event.providerId,
-                        modelId = event.modelId,
-                        taskCategory = event.taskCategory,
-                        success = event.success,
-                        httpStatus = event.httpStatus,
-                        latencyMs = event.latencyMs,
-                        promptTokens = event.promptTokens,
-                        completionTokens = event.completionTokens,
-                        timestamp = event.timestamp
+                runCatching {
+                    database.usageDao().insertRecord(
+                        UsageRecordEntity(
+                            providerId = event.providerId,
+                            modelId = event.modelId,
+                            taskCategory = event.taskCategory,
+                            success = event.success,
+                            httpStatus = event.httpStatus,
+                            latencyMs = event.latencyMs,
+                            promptTokens = event.promptTokens,
+                            completionTokens = event.completionTokens,
+                            timestamp = event.timestamp
+                        )
                     )
-                )
+                }
             }
         )
     }
@@ -285,25 +309,29 @@ class AppContainer(context: Context) {
     }
 
     init {
-        providerManager.refreshConfigurationStates()
+        runCatching { providerManager.refreshConfigurationStates() }
+            .onFailure { android.util.Log.e("AppContainer", "refreshConfigurationStates failed", it) }
         QuotaRecoveryRuntimeBridge.providerManager = providerManager
         QuotaRecoveryRuntimeBridge.quotaRecoveryManager = quotaRecoveryManager
-        quotaRecoveryManager.recomputeUnifiedAvailability(providerManager.getConfiguredProviders())
-        powerAuditEngine.refreshStaticSnapshot()
+        runCatching { quotaRecoveryManager.recomputeUnifiedAvailability(providerManager.getConfiguredProviders()) }
+        runCatching { powerAuditEngine.refreshStaticSnapshot() }
         ioScope.launch {
-            deferredQueue.refreshFromStorage()
-            val rows = database.usageDao().getAggregatedUsageByProvider()
-            rows.forEach { row ->
-                quotaManager.seedPersistedCounts(
-                    providerId = row.providerId,
-                    total = row.totalRequests,
-                    successes = row.successfulRequests,
-                    failures = row.failedRequests,
-                    rateLimits = row.rateLimitErrors,
-                    avgLatencyMs = row.avgLatencyMs.toLong(),
-                    totalTokens = row.totalTokens
-                )
-            }
+            runCatching { deferredQueue.refreshFromStorage() }
+                .onFailure { android.util.Log.e("AppContainer", "deferredQueue refresh failed", it) }
+            runCatching {
+                val rows = database.usageDao().getAggregatedUsageByProvider()
+                rows.forEach { row ->
+                    quotaManager.seedPersistedCounts(
+                        providerId = row.providerId,
+                        total = row.totalRequests,
+                        successes = row.successfulRequests,
+                        failures = row.failedRequests,
+                        rateLimits = row.rateLimitErrors,
+                        avgLatencyMs = row.avgLatencyMs.toLong(),
+                        totalTokens = row.totalTokens
+                    )
+                }
+            }.onFailure { android.util.Log.e("AppContainer", "usage seeding failed", it) }
         }
     }
 

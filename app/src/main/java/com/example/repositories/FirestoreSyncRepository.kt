@@ -61,11 +61,11 @@ data class CloudRestoreSummary(
  * Strictly uses the named database ID from R.string.firestore_database_id.
  */
 class FirestoreSyncRepository(
-    private val db: FirebaseFirestore,
+    private val db: FirebaseFirestore?,
     private val conversationDao: ConversationDao,
     private val projectVersionDao: ProjectVersionDao,
     private val preferencesRepository: AppPreferencesRepository,
-    private val auth: FirebaseAuth = Firebase.auth
+    private val auth: FirebaseAuth? = runCatching { Firebase.auth }.getOrNull()
 ) {
     constructor(
         context: Context,
@@ -73,9 +73,11 @@ class FirestoreSyncRepository(
         projectVersionDao: ProjectVersionDao,
         preferencesRepository: AppPreferencesRepository
     ) : this(
-        db = FirebaseFirestore.getInstance(
-            context.applicationContext.getString(R.string.firestore_database_id)
-        ),
+        db = runCatching {
+            FirebaseFirestore.getInstance(
+                context.applicationContext.getString(R.string.firestore_database_id)
+            )
+        }.getOrNull(),
         conversationDao = conversationDao,
         projectVersionDao = projectVersionDao,
         preferencesRepository = preferencesRepository
@@ -84,8 +86,12 @@ class FirestoreSyncRepository(
     private val _syncStatus = MutableStateFlow<CloudSyncStatus>(CloudSyncStatus.Idle)
     val syncStatus: StateFlow<CloudSyncStatus> = _syncStatus.asStateFlow()
 
+    private fun requireDb(): FirebaseFirestore {
+        return db ?: throw IllegalStateException("Cloud Vault Firestore is unavailable on this device (running local-only).")
+    }
+
     private fun requireUserId(): String {
-        return auth.currentUser?.uid?.takeIf { it.isNotBlank() }
+        return auth?.currentUser?.uid?.takeIf { it.isNotBlank() }
             ?: throw IllegalStateException("User must be signed in with Google before accessing Cloud Vault.")
     }
 
@@ -95,7 +101,7 @@ class FirestoreSyncRepository(
         check(uid == userId) { "Signed-in user mismatch for profile stream." }
         val path = "users/$uid"
         emitAll(
-            db.collection("users").document(uid)
+            requireDb().collection("users").document(uid)
                 .snapshots()
                 .map { snapshot ->
                     snapshot.toObject(UserProfileDoc::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
@@ -106,7 +112,7 @@ class FirestoreSyncRepository(
                         .firstOrNull()
                     if (firestoreError == null && error is CancellationException) throw error
                     val exceptionToLog = firestoreError ?: (error as? Exception)
-                    if (exceptionToLog != null && auth.currentUser?.uid == uid) {
+                    if (exceptionToLog != null && auth?.currentUser?.uid == uid) {
                         handleFirestoreError(exceptionToLog, OperationType.GET, path)
                     }
                     throw error
@@ -119,7 +125,7 @@ class FirestoreSyncRepository(
         return try {
             val uid = requireUserId()
             check(uid == userId) { "Signed-in user mismatch." }
-            val snapshot = db.collection("users").document(uid).get().await()
+            val snapshot = requireDb().collection("users").document(uid).get().await()
             val doc = snapshot.toObject(
                 UserProfileDoc::class.java,
                 DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
@@ -142,11 +148,11 @@ class FirestoreSyncRepository(
         if (cleanName.isEmpty()) {
             return Result.failure(IllegalArgumentException("Display name must not be empty."))
         }
-        val uidPreview = auth.currentUser?.uid ?: "unauthenticated"
+        val uidPreview = auth?.currentUser?.uid ?: "unauthenticated"
         val docPath = "users/$uidPreview"
         return try {
             val uid = requireUserId()
-            val docRef = db.collection("users").document(uid)
+            val docRef = requireDb().collection("users").document(uid)
             val existing = docRef.get().await()
             if (existing.exists()) {
                 val updatePayload = mapOf<String, Any>(
@@ -187,7 +193,7 @@ class FirestoreSyncRepository(
     }
 
     suspend fun pushConversation(conversation: ConversationEntity): Result<Unit> {
-        val uidPreview = auth.currentUser?.uid ?: "unauthenticated"
+        val uidPreview = auth?.currentUser?.uid ?: "unauthenticated"
         val docPath = "users/$uidPreview/conversations/${conversation.id}"
         return try {
             val uid = requireUserId()
@@ -196,7 +202,7 @@ class FirestoreSyncRepository(
             val preview = conversation.lastMessagePreview.take(300)
             val count = conversation.messageCount.coerceIn(0, 100_000)
 
-            val docRef = db.collection("users").document(uid)
+            val docRef = requireDb().collection("users").document(uid)
                 .collection("conversations").document(conversation.id)
             val existing = docRef.get().await()
             if (existing.exists()) {
@@ -233,7 +239,7 @@ class FirestoreSyncRepository(
     }
 
     suspend fun pushMessage(message: MessageEntity): Result<Unit> {
-        val uidPreview = auth.currentUser?.uid ?: "unauthenticated"
+        val uidPreview = auth?.currentUser?.uid ?: "unauthenticated"
         val docPath = "users/$uidPreview/conversations/${message.conversationId}/messages/${message.id}"
         return try {
             val uid = requireUserId()
@@ -243,7 +249,7 @@ class FirestoreSyncRepository(
             val safeRole = if (message.role == "user") "user" else "assistant"
             val safeContent = message.content.take(350_000)
 
-            val docRef = db.collection("users").document(uid)
+            val docRef = requireDb().collection("users").document(uid)
                 .collection("conversations").document(message.conversationId)
                 .collection("messages").document(message.id)
 
@@ -291,14 +297,14 @@ class FirestoreSyncRepository(
     }
 
     suspend fun pushProjectVersion(version: ProjectVersionEntity): Result<Unit> {
-        val uidPreview = auth.currentUser?.uid ?: "unauthenticated"
+        val uidPreview = auth?.currentUser?.uid ?: "unauthenticated"
         val docPath = "users/$uidPreview/versions/${version.id}"
         return try {
             val uid = requireUserId()
             require(version.id.isNotBlank() && version.conversationId.isNotBlank()) {
                 "Version and conversation IDs must not be blank."
             }
-            val docRef = db.collection("users").document(uid)
+            val docRef = requireDb().collection("users").document(uid)
                 .collection("versions").document(version.id)
             val existing = docRef.get().await()
 
@@ -336,11 +342,11 @@ class FirestoreSyncRepository(
     }
 
     suspend fun deleteCloudConversation(conversationId: String): Result<Unit> {
-        val uidPreview = auth.currentUser?.uid ?: "unauthenticated"
+        val uidPreview = auth?.currentUser?.uid ?: "unauthenticated"
         val docPath = "users/$uidPreview/conversations/$conversationId"
         return try {
             val uid = requireUserId()
-            val convRef = db.collection("users").document(uid)
+            val convRef = requireDb().collection("users").document(uid)
                 .collection("conversations").document(conversationId)
             val msgSnapshots = convRef.collection("messages").get().await()
             msgSnapshots.documents.forEach { it.reference.delete().await() }
@@ -355,17 +361,17 @@ class FirestoreSyncRepository(
     }
 
     suspend fun deleteAllCloudConversations(): Result<Unit> {
-        val uidPreview = auth.currentUser?.uid ?: "unauthenticated"
+        val uidPreview = auth?.currentUser?.uid ?: "unauthenticated"
         val basePath = "users/$uidPreview/conversations"
         return try {
             val uid = requireUserId()
-            val convs = db.collection("users").document(uid).collection("conversations").get().await()
+            val convs = requireDb().collection("users").document(uid).collection("conversations").get().await()
             convs.documents.forEach { convDoc ->
                 val msgs = convDoc.reference.collection("messages").get().await()
                 msgs.documents.forEach { it.reference.delete().await() }
                 convDoc.reference.delete().await()
             }
-            val vers = db.collection("users").document(uid).collection("versions").get().await()
+            val vers = requireDb().collection("users").document(uid).collection("versions").get().await()
             vers.documents.forEach { it.reference.delete().await() }
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -391,7 +397,7 @@ class FirestoreSyncRepository(
 
             // 1. Pull user profile & preferences
             var restoredProfileName: String? = null
-            val profileSnap = db.collection("users").document(uid).get().await()
+            val profileSnap = requireDb().collection("users").document(uid).get().await()
             if (profileSnap.exists()) {
                 val profile = profileSnap.toObject(
                     UserProfileDoc::class.java,
@@ -419,7 +425,7 @@ class FirestoreSyncRepository(
             }
 
             // 2. Pull remote conversations & messages into Room
-            val remoteConvsSnap = db.collection("users").document(uid)
+            val remoteConvsSnap = requireDb().collection("users").document(uid)
                 .collection("conversations").get().await()
             val remoteConvs = remoteConvsSnap.toObjects(
                 CloudConversationDoc::class.java,
@@ -446,7 +452,7 @@ class FirestoreSyncRepository(
                     conversationDao.updateConversation(entity)
                 }
 
-                val remoteMsgsSnap = db.collection("users").document(uid)
+                val remoteMsgsSnap = requireDb().collection("users").document(uid)
                     .collection("conversations").document(conv.id)
                     .collection("messages").get().await()
                 val remoteMsgs = remoteMsgsSnap.toObjects(
@@ -495,7 +501,7 @@ class FirestoreSyncRepository(
             }
 
             // 3. Pull remote versions into Room
-            val remoteVersionsSnap = db.collection("users").document(uid)
+            val remoteVersionsSnap = requireDb().collection("users").document(uid)
                 .collection("versions").get().await()
             val remoteVersions = remoteVersionsSnap.toObjects(
                 CloudProjectVersionDoc::class.java,

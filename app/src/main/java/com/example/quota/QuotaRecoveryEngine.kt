@@ -209,13 +209,17 @@ class WorkManagerQuotaResetScheduler(
             .setInputData(input)
             .build()
 
-        WorkManager.getInstance(context.applicationContext)
-            .enqueueUniqueWork(workName, ExistingWorkPolicy.REPLACE, request)
+        runCatching {
+            WorkManager.getInstance(context.applicationContext)
+                .enqueueUniqueWork(workName, ExistingWorkPolicy.REPLACE, request)
+        }
     }
 
     override fun cancelRecoveryCheck(provider: HostingProvider) {
-        WorkManager.getInstance(context.applicationContext)
-            .cancelUniqueWork("quota_recovery_${provider.id}")
+        runCatching {
+            WorkManager.getInstance(context.applicationContext)
+                .cancelUniqueWork("quota_recovery_${provider.id}")
+        }
     }
 }
 

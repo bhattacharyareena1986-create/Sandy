@@ -1,23 +1,93 @@
-# Add project specific ProGuard rules here.
-# You can control the set of applied configuration files using the
-# proguardFiles setting in build.gradle.
-#
-# For more details, see
-#   http://developer.android.com/guide/developing/tools/proguard.html
+# ==============================================================================
+# SUPER MIXED MULTI MODEL — Release R8 / ProGuard Hardening Rules
+# ==============================================================================
 
-# If your project uses WebView with JS, uncomment the following
-# and specify the fully qualified class name to the JavaScript interface
-# class:
-#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
-#   public *;
-#}
+# Preserve generic signatures, annotations, inner/enclosing class metadata for reflection
+-keepattributes Signature,InnerClasses,EnclosingMethod,*Annotation*,Exceptions,SourceFile,LineNumberTable
+-keepparameternames
 
-# Keep attributes and @Keep-annotated Firestore / Moshi models in release builds
--keepattributes Signature,InnerClasses,EnclosingMethod,*Annotation*
+# Keep Crash Recovery Activity and Application entry point
+-keep class com.example.SuperMixedApplication { *; }
+-keep class com.example.crash.CrashRecoveryActivity { *; }
+-keep class com.example.crash.CrashGuard { *; }
+
+# Keep @Keep-annotated classes & members
 -keep @androidx.annotation.Keep class * { *; }
+-keepclassmembers class * {
+    @androidx.annotation.Keep *;
+}
+
+# Room Database: Entities, DAOs, Database classes, and generated _Impl classes
+-keep class * extends androidx.room.RoomDatabase { *; }
+-keep @androidx.room.Entity class * { *; }
+-keep @androidx.room.Dao interface * { *; }
+-keep class com.example.database.** { *; }
+-keep class **_Impl { *; }
+
+# WebView @JavascriptInterface bridges (prevent method stripping or renaming)
+-keepattributes JavascriptInterface
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
+-keepclassmembers class com.example.ui.components.PreviewJsErrorBridge {
+    @android.webkit.JavascriptInterface public <methods>;
+}
+-keepclassmembers class com.example.audit.** {
+    @android.webkit.JavascriptInterface public <methods>;
+}
+
+# Firebase Firestore DTOs, Auth, App Check & AI Logic
 -keepclassmembers class * {
     @com.google.firebase.firestore.DocumentId <fields>;
     @com.google.firebase.firestore.ServerTimestamp <fields>;
     @com.google.firebase.firestore.PropertyName <fields>;
+    @com.google.firebase.firestore.IgnoreExtraProperties <fields>;
+}
+-keep class com.google.firebase.** { *; }
+-dontwarn com.google.firebase.**
+-dontwarn androidx.credentials.**
+-dontwarn com.google.android.libraries.identity.googleid.**
+
+# Moshi / JSON DTOs & Adapters
+-keepclassmembers class * {
+    @com.squareup.moshi.Json <fields>;
+    @com.squareup.moshi.FromJson <methods>;
+    @com.squareup.moshi.ToJson <methods>;
+}
+-keep @com.squareup.moshi.JsonClass class * { *; }
+-keep class com.squareup.moshi.** { *; }
+-keep class com.example.models.** { *; }
+-keep class com.example.data.models.** { *; }
+-keep class com.example.network.** { *; }
+-dontwarn com.squareup.moshi.**
+
+# Kotlinx Serialization / Gson safety (if transitively included)
+-keepattributes *Annotation*, InnerClasses
+-dontnote kotlinx.serialization.AnnotationsKt
+-keepclassmembers class kotlinx.serialization.json.** { *** Companion; }
+-keepclasseswithmembers class kotlinx.serialization.json.** { kotlinx.serialization.KSerializer serializer(...); }
+-keep,includedescriptorclasses class com.example.**$$serializer { *; }
+-keepclassmembers class * {
+    @com.google.gson.annotations.SerializedName <fields>;
+}
+-dontwarn com.google.gson.**
+
+# OkHttp3 & Retrofit2
+-dontwarn okhttp3.**
+-dontwarn okio.**
+-dontwarn javax.annotation.**
+-dontwarn org.conscrypt.**
+-dontwarn org.bouncycastle.**
+-dontwarn org.openjsse.**
+-keepattributes Signature
+-keepclassmembers class retrofit2.** { *; }
+-keepclasseswithmembers interface * {
+    @retrofit2.http.* <methods>;
 }
 
+# Kotlin Coroutines & WorkManager
+-keepnames class kotlinx.coroutines.internal.MainDispatcherFactory {}
+-keepnames class kotlinx.coroutines.CoroutineExceptionHandler {}
+-keep class * extends androidx.work.CoroutineWorker { *; }
+-keep class * extends androidx.work.Worker { *; }
+-keep class com.example.quota.QuotaRecoveryWorker { *; }

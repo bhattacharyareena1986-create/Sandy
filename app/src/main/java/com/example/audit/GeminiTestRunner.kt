@@ -864,6 +864,15 @@ class GeminiTestRunner(
                         ) {
                             error?.description?.toString()?.let { consoleErrors.add(it) }
                         }
+
+                        override fun onRenderProcessGone(
+                            view: WebView?,
+                            detail: android.webkit.RenderProcessGoneDetail?
+                        ): Boolean {
+                            consoleErrors.add("QA WebView renderer exited; handled safely.")
+                            if (!pageReady.isCompleted) pageReady.complete(Unit)
+                            return true
+                        }
                     }
                 }
                 webViewHolder[0] = wv

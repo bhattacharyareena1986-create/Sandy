@@ -52,9 +52,14 @@ import com.example.providers.ChatTurn
 import com.example.providers.ProviderManager
 import com.example.quota.QuotaCooldownInfo
 import com.example.quota.QuotaRecoveryManager
+import com.example.network.LiveNetEngine
+import com.example.network.LiveNetSource
+import com.example.network.NetworkMonitor
+import com.example.network.NetworkStatus
 import com.example.repositories.AppPreferences
 import com.example.repositories.AppPreferencesRepository
 import com.example.repositories.ConversationRepository
+import com.example.repositories.NetMode
 import com.example.research.DriveFileEntry
 import com.example.research.GitHubImportService
 import com.example.research.GoogleDriveImportService
@@ -138,7 +143,13 @@ data class ChatUiState(
     val frontierAccessMatrices: List<ModelAccessVerificationMatrix> = emptyList(),
     val costGovernanceSnapshot: CostGovernanceSnapshot = CostGovernanceSnapshot(),
     val superMixExecutionState: SuperMixExecutionState = SuperMixExecutionState(),
-    val activeFusedModels: List<FusedModelParticipant> = emptyList()
+    val activeFusedModels: List<FusedModelParticipant> = emptyList(),
+    val networkStatus: NetworkStatus = NetworkStatus.ONLINE_WIFI,
+    val netMode: NetMode = NetMode.AUTO,
+    val isLiveNetFetching: Boolean = false,
+    val liveNetStatusNote: String? = null,
+    val sourcesByMessageId: Map<String, List<LiveNetSource>> = emptyMap(),
+    val latencyByMessageId: Map<String, Long> = emptyMap()
 ) {
     val importedContextAttachments: List<String>
         get() = attachedFiles.filter { it.state == AttachmentImportState.READY }.map { it.contextBlock }
@@ -167,7 +178,9 @@ class ChatViewModel(
     private val costGovernanceManager: CostGovernanceManager? = null,
     private val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     private val generationRegistry: BackgroundGenerationRegistry = BackgroundGenerationRegistry(),
-    private val geminiTestRunner: GeminiTestRunner? = null
+    private val geminiTestRunner: GeminiTestRunner? = null,
+    private val networkMonitor: NetworkMonitor? = null,
+    private val liveNetEngine: LiveNetEngine? = null
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(ChatUiState())
@@ -252,8 +265,16 @@ class ChatViewModel(
                         selectedModelId = prefs.selectedEngineId,
                         thinkingMode = prefs.defaultThinkingMode,
                         powerStop = prefs.defaultPowerStop,
-                        targetFramework = prefs.targetFramework
+                        targetFramework = prefs.targetFramework,
+                        netMode = prefs.defaultNetMode
                     )
+                }
+            }
+        }
+        networkMonitor?.let { nm ->
+            viewModelScope.launch {
+                nm.status.collect { status ->
+                    _uiState.update { it.copy(networkStatus = status) }
                 }
             }
         }
@@ -1092,6 +1113,15 @@ class ChatViewModel(
         val importedBlocks = currentState.importedContextAttachments
         if (text.isEmpty() && attachedBitmap == null && importedBlocks.isEmpty()) return
 
+        if (networkMonitor != null && !networkMonitor.isCurrentlyOnline()) {
+            _uiState.update {
+                it.copy(
+                    errorBanner = "Offline Mode — connect to Wi-Fi or cellular to run AI models. Local history, preview, and Settings remain available."
+                )
+            }
+            return
+        }
+
         val basePrompt = text.ifEmpty { "Please analyze the attached file(s) / image in detail." }
         val contextPrefix = if (importedBlocks.isNotEmpty()) {
             importedBlocks.joinToString("\n\n") + "\n\n"
@@ -1326,8 +1356,48 @@ class ChatViewModel(
                     }
                 }
 
+                val activeNetMode = currentState.netMode
+                val groundedResult = if (liveNetEngine != null && liveNetEngine.shouldTriggerLiveNet(basePrompt, activeNetMode)) {
+                    _uiState.update {
+                        if (it.activeRequestId != requestId) it
+                        else it.copy(isLiveNetFetching = true, liveNetStatusNote = "Checking $0.00 live web sources...")
+                    }
+                    val fetched = runCatching {
+                        liveNetEngine.fetchGrounding(
+                            prompt = basePrompt,
+                            mode = activeNetMode,
+                            budgetChars = prefs.webContextBudgetChars
+                        )
+                    }.getOrNull()
+                    _uiState.update { current ->
+                        if (current.activeRequestId != requestId) current
+                        else current.copy(
+                            isLiveNetFetching = false,
+                            liveNetStatusNote = fetched?.statusNote,
+                            sourcesByMessageId = if (fetched != null && fetched.sources.isNotEmpty()) {
+                                current.sourcesByMessageId + (aId to fetched.sources)
+                            } else {
+                                current.sourcesByMessageId
+                            },
+                            latencyByMessageId = if (fetched != null && fetched.totalLatencyMs > 0L) {
+                                current.latencyByMessageId + (aId to fetched.totalLatencyMs)
+                            } else {
+                                current.latencyByMessageId
+                            }
+                        )
+                    }
+                    fetched
+                } else {
+                    null
+                }
+                val groundedPrompt = if (!groundedResult?.contextBlock.isNullOrBlank()) {
+                    "${groundedResult?.contextBlock}\n\nUSER PROMPT:\n$effectivePromptForEngine"
+                } else {
+                    effectivePromptForEngine
+                }
+
                 engine.processPrompt(
-                    prompt = effectivePromptForEngine,
+                    prompt = groundedPrompt,
                     history = historyTurns,
                     imageBitmap = attachedBitmap,
                     collaborationEnabled = prefs.multiModelCollaborationEnabled,
@@ -2065,7 +2135,9 @@ class ChatViewModel(
         private val costGovernanceManager: CostGovernanceManager? = null,
         private val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
         private val generationRegistry: BackgroundGenerationRegistry = BackgroundGenerationRegistry(),
-        private val geminiTestRunner: GeminiTestRunner? = null
+        private val geminiTestRunner: GeminiTestRunner? = null,
+        private val networkMonitor: NetworkMonitor? = null,
+        private val liveNetEngine: LiveNetEngine? = null
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -2084,9 +2156,27 @@ class ChatViewModel(
                 costGovernanceManager = costGovernanceManager,
                 appScope = appScope,
                 generationRegistry = generationRegistry,
-                geminiTestRunner = geminiTestRunner
+                geminiTestRunner = geminiTestRunner,
+                networkMonitor = networkMonitor,
+                liveNetEngine = liveNetEngine
             ) as T
         }
+    }
+
+    fun setNetMode(mode: NetMode) {
+        _uiState.update { it.copy(netMode = mode) }
+        viewModelScope.launch {
+            preferencesRepository.setDefaultNetMode(mode)
+        }
+    }
+
+    fun cycleNetMode() {
+        val next = when (_uiState.value.netMode) {
+            NetMode.OFF -> NetMode.AUTO
+            NetMode.AUTO -> NetMode.LIVE
+            NetMode.LIVE -> NetMode.OFF
+        }
+        setNetMode(next)
     }
 
     companion object {

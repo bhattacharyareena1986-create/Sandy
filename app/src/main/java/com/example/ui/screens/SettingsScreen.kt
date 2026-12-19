@@ -1565,6 +1565,94 @@ fun SettingsScreen(
                         }
                     }
 
+                    item(key = "section_live_internet_network") {
+                        SettingsSectionCard(title = "Live Internet & Network ($0.00)") {
+                            com.example.ui.components.NetworkStatusPill(status = uiState.networkStatus)
+                            Text(
+                                text = "Default Net Mode",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                com.example.repositories.NetMode.entries.forEach { mode ->
+                                    val selected = prefs.defaultNetMode == mode
+                                    FilterChip(
+                                        selected = selected,
+                                        onClick = { viewModel.setDefaultNetMode(mode) },
+                                        label = { Text(mode.badgeLabel, maxLines = 1) },
+                                        modifier = Modifier.testTag("settings_net_mode_${mode.name.lowercase()}")
+                                    )
+                                }
+                            }
+                            Text(
+                                text = "Max Web Context Budget",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                listOf(
+                                    "Low 2.5k" to com.example.repositories.AppPreferences.WEB_BUDGET_LOW,
+                                    "Balanced 5.5k" to com.example.repositories.AppPreferences.DEFAULT_WEB_CONTEXT_BUDGET_CHARS,
+                                    "Deep 9k" to com.example.repositories.AppPreferences.WEB_BUDGET_DEEP
+                                ).forEach { (label, budget) ->
+                                    FilterChip(
+                                        selected = prefs.webContextBudgetChars == budget,
+                                        onClick = { viewModel.setWebContextBudget(budget) },
+                                        label = { Text(label, maxLines = 1) },
+                                        modifier = Modifier.testTag("settings_web_budget_$budget")
+                                    )
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = { viewModel.clearWebCache() },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("settings_clear_web_cache_button")
+                                ) {
+                                    Text("Clear Web Cache (${uiState.liveNetCacheCount})", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                                Button(
+                                    onClick = { viewModel.testLiveNetConnection() },
+                                    enabled = !uiState.isTestingLiveNet,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("settings_test_live_net_button")
+                                ) {
+                                    Text(
+                                        text = if (uiState.isTestingLiveNet) "Testing..." else "Test Live Net Connection",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            uiState.liveNetTestResult?.let { testRes ->
+                                Text(
+                                    text = testRes.message,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (testRes.success) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.error
+                                )
+                            }
+                        }
+                    }
+
+                    item(key = "section_crash_diagnostics") {
+                        SettingsSectionCard(title = "Diagnostics") {
+                            com.example.ui.components.DiagnosticsCrashLogSectionContent()
+                        }
+                    }
+
                     item(key = "section_owner") {
                         OwnerSettingsCard(
                             isPasscodeConfigured = uiState.isOwnerPasscodeConfigured,

@@ -149,8 +149,11 @@ import com.example.models.RankedModelItem
 import com.example.orchestration.IntelligentRouter
 import com.example.ui.components.MarkdownMessageContent
 import com.example.ui.components.MessageBubble
+import com.example.ui.components.NetModeTogglePill
+import com.example.ui.components.NetworkStatusPill
 import com.example.ui.components.PreviewPane
 import com.example.ui.components.PreviewSubTab
+import com.example.ui.components.SourcesCheckedChip
 import com.example.ui.components.ThinkingDrawer
 import com.example.ui.components.ThinkingPowerSlider
 import com.example.ui.components.TopIntelligenceControlBar
@@ -411,6 +414,7 @@ fun ChatScreen(
                             listState = listState,
                             onPromptChanged = viewModel::updatePromptInput,
                             onSelectPowerStop = viewModel::selectPowerStop,
+                            onCycleNetMode = viewModel::cycleNetMode,
                             onSend = { viewModel.sendPrompt() },
                             onStop = { viewModel.stopGeneration() },
                             onRegenerate = { viewModel.regenerateLastResponse() },
@@ -489,6 +493,7 @@ fun ChatScreen(
                                         listState = listState,
                                         onPromptChanged = viewModel::updatePromptInput,
                                         onSelectPowerStop = viewModel::selectPowerStop,
+                                        onCycleNetMode = viewModel::cycleNetMode,
                                         onSend = { viewModel.sendPrompt() },
                                         onStop = { viewModel.stopGeneration() },
                                         onRegenerate = { viewModel.regenerateLastResponse() },
@@ -908,6 +913,7 @@ private fun ChatConversationPane(
     listState: LazyListState,
     onPromptChanged: (String) -> Unit,
     onSelectPowerStop: (PowerStop) -> Unit,
+    onCycleNetMode: () -> Unit = {},
     onSend: () -> Unit,
     onStop: () -> Unit,
     onRegenerate: () -> Unit,
@@ -952,6 +958,18 @@ private fun ChatConversationPane(
                         items = messages,
                         key = { _, item -> item.id }
                     ) { _, message ->
+                        val msgSources = if (message.role == "assistant") {
+                            uiState.sourcesByMessageId[message.id].orEmpty()
+                        } else {
+                            emptyList()
+                        }
+                        if (msgSources.isNotEmpty()) {
+                            SourcesCheckedChip(
+                                sources = msgSources,
+                                latencyMs = uiState.latencyByMessageId[message.id] ?: 0L,
+                                modifier = Modifier.padding(bottom = 6.dp)
+                            )
+                        }
                         MessageBubble(
                             message = message,
                             isLastAssistantMessage = message.id == lastAssistantId && !uiState.isGenerating,
@@ -1093,6 +1111,7 @@ private fun ChatConversationPane(
                 uiState = uiState,
                 isExhaustedLocked = isExhaustedLocked,
                 onPromptChanged = onPromptChanged,
+                onCycleNetMode = onCycleNetMode,
                 onSend = onSend,
                 onStop = onStop,
                 onUploadFiles = onUploadFiles,
@@ -1228,6 +1247,30 @@ private fun ChatTopBar(
                         tint = tokens.colors.primaryAccent
                     )
                 }
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            NetworkStatusPill(status = uiState.networkStatus)
+            val note = uiState.liveNetStatusNote
+            if (!note.isNullOrBlank()) {
+                Text(
+                    text = note,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = tokens.colors.secondaryText,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.End,
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .padding(start = 8.dp)
+                )
             }
         }
 
@@ -1858,6 +1901,7 @@ private fun PromptComposer(
     uiState: ChatUiState,
     isExhaustedLocked: Boolean,
     onPromptChanged: (String) -> Unit,
+    onCycleNetMode: () -> Unit = {},
     onSend: () -> Unit,
     onStop: () -> Unit,
     onUploadFiles: () -> Unit,
@@ -1874,6 +1918,28 @@ private fun PromptComposer(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            NetModeTogglePill(
+                mode = uiState.netMode,
+                isFetching = uiState.isLiveNetFetching,
+                onClick = onCycleNetMode
+            )
+            val note = uiState.liveNetStatusNote
+            if (uiState.isLiveNetFetching && !note.isNullOrBlank()) {
+                Text(
+                    text = note,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
         val attachedBitmap = uiState.attachedBitmap
         if (attachedBitmap != null) {
             Surface(

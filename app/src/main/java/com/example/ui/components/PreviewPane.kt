@@ -605,40 +605,97 @@ private fun SandboxedHtmlWebView(
         }
     }
 
+    var webViewInitError by remember { mutableStateOf<String?>(null) }
+    var renderProcessDead by remember { mutableStateOf(false) }
+
+    if (webViewInitError != null || renderProcessDead) {
+        androidx.compose.foundation.layout.Box(
+            modifier = modifier
+                .fillMaxSize()
+                .background(MaterialTheme.colorScheme.surfaceVariant)
+                .padding(16.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            androidx.compose.foundation.layout.Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = if (renderProcessDead) "Preview renderer stopped safely." else "WebView unavailable on this device.",
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = webViewInitError ?: "You can safely reload the preview without restarting the app.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Button(onClick = {
+                    webViewInitError = null
+                    renderProcessDead = false
+                }) {
+                    Text("Reload Preview")
+                }
+            }
+        }
+        return
+    }
+
     AndroidView(
         modifier = modifier,
         factory = { ctx ->
-            WebView(ctx).apply {
-                settings.javaScriptEnabled = true
-                settings.domStorageEnabled = true
-                settings.allowFileAccess = false
-                settings.allowContentAccess = false
-                settings.cacheMode = WebSettings.LOAD_NO_CACHE
-                addJavascriptInterface(PreviewJsErrorBridge(onRuntimeError), "AndroidPreviewBridge")
-                webChromeClient = object : WebChromeClient() {
-                    override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
-                        if (consoleMessage?.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
-                            onRuntimeError("${consoleMessage.message()} (line ${consoleMessage.lineNumber()})")
+            try {
+                WebView(ctx).apply {
+                    settings.javaScriptEnabled = true
+                    settings.domStorageEnabled = true
+                    settings.allowFileAccess = false
+                    settings.allowContentAccess = false
+                    settings.cacheMode = WebSettings.LOAD_NO_CACHE
+                    addJavascriptInterface(PreviewJsErrorBridge(onRuntimeError), "AndroidPreviewBridge")
+                    webChromeClient = object : WebChromeClient() {
+                        override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                            if (consoleMessage?.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+                                onRuntimeError("${consoleMessage.message()} (line ${consoleMessage.lineNumber()})")
+                            }
+                            return super.onConsoleMessage(consoleMessage)
                         }
-                        return super.onConsoleMessage(consoleMessage)
+                    }
+                    webViewClient = object : WebViewClient() {
+                        override fun onReceivedError(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                            error: WebResourceError?
+                        ) {
+                            error?.description?.toString()?.let(onRuntimeError)
+                        }
+
+                        override fun onRenderProcessGone(
+                            view: WebView?,
+                            detail: android.webkit.RenderProcessGoneDetail?
+                        ): Boolean {
+                            renderProcessDead = true
+                            onRuntimeError("WebView renderer process exited; isolated safely.")
+                            return true
+                        }
                     }
                 }
-                webViewClient = object : WebViewClient() {
-                    override fun onReceivedError(
-                        view: WebView?,
-                        request: WebResourceRequest?,
-                        error: WebResourceError?
-                    ) {
-                        error?.description?.toString()?.let(onRuntimeError)
-                    }
-                }
+            } catch (t: Throwable) {
+                val msg = t.localizedMessage ?: t::class.java.simpleName
+                webViewInitError = msg
+                onRuntimeError("WebView init error: $msg")
+                android.view.View(ctx)
             }
         },
-        update = { webView ->
+        update = { view ->
+            val webView = view as? WebView ?: return@AndroidView
             val tagKey = "${instrumentedHtml.hashCode()}_$refreshNonce"
             if (webView.tag != tagKey) {
                 webView.tag = tagKey
-                webView.loadDataWithBaseURL(null, instrumentedHtml, "text/html", "UTF-8", null)
+                runCatching {
+                    webView.loadDataWithBaseURL(null, instrumentedHtml, "text/html", "UTF-8", null)
+                }.onFailure { err ->
+                    onRuntimeError("WebView load failed: ${err.localizedMessage ?: "unknown"}")
+                }
             }
         }
     )
