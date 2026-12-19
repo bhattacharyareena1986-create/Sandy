@@ -13,7 +13,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -48,6 +50,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import com.example.data.models.TaskState
 import com.example.data.models.TaskStateMachine
@@ -91,6 +94,7 @@ fun TopIntelligenceControlBar(
     carbonFusionStatus: EngineOperationalStatus = EngineOperationalStatus.READY,
     carbonFusionStatusDetail: String = "",
     frontierAccessMatrices: List<ModelAccessVerificationMatrix> = emptyList(),
+    activeFusedModelNames: List<String> = emptyList(),
     onOpenEngineBlueprints: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
@@ -159,6 +163,10 @@ fun TopIntelligenceControlBar(
             thinkingMode = thinkingMode,
             onSelectThinkingMode = onSelectThinkingMode
         )
+
+        if (FrontierEngineCatalog.isCompoundEngineId(selectedModelId) && activeFusedModelNames.isNotEmpty()) {
+            TopFusedModelsDropdownPill(fusedModelNames = activeFusedModelNames)
+        }
 
         if (isGenerating && thinkingStartedAtMs != null) {
             val elapsedMs = if (TaskStateMachine.isActiveTimerRunning(taskState)) {
@@ -363,7 +371,8 @@ fun ModelSelectorDropdownPill(
                     style = MaterialTheme.typography.labelLarge,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    color = tokens.colors.primaryText
+                    color = tokens.colors.primaryText,
+                    modifier = Modifier.widthIn(max = 300.dp)
                 )
                 Icon(
                     imageVector = Icons.Outlined.KeyboardArrowDown,
@@ -378,9 +387,12 @@ fun ModelSelectorDropdownPill(
             expanded = expanded,
             onDismissRequest = { expanded = false },
             scrollState = menuScrollState,
+            offset = DpOffset(0.dp, 6.dp),
             modifier = Modifier
+                .statusBarsPadding()
                 .background(tokens.colors.elevatedBackground)
-                .heightIn(max = 540.dp)
+                .widthIn(min = 320.dp, max = 400.dp)
+                .heightIn(max = 520.dp)
         ) {
             DropdownMenuItem(
                 enabled = false,
@@ -409,7 +421,28 @@ fun ModelSelectorDropdownPill(
             )
 
             val normalizedSelected = FrontierEngineCatalog.normalizeEngineId(selectedModelId)
-            FrontierEngineCatalog.allTopFormulaAndFusionEngines.forEach { engineDesc ->
+            val authorizedStatuses = setOf(
+                EngineOperationalStatus.READY,
+                EngineOperationalStatus.LIMITED,
+                EngineOperationalStatus.PARTIALLY_AVAILABLE
+            )
+            val visibleCompoundEngines = FrontierEngineCatalog.allTopFormulaAndFusionEngines.filter { engineDesc ->
+                if (engineDesc.id == FrontierEngineId.SUPER_MIXED) {
+                    true
+                } else {
+                    val hasLiveFlag = when (engineDesc.id) {
+                        FrontierEngineId.CARBON_4 -> engineRuntimeStatus.engines.carbon4LiveApi
+                        FrontierEngineId.NEON_4 -> engineRuntimeStatus.engines.neon4LiveApi
+                        FrontierEngineId.ASTRA_6_3 -> engineRuntimeStatus.engines.astra63LiveApi
+                        FrontierEngineId.OPUS_5_5 -> engineRuntimeStatus.engines.opus55LiveApi
+                        else -> false
+                    }
+                    val matrixAuthorized = frontierAccessMatrices.find { it.modelId == engineDesc.canonicalModelId }
+                        ?.operationalStatus in authorizedStatuses
+                    hasLiveFlag || matrixAuthorized
+                }
+            }
+            visibleCompoundEngines.forEach { engineDesc ->
                 val isSelected = FrontierEngineCatalog.isCompoundEngineId(selectedModelId) &&
                     normalizedSelected == engineDesc.id
                 val tierLabel = FrontierEngineCatalog.liveTierLabelForEngine(engineDesc.id, engineRuntimeStatus)
@@ -530,8 +563,7 @@ fun ModelSelectorDropdownPill(
                 com.example.models.HostingProvider.OPENROUTER_FREE,
                 com.example.models.HostingProvider.GROQ,
                 com.example.models.HostingProvider.MISTRAL_DIRECT,
-                com.example.models.HostingProvider.CEREBRAS,
-                com.example.models.HostingProvider.GITHUB_MODELS
+                com.example.models.HostingProvider.CEREBRAS
             )
             var runningRank = 7
             providerOrder.forEach { provider ->
@@ -544,7 +576,6 @@ fun ModelSelectorDropdownPill(
                         com.example.models.HostingProvider.GROQ -> "Groq Ultra-Fast" to "GROQ"
                         com.example.models.HostingProvider.MISTRAL_DIRECT -> "Mistral AI" to "MISTRAL"
                         com.example.models.HostingProvider.CEREBRAS -> "Cerebras" to "CEREBRAS"
-                        com.example.models.HostingProvider.GITHUB_MODELS -> "GitHub Models" to "GITHUB"
                         else -> provider.displayName to provider.id.uppercase()
                     }
                     DropdownMenuItem(
@@ -587,7 +618,7 @@ fun ModelSelectorDropdownPill(
                                             text = "#$displayRank ${item.model.modelName}",
                                             style = MaterialTheme.typography.bodyMedium,
                                             fontWeight = FontWeight.SemiBold,
-                                            maxLines = 1,
+                                            maxLines = 2,
                                             overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier.weight(1f, fill = false)
                                         )
@@ -621,77 +652,87 @@ fun ModelSelectorDropdownPill(
                 }
             }
 
-            HorizontalDivider(color = tokens.colors.divider)
-
-            DropdownMenuItem(
-                enabled = false,
-                onClick = {},
-                text = {
-                    Text(
-                        text = "FRONTIER RESEARCH MODELS (AUTH & BUDGET GATED)",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = tokens.colors.primaryAccent
-                    )
-                }
-            )
-
-            commercialDescriptors.forEach { desc ->
-                val isSelected = selectedModelId == desc.internalId
+            val authorizedCommercial = commercialDescriptors.filter { desc ->
                 val accessMatrix = frontierAccessMatrices.find { it.modelId == desc.officialModelId }
                 val opStatus = accessMatrix?.operationalStatus ?: EngineOperationalStatus.NOT_CONFIGURED
-                val statusColor = operationalStatusColor(opStatus)
+                opStatus == EngineOperationalStatus.READY ||
+                    opStatus == EngineOperationalStatus.LIMITED ||
+                    opStatus == EngineOperationalStatus.PARTIALLY_AVAILABLE
+            }
+
+            if (authorizedCommercial.isNotEmpty()) {
+                HorizontalDivider(color = tokens.colors.divider)
+
                 DropdownMenuItem(
-                    enabled = true,
-                    onClick = {
-                        onSelectModel(desc.internalId)
-                        expanded = false
-                    },
-                    trailingIcon = {
-                        if (isSelected) {
-                            Icon(Icons.Outlined.Check, contentDescription = "Selected", tint = tokens.colors.success)
-                        }
-                    },
+                    enabled = false,
+                    onClick = {},
                     text = {
-                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Text(
-                                    text = desc.modelName,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f, fill = false)
-                                )
-                                Surface(
-                                    color = tokens.colors.surfaceBackground,
-                                    shape = RoundedCornerShape(tokens.radii.pill),
-                                    modifier = Modifier.border(
-                                        1.dp,
-                                        statusColor.copy(alpha = 0.45f),
-                                        RoundedCornerShape(tokens.radii.pill)
-                                    )
+                        Text(
+                            text = "FRONTIER RESEARCH MODELS (AUTHORIZED)",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = tokens.colors.primaryAccent
+                        )
+                    }
+                )
+
+                authorizedCommercial.forEach { desc ->
+                    val isSelected = selectedModelId == desc.internalId
+                    val accessMatrix = frontierAccessMatrices.find { it.modelId == desc.officialModelId }
+                    val opStatus = accessMatrix?.operationalStatus ?: EngineOperationalStatus.NOT_CONFIGURED
+                    val statusColor = operationalStatusColor(opStatus)
+                    DropdownMenuItem(
+                        enabled = true,
+                        onClick = {
+                            onSelectModel(desc.internalId)
+                            expanded = false
+                        },
+                        trailingIcon = {
+                            if (isSelected) {
+                                Icon(Icons.Outlined.Check, contentDescription = "Selected", tint = tokens.colors.success)
+                            }
+                        },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
                                     Text(
-                                        text = opStatus.label,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = statusColor,
-                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                        text = desc.modelName,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
                                     )
+                                    Surface(
+                                        color = tokens.colors.surfaceBackground,
+                                        shape = RoundedCornerShape(tokens.radii.pill),
+                                        modifier = Modifier.border(
+                                            1.dp,
+                                            statusColor.copy(alpha = 0.45f),
+                                            RoundedCornerShape(tokens.radii.pill)
+                                        )
+                                    ) {
+                                        Text(
+                                            text = opStatus.label,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = statusColor,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                        )
+                                    }
                                 }
+                                Text(
+                                    text = "${desc.originCompany.displayName} • ${desc.hostingProvider.displayName} • ${desc.contextWindow / 1000}K ctx",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = tokens.colors.secondaryText
+                                )
                             }
-                            Text(
-                                text = "${desc.originCompany.displayName} • ${desc.hostingProvider.displayName} • ${desc.contextWindow / 1000}K ctx",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = tokens.colors.secondaryText
-                            )
-                        }
-                    },
-                    modifier = Modifier.testTag("model_option_${desc.internalId}")
-                )
+                        },
+                        modifier = Modifier.testTag("model_option_${desc.internalId}")
+                    )
+                }
             }
         }
     }
@@ -748,6 +789,7 @@ fun ThinkingModeDropdownPill(
         DropdownMenu(
             expanded = expanded,
             onDismissRequest = { expanded = false },
+            offset = DpOffset(0.dp, 6.dp),
             modifier = Modifier.background(tokens.colors.elevatedBackground)
         ) {
             ThinkingModeManager.allModes().forEach { mode ->
@@ -777,6 +819,88 @@ fun ThinkingModeDropdownPill(
                         }
                     },
                     modifier = Modifier.testTag("thinking_option_${mode.name.lowercase()}")
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TopFusedModelsDropdownPill(
+    fusedModelNames: List<String>,
+    modifier: Modifier = Modifier
+) {
+    val tokens = SuperMixedDesign.tokens
+    var expanded by remember { mutableStateOf(false) }
+
+    Box(modifier = modifier) {
+        Surface(
+            color = tokens.colors.elevatedBackground,
+            shape = RoundedCornerShape(tokens.radii.pill),
+            modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .tactilePressScale()
+                .clip(RoundedCornerShape(tokens.radii.pill))
+                .border(1.dp, tokens.colors.primaryAccent.copy(alpha = 0.4f), RoundedCornerShape(tokens.radii.pill))
+                .clickable { expanded = true }
+                .testTag("top_fused_models_chip")
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = "Fused Models (${fusedModelNames.size})",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = tokens.colors.primaryAccent,
+                    maxLines = 1
+                )
+                Icon(
+                    imageVector = Icons.Outlined.KeyboardArrowDown,
+                    contentDescription = "Show fused free models",
+                    tint = tokens.colors.secondaryText,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            offset = DpOffset(0.dp, 6.dp),
+            modifier = Modifier
+                .background(tokens.colors.elevatedBackground)
+                .widthIn(min = 260.dp, max = 360.dp)
+                .heightIn(max = 360.dp)
+                .testTag("top_fused_models_dropdown")
+        ) {
+            DropdownMenuItem(
+                enabled = false,
+                onClick = {},
+                text = {
+                    Text(
+                        text = "Active Free Models in SUPER MIXED (${fusedModelNames.size})",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = tokens.colors.primaryAccent
+                    )
+                }
+            )
+            HorizontalDivider(color = tokens.colors.divider)
+            fusedModelNames.forEach { modelName ->
+                DropdownMenuItem(
+                    onClick = { expanded = false },
+                    text = {
+                        Text(
+                            text = modelName,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = tokens.colors.primaryText,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 )
             }
         }

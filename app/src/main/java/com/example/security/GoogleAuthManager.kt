@@ -57,15 +57,24 @@ class GoogleAuthManager(private val appContext: Context) {
 
     fun authStateFlow(): Flow<FirebaseUser?> = auth.authStateFlow()
 
+    private fun resolveDefaultWebClientId(context: Context): String? {
+        return runCatching {
+            val resId = context.resources.getIdentifier("default_web_client_id", "string", context.packageName)
+            if (resId != 0) {
+                context.getString(resId)
+            } else {
+                null
+            }
+        }.getOrNull()?.takeIf { it.isNotBlank() }
+    }
+
     /**
      * Silent startup auto sign-in using GetGoogleIdOption (one credential option per request).
      */
     suspend fun attemptAutoSignIn(activityContext: Context): Boolean {
         if (auth.currentUser != null) return true
         val activity = activityContext.findActivity() ?: return false
-        val clientId = runCatching {
-            activityContext.getString(R.string.default_web_client_id)
-        }.getOrNull()?.takeIf { it.isNotBlank() } ?: return false
+        val clientId = resolveDefaultWebClientId(activityContext) ?: return false
 
         val credentialManager = CredentialManager.create(activityContext)
         val googleIdOption = GetGoogleIdOption.Builder()
@@ -101,11 +110,8 @@ class GoogleAuthManager(private val appContext: Context) {
         val activity = activityContext.findActivity()
             ?: return GoogleSignInOutcome.Error("Unable to launch Google Sign-In without an Activity context.")
 
-        val clientId = try {
-            activityContext.getString(R.string.default_web_client_id)
-        } catch (_: Exception) {
-            return GoogleSignInOutcome.Error("Google Sign-In configuration missing: default_web_client_id not found.")
-        }
+        val clientId = resolveDefaultWebClientId(activityContext)
+            ?: return GoogleSignInOutcome.Error("Google Sign-In configuration missing: default_web_client_id not found.")
         if (clientId.isBlank()) {
             return GoogleSignInOutcome.Error("Google Sign-In Web Client ID is empty.")
         }

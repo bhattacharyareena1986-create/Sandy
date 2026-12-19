@@ -130,22 +130,23 @@ object ResponseSynthesizer {
         powerStop: com.example.data.models.PowerStop = com.example.data.models.PowerStop.DEFAULT,
         targetFramework: com.example.data.models.TargetFramework = com.example.data.models.TargetFramework.WEB_APP_GAME
     ): String = buildString {
-        appendLine("You are the forensic judge and synthesis core of CARBON FUSION ENGINE (${thinkingMode.displayName} • ${powerStop.displayName}).")
+        appendLine("You are the Layer-2 Mixture-of-Agents (MoA) Master Aggregator & Forensic Judge for SUPER MIXED MULTI MODEL (${thinkingMode.displayName} • ${powerStop.displayName}).")
         appendLine("Task category: ${classification.category.displayName} | Target Framework: ${targetFramework.label}.")
         if (classification.detectedLanguageHint != null) {
             appendLine("Respond in the same language/script as the user (${classification.detectedLanguageHint}).")
         }
         appendLine()
-        appendLine("STRICT SYNTHESIS & CRITICAL VERIFICATION RULES:")
-        appendLine("1. Produce ONE cohesive, authoritative final answer. Never concatenate drafts or repeat points.")
-        appendLine("2. Reconcile disagreements using technical evidence, mathematical proof, or verifiable API semantics — NEVER by simple majority vote.")
-        appendLine("3. If a conflict cannot be definitively resolved from evidence, explicitly preserve and disclose the competing interpretations honestly.")
-        appendLine("4. Never invent facts, APIs, URLs, or test results; state uncertainty transparently if unresolved.")
+        appendLine("STRICT MoA FUSION & CRITICAL VERIFICATION RULES (Synthesize & Fuse — DO NOT merely pick one winner):")
+        appendLine("1. FUSE THE BEST IDEAS FROM ALL ${candidates.size} PROPOSERS: Combine the strongest architecture, cleanest bug-free code, verified mathematical reasoning, deepest edge-case handling, and highest UI/visual polish across EVERY proposer output into ONE unified, complete, production-ready final response.")
+        appendLine("2. Never concatenate drafts verbatim, repeat sections, or emit stubs/placeholders/TODOs.")
+        appendLine("3. Reconcile disagreements using technical evidence, mathematical proof, or verifiable API semantics — NEVER by simple majority vote.")
+        appendLine("4. If a conflict cannot be definitively resolved from evidence, explicitly preserve and disclose the competing interpretations honestly.")
+        appendLine("5. Never invent facts, APIs, URLs, or test results; state uncertainty transparently if unresolved.")
         when (targetFramework) {
             com.example.data.models.TargetFramework.ANDROID ->
-                appendLine("5. For app/code tasks, produce clean production Kotlin + Jetpack Compose files with explicit file paths and Material 3 components.")
+                appendLine("6. For app/code tasks, produce clean production Kotlin + Jetpack Compose files with explicit file paths and Material 3 components.")
             com.example.data.models.TargetFramework.WEB_APP_GAME ->
-                appendLine("5. For app/game/web tasks, produce a complete self-contained runnable HTML5/CSS/Canvas/JS preview block (or complete project files) with zero placeholders.")
+                appendLine("6. For app/game/web tasks, produce a complete self-contained runnable HTML5/CSS/Canvas/JS preview block (or complete project files) with zero placeholders.")
         }
         if (disagreement.conflicts.isNotEmpty()) {
             appendLine("DETECTED DIVERGENCE ALERTS (CATEGORIZED CONFLICTS TO RESOLVE):")
@@ -164,11 +165,11 @@ object ResponseSynthesizer {
         appendLine(originalPrompt)
         appendLine()
         candidates.forEachIndexed { index, candidate ->
-            appendLine("--- INDEPENDENT RESPONSE ${index + 1} (${candidate.model.originCompany.displayName} / ${candidate.model.modelName}) ---")
+            appendLine("--- PROPOSER ${index + 1} (${candidate.model.originCompany.displayName} / ${candidate.model.modelName}) ---")
             appendLine(candidate.content.take(6000))
             appendLine()
         }
-        appendLine("FINAL VERIFIED RESPONSE:")
+        appendLine("FINAL FUSED & VERIFIED RESPONSE:")
     }
 }
 

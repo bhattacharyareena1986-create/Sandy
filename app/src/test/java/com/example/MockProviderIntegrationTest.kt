@@ -97,7 +97,7 @@ class MockProviderIntegrationTest {
 
         val recorded = primaryServer.takeRequest()
         val sentJson = JSONObject(recorded.body.readUtf8())
-        assertEquals("xhigh", sentJson.optString("reasoning_effort"))
+        assertEquals("high", sentJson.optString("reasoning_effort"))
         assertEquals("parsed", sentJson.optString("reasoning_format"))
         // Verify messages never attach an invalid name field
         val messagesArr = sentJson.getJSONArray("messages")

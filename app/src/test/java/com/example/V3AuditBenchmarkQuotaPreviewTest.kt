@@ -103,15 +103,15 @@ class V3AuditBenchmarkQuotaPreviewTest {
         assertNull(llamaCritical.groqReasoningFormat)
         assertTrue(llamaCritical.usesStructuredPromptVerification)
 
-        // OpenAI GPT-OSS-120B accepts reasoning_effort ("low" -> "high" -> "xhigh") + Groq parsed format
+        // OpenAI GPT-OSS-120B accepts reasoning_effort strictly ("low" | "medium" | "high") + Groq parsed format
         val gptOss = registry.getModelById("groq_openai_gpt_oss_120b")!!
         val gptExtreme = NativeThinkingAdapter.resolveForModel(gptOss, ThinkingMode.SUPER_EXTREME, PowerStop.DEFAULT)
-        assertEquals("xhigh", gptExtreme.openAiReasoningEffort)
+        assertEquals("high", gptExtreme.openAiReasoningEffort)
         assertEquals("parsed", gptExtreme.groqReasoningFormat)
         val gptUltimatePower = NativeThinkingAdapter.resolveForModel(gptOss, ThinkingMode.NORMAL, PowerStop.ULTIMATE_MAX_POWER)
         assertEquals("high", gptUltimatePower.openAiReasoningEffort)
         val gptMaxPower = NativeThinkingAdapter.resolveForModel(gptOss, ThinkingMode.NORMAL, PowerStop.MAXIMUM_POWER)
-        assertEquals("xhigh", gptMaxPower.openAiReasoningEffort)
+        assertEquals("high", gptMaxPower.openAiReasoningEffort)
         assertEquals("low", NativeThinkingAdapter.resolveForModel(gptOss, ThinkingMode.NORMAL, PowerStop.DEFAULT).openAiReasoningEffort)
 
         // Nemotron Nano uses OpenRouter reasoning={"enabled":true}
@@ -363,7 +363,11 @@ class V3AuditBenchmarkQuotaPreviewTest {
         openHelper.close()
 
         val migratedDb = Room.databaseBuilder(context, SuperMixedDatabase::class.java, dbName)
-            .addMigrations(SuperMixedDatabase.MIGRATION_1_2, SuperMixedDatabase.MIGRATION_2_3)
+            .addMigrations(
+                SuperMixedDatabase.MIGRATION_1_2,
+                SuperMixedDatabase.MIGRATION_2_3,
+                SuperMixedDatabase.MIGRATION_3_4
+            )
             .allowMainThreadQueries()
             .build()
         try {
@@ -413,7 +417,11 @@ class V3AuditBenchmarkQuotaPreviewTest {
         openHelper.close()
 
         val migratedDb = Room.databaseBuilder(context, SuperMixedDatabase::class.java, dbName)
-            .addMigrations(SuperMixedDatabase.MIGRATION_1_2, SuperMixedDatabase.MIGRATION_2_3)
+            .addMigrations(
+                SuperMixedDatabase.MIGRATION_1_2,
+                SuperMixedDatabase.MIGRATION_2_3,
+                SuperMixedDatabase.MIGRATION_3_4
+            )
             .allowMainThreadQueries()
             .build()
         try {
@@ -425,6 +433,57 @@ class V3AuditBenchmarkQuotaPreviewTest {
                 assertNull(msgs.first().terminalState)
                 assertNull(msgs.first().stepsJson)
                 assertNull(msgs.first().activityEventsJson)
+                assertTrue(migratedDb.geminiTestReportDao().observeAllReports().first().isEmpty())
+            }
+        } finally {
+            migratedDb.close()
+            context.deleteDatabase(dbName)
+        }
+    }
+
+    @Test
+    fun `room database MIGRATION_3_4 preserves v3 messages and creates gemini_test_reports table`() {
+        val dbName = "migration_test_v3_to_v4.db"
+        context.deleteDatabase(dbName)
+
+        val openHelper = FrameworkSQLiteOpenHelperFactory().create(
+            androidx.sqlite.db.SupportSQLiteOpenHelper.Configuration.builder(context)
+                .name(dbName)
+                .callback(object : androidx.sqlite.db.SupportSQLiteOpenHelper.Callback(3) {
+                    override fun onCreate(db: SupportSQLiteDatabase) {
+                        db.execSQL("CREATE TABLE IF NOT EXISTS conversations (id TEXT NOT NULL PRIMARY KEY, title TEXT NOT NULL, createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL, lastMessagePreview TEXT NOT NULL, messageCount INTEGER NOT NULL)")
+                        db.execSQL("CREATE TABLE IF NOT EXISTS messages (id TEXT NOT NULL PRIMARY KEY, conversationId TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, timestamp INTEGER NOT NULL, taskCategory TEXT, routingSummary TEXT, latencyMs INTEGER, isError INTEGER NOT NULL, attachmentUri TEXT, thinkingMode TEXT, ensembleMode TEXT, tracesJson TEXT, artifactsJson TEXT, previewHtml TEXT, modelDisplayName TEXT, terminalState TEXT, stepsJson TEXT, activityEventsJson TEXT, FOREIGN KEY(conversationId) REFERENCES conversations(id) ON DELETE CASCADE)")
+                        db.execSQL("CREATE INDEX IF NOT EXISTS index_messages_conversationId ON messages(conversationId)")
+                        db.execSQL("CREATE TABLE IF NOT EXISTS usage_records (id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, providerId TEXT NOT NULL, modelId TEXT NOT NULL, taskCategory TEXT NOT NULL, success INTEGER NOT NULL, httpStatus INTEGER, latencyMs INTEGER NOT NULL, promptTokens INTEGER, completionTokens INTEGER, timestamp INTEGER NOT NULL)")
+                        db.execSQL("CREATE TABLE IF NOT EXISTS deferred_tasks (id TEXT NOT NULL PRIMARY KEY, conversationId TEXT NOT NULL, prompt TEXT NOT NULL, selectedEngineId TEXT NOT NULL, thinkingMode TEXT NOT NULL, blockedProviderId TEXT NOT NULL, exhaustionType TEXT NOT NULL, nextRetryAtEpochMs INTEGER NOT NULL, attemptCount INTEGER NOT NULL, maxAttempts INTEGER NOT NULL, status TEXT NOT NULL, lastError TEXT, createdAtEpochMs INTEGER NOT NULL, updatedAtEpochMs INTEGER NOT NULL)")
+                        db.execSQL("CREATE INDEX IF NOT EXISTS index_deferred_tasks_status_nextRetryAtEpochMs ON deferred_tasks(status, nextRetryAtEpochMs)")
+                        db.execSQL("CREATE TABLE IF NOT EXISTS project_versions (id TEXT NOT NULL PRIMARY KEY, conversationId TEXT NOT NULL, versionNumber INTEGER NOT NULL, summary TEXT NOT NULL, filesJson TEXT NOT NULL, previewHtml TEXT, createdAtEpochMs INTEGER NOT NULL)")
+                        db.execSQL("CREATE INDEX IF NOT EXISTS index_project_versions_conversationId_versionNumber ON project_versions(conversationId, versionNumber)")
+                        db.execSQL("INSERT INTO conversations VALUES ('c3', 'V3 Thread', 1000, 2000, 'V3 Msg', 1)")
+                        db.execSQL("INSERT INTO messages VALUES ('m3', 'c3', 'assistant', 'V3 Reply', 1500, 'Coding', 'Normal', 250, 0, NULL, 'Normal', 'SINGLE_FAST_ROUTE', NULL, NULL, NULL, 'GPT-OSS 120B', 'COMPLETED', NULL, NULL)")
+                    }
+                    override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+                })
+                .build()
+        )
+        openHelper.writableDatabase.close()
+        openHelper.close()
+
+        val migratedDb = Room.databaseBuilder(context, SuperMixedDatabase::class.java, dbName)
+            .addMigrations(
+                SuperMixedDatabase.MIGRATION_1_2,
+                SuperMixedDatabase.MIGRATION_2_3,
+                SuperMixedDatabase.MIGRATION_3_4
+            )
+            .allowMainThreadQueries()
+            .build()
+        try {
+            runBlocking {
+                val msgs = migratedDb.conversationDao().observeMessagesForConversation("c3").first()
+                assertEquals(1, msgs.size)
+                assertEquals("V3 Reply", msgs.first().content)
+                assertEquals("COMPLETED", msgs.first().terminalState)
+                assertTrue(migratedDb.geminiTestReportDao().observeAllReports().first().isEmpty())
             }
         } finally {
             migratedDb.close()

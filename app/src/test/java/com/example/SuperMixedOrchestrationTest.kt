@@ -161,9 +161,11 @@ class SuperMixedOrchestrationTest {
         assertFalse(simplePlan.useEnsemble)
         assertTrue(simplePlan.primaryModel!!.isStrictlyZeroCost)
 
-        // MAXIMUM_POWER pools ALL healthy configured models in parallel
+        // MAXIMUM_POWER pools ALL healthy configured models in parallel for substantive tasks
+        // (trivial greetings like "Hi!" intentionally bypass heavy MoA to return instant plain text)
+        val complexClass = TaskClassifier.classify("Design a fault-tolerant distributed cache architecture with eviction policies")
         val maxPowerPlan = router.buildRoutingPlan(
-            classification = simpleClass,
+            classification = complexClass,
             configuredProviders = configured,
             healthMap = quota.healthSnapshots.value,
             collaborationEnabled = true,

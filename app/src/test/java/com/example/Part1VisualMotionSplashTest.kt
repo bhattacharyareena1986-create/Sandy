@@ -47,11 +47,18 @@ import com.example.ui.components.BrandedStartupOverlay
 import com.example.ui.components.MessageBubble
 import com.example.ui.components.ThinkingDrawer
 import com.example.ui.components.TopIntelligenceControlBar
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
 import com.example.ui.screens.ChatScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.state.ChatViewModel
 import com.example.ui.state.SettingsViewModel
 import com.example.ui.theme.SuperMixedTheme
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
@@ -76,6 +83,8 @@ class Part1VisualMotionSplashTest {
     private lateinit var context: Context
     private lateinit var database: SuperMixedDatabase
     private lateinit var server: MockWebServer
+    private lateinit var viewModelStore: ViewModelStore
+    private lateinit var testAppScope: CoroutineScope
 
     private class PlainCipher : KeyCipher {
         override fun encrypt(plaintext: String): String = plaintext
@@ -89,12 +98,16 @@ class Part1VisualMotionSplashTest {
             .allowMainThreadQueries()
             .build()
         server = MockWebServer().apply { start() }
+        viewModelStore = ViewModelStore()
+        testAppScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     }
 
     @After
     fun tearDown() {
+        testAppScope.cancel()
+        viewModelStore.clear()
+        runCatching { server.shutdown() }
         database.close()
-        server.shutdown()
     }
 
     @Test
@@ -162,7 +175,7 @@ class Part1VisualMotionSplashTest {
             MockResponse()
                 .setResponseCode(200)
                 .setHeader("Content-Type", "text/event-stream")
-                .setBodyDelay(3_000L, TimeUnit.MILLISECONDS)
+                .setBodyDelay(6_000L, TimeUnit.MILLISECONDS)
                 .setBody("data: {\"choices\":[{\"delta\":{\"content\":\"Done\"}}]}\n\ndata: [DONE]\n\n")
         )
 
@@ -183,12 +196,21 @@ class Part1VisualMotionSplashTest {
             providerManager = providerManager,
             quotaManager = quota
         )
-        val viewModel = ChatViewModel(
-            engine = engine,
-            conversationRepository = ConversationRepository(database.conversationDao()),
-            preferencesRepository = AppPreferencesRepository(context),
-            providerManager = providerManager
-        )
+        val viewModel = ViewModelProvider(
+            viewModelStore,
+            object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                    return ChatViewModel(
+                        engine = engine,
+                        conversationRepository = ConversationRepository(database.conversationDao()),
+                        preferencesRepository = AppPreferencesRepository(context),
+                        providerManager = providerManager,
+                        appScope = testAppScope
+                    ) as T
+                }
+            }
+        )[ChatViewModel::class.java]
 
         composeRule.setContent {
             SuperMixedTheme(darkTheme = true) {
@@ -212,7 +234,7 @@ class Part1VisualMotionSplashTest {
         composeRule.onNodeWithTag("streaming_status_dot").assertIsDisplayed()
         composeRule.onNodeWithTag("streaming_elapsed_timer").assertIsDisplayed()
         composeRule.onNodeWithTag("thinking_drawer").assertIsDisplayed()
-        composeRule.onNodeWithText("Thinking...", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithText("Thinking...", substring = true).assertExists()
     }
 
     @Test

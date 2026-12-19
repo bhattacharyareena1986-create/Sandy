@@ -2,11 +2,11 @@ package com.example
 
 import com.example.data.models.PowerStop
 import com.example.data.models.ThinkingMode
-import com.example.fusion.Fable52EffortMapper
-import com.example.fusion.FableBlueprintRegistry
-import com.example.fusion.FableEffort
-import com.example.fusion.FablePromptParams
-import com.example.fusion.compileFableXmlPrompt
+import com.example.fusion.AdaptiveBlueprintRegistry
+import com.example.fusion.AdaptiveEffort
+import com.example.fusion.AdaptiveEffortMapper
+import com.example.fusion.AdaptivePromptParams
+import com.example.fusion.compileAdaptiveXmlPrompt
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
@@ -17,14 +17,14 @@ import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [33])
-class Fable52EngineTest {
+class AdaptiveEngineTest {
 
     @Test
-    fun `test fable xml prompt compilation`() {
-        val xml = compileFableXmlPrompt(
-            FablePromptParams(
+    fun `test adaptive xml prompt compilation`() {
+        val xml = compileAdaptiveXmlPrompt(
+            AdaptivePromptParams(
                 userTask = "Build a rocket simulation app",
-                effort = FableEffort.HIGH,
+                effort = AdaptiveEffort.HIGH,
                 ownershipMode = "full-owner",
                 completionEnforced = true
             )
@@ -38,17 +38,17 @@ class Fable52EngineTest {
     }
 
     @Test
-    fun `test effort level mapping`() {
-        val effortDefault = Fable52EffortMapper.mapPowerStop(PowerStop.DEFAULT, ThinkingMode.NORMAL)
-        val effortMax = Fable52EffortMapper.mapPowerStop(PowerStop.MAXIMUM_POWER, ThinkingMode.SUPER_EXTREME)
+    fun `test adaptive effort level mapping`() {
+        val effortDefault = AdaptiveEffortMapper.mapPowerStop(PowerStop.DEFAULT, ThinkingMode.NORMAL)
+        val effortMax = AdaptiveEffortMapper.mapPowerStop(PowerStop.MAXIMUM_POWER, ThinkingMode.SUPER_EXTREME)
 
-        assertEquals(FableEffort.MEDIUM, effortDefault)
-        assertEquals(FableEffort.XHIGH, effortMax)
+        assertEquals(AdaptiveEffort.MEDIUM, effortDefault)
+        assertEquals(AdaptiveEffort.XHIGH, effortMax)
     }
 
     @Test
-    fun `test fable blueprint registry`() {
-        val blueprints = FableBlueprintRegistry.getBlueprints()
+    fun `test adaptive blueprint registry`() {
+        val blueprints = AdaptiveBlueprintRegistry.getBlueprints()
         assertTrue(blueprints.size >= 5)
         assertNotNull(blueprints.find { it.id == "adaptive_interleaved_thinker" })
         assertNotNull(blueprints.find { it.id == "completion_honesty_gate" })

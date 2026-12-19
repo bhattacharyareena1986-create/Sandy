@@ -116,6 +116,87 @@ class ConversationRepository(
         return message
     }
 
+    suspend fun upsertAssistantProgress(
+        conversationId: String,
+        messageId: String,
+        createdAtTimestamp: Long,
+        content: String,
+        taskCategory: String? = null,
+        routingSummary: String? = null,
+        latencyMs: Long? = null,
+        isError: Boolean = false,
+        thinkingMode: String? = null,
+        ensembleMode: String? = null,
+        traces: List<ProviderCallTrace> = emptyList(),
+        artifacts: List<GeneratedArtifactFile> = emptyList(),
+        previewHtml: String? = null,
+        modelDisplayName: String? = null,
+        terminalState: String? = null,
+        steps: List<ExecutionStepItem> = emptyList(),
+        activityEvents: List<ActivityEventItem> = emptyList(),
+        syncToCloud: Boolean = false
+    ): MessageEntity {
+        val message = MessageEntity(
+            id = messageId,
+            conversationId = conversationId,
+            role = "assistant",
+            content = content,
+            timestamp = createdAtTimestamp,
+            taskCategory = taskCategory,
+            routingSummary = routingSummary,
+            latencyMs = latencyMs,
+            isError = isError,
+            attachmentUri = null,
+            thinkingMode = thinkingMode,
+            ensembleMode = ensembleMode,
+            tracesJson = if (traces.isNotEmpty()) encodeTracesJson(traces) else null,
+            artifactsJson = if (artifacts.isNotEmpty()) ProjectVersionManager.encodeFilesJson(artifacts) else null,
+            previewHtml = previewHtml,
+            modelDisplayName = modelDisplayName,
+            terminalState = terminalState,
+            stepsJson = if (steps.isNotEmpty()) encodeStepsJson(steps) else null,
+            activityEventsJson = if (activityEvents.isNotEmpty()) encodeActivityEventsJson(activityEvents) else null
+        )
+        dao.insertMessage(message)
+
+        val existing = dao.getConversationById(conversationId)
+        val currentMessages = dao.getMessagesForConversationOnce(conversationId)
+        val previewText = content.trim().replace('\n', ' ').take(120)
+            .ifBlank { modelDisplayName?.let { "$it • Generating..." } ?: "Generating response..." }
+        val updatedConv = existing?.copy(
+            updatedAt = System.currentTimeMillis(),
+            lastMessagePreview = previewText,
+            messageCount = currentMessages.size
+        )
+        if (updatedConv != null) {
+            dao.updateConversation(updatedConv)
+            if (syncToCloud) {
+                runCatching { firestoreSync?.pushConversation(updatedConv) }
+            }
+        }
+        if (syncToCloud) {
+            runCatching { firestoreSync?.pushMessage(message) }
+        }
+        return message
+    }
+
+    suspend fun getConversationSnapshot(conversationId: String): Pair<ConversationEntity, List<MessageEntity>>? {
+        val conv = dao.getConversationById(conversationId) ?: return null
+        val msgs = dao.getMessagesForConversationOnce(conversationId)
+        return conv to msgs
+    }
+
+    suspend fun restoreConversationSnapshot(
+        conversation: ConversationEntity,
+        messages: List<MessageEntity>
+    ) {
+        dao.restoreConversationSnapshot(conversation, messages)
+        runCatching {
+            firestoreSync?.pushConversation(conversation)
+            messages.forEach { firestoreSync?.pushMessage(it) }
+        }
+    }
+
     suspend fun deleteMessage(messageId: String) {
         dao.deleteMessageById(messageId)
     }

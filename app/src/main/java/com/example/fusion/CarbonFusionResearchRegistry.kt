@@ -118,11 +118,9 @@ object CarbonFusionResearchRegistry {
 
     const val RESEARCH_TIMESTAMP_ISO = "2026-12-17T02:07:11Z"
 
-    // Existing 2 frontier model IDs (preserved verbatim)
+    // Existing frontier model ID
     const val GEMINI_4_CARBON_MODEL_ID = "gemini-4-carbon"
-    const val CLAUDE_FABLE_5_2_MODEL_ID = "claude-fable-5-2"
     const val GEMINI_4_CARBON_INTERNAL_ID = "google_gemini_4_carbon"
-    const val CLAUDE_FABLE_5_2_INTERNAL_ID = "anthropic_claude_fable_5_2"
 
     // New 3 frontier model IDs
     const val GPT_6_3_ASTRA_MODEL_ID = "gpt-6.3-astra"
@@ -185,15 +183,6 @@ object CarbonFusionResearchRegistry {
             effectiveDateIso = "2026-12-17",
             sourceUrl = "https://docs.cloud.google.com/gemini/platform/models/gemini/4-carbon",
             note = "Estimated commercial reference rate pending live Vertex/Gemini billing tier lookup."
-        ),
-        CLAUDE_FABLE_5_2_MODEL_ID to ModelPricingRule(
-            modelId = CLAUDE_FABLE_5_2_MODEL_ID,
-            inputPer1M = 8.00,
-            cachedInputPer1M = 0.20,
-            outputPer1M = 40.00,
-            effectiveDateIso = "2026-12-17",
-            sourceUrl = "https://platform.claude.com/docs/en/models/fable-5-2/overview",
-            note = "Commercial Anthropic Console pricing ($8/$40 per 1M tokens, $0.20 cache read)."
         )
     )
 
@@ -232,16 +221,6 @@ object CarbonFusionResearchRegistry {
         ),
         ArtificialAnalysisBenchmarkRecord(
             indexVersion = "Artificial Analysis Intelligence Index (2026-12-17 Reference)",
-            modelId = CLAUDE_FABLE_5_2_MODEL_ID,
-            modelName = "Claude Fable 5.2",
-            reasoningSetting = "Adaptive Max",
-            score = 65.0,
-            observedDateIso = "2026-12-17",
-            sourceUrl = "https://platform.claude.com/docs/en/models/fable-5-2/overview",
-            methodologyNote = "Existing baseline flagship reference; evaluate per-workload rather than by aggregate score alone."
-        ),
-        ArtificialAnalysisBenchmarkRecord(
-            indexVersion = "Artificial Analysis Intelligence Index (2026-12-17 Reference)",
             modelId = GEMINI_4_CARBON_MODEL_ID,
             modelName = "Gemini 4 Carbon",
             reasoningSetting = "High",
@@ -271,25 +250,6 @@ object CarbonFusionResearchRegistry {
             cachingSpec = "Implicit (4,096-token min) & durable caching enabled by default; explicit cachedContent unsupported",
             officialPricingNote = "Commercial / Google Cloud Vertex / billed Gemini Platform access (not included in zero-cost Firebase Free Tier)",
             accessConditionsNote = "Requires authorized billing-enabled Google Gemini Platform key or Vertex enterprise project; gemini-4-carbon-cyber-permissive requires Fairwind Program enrollment."
-        ),
-        ResearchProvenanceRecord(
-            modelId = CLAUDE_FABLE_5_2_MODEL_ID,
-            displayName = "Anthropic Claude Fable 5.2",
-            providerName = "Anthropic Console (/v1/messages)",
-            officialDocsUrls = listOf(
-                "https://platform.claude.com/docs/en/models/fable-5-2/overview",
-                "https://anthropic.com/claude/fable"
-            ),
-            verifiedAtIso = RESEARCH_TIMESTAMP_ISO,
-            unifiedContextTokens = 200_000,
-            maxInputTokens = 200_000,
-            streamingMaxOutputTokens = 64_000,
-            nonStreamingMaxOutputTokens = 32_000,
-            supportedModalitiesSummary = "Text, Code, Vision, Structured Tool Calling, Interleaved Adaptive Reasoning",
-            reasoningControlSpec = "Messages API /v1/messages: thinking={type:\"adaptive\"}, output_config={effort:low|medium|high|xhigh|max}, tool_choice={type:\"auto\"}; omits temperature, top_p, top_k",
-            cachingSpec = "Prompt caching supported via cache reads ($0.20 / 1M input tokens)",
-            officialPricingNote = "Commercial API: $8.00 / 1M input tokens, $40.00 / 1M output tokens, $0.20 / 1M cache read (Claude Pro/Max consumer plans do NOT include API credits)",
-            accessConditionsNote = "Requires valid Anthropic Console commercial API key with billed credits & explicit owner spend authorization."
         ),
         ResearchProvenanceRecord(
             modelId = GPT_6_3_ASTRA_MODEL_ID,
@@ -375,14 +335,6 @@ object CarbonFusionResearchRegistry {
             targetModelId = GEMINI_4_CARBON_MODEL_ID,
             verificationLevel = CapabilityVerificationLevel.UNAVAILABLE,
             evidenceNote = "Restricted to Fairwind Program vetted organizations (gemini-4-carbon-cyber-permissive).",
-            verifiedAtIso = RESEARCH_TIMESTAMP_ISO
-        ),
-        VerifiedCapabilityEntry(
-            id = "cap_claude_fable_5_2_adaptive",
-            title = "Claude Fable 5.2: Adaptive Thinking & 5-Stop Effort Control",
-            targetModelId = CLAUDE_FABLE_5_2_MODEL_ID,
-            verificationLevel = CapabilityVerificationLevel.DOCUMENTED,
-            evidenceNote = "Documented at platform.claude.com: /v1/messages adaptive thinking + effort (low|medium|high|xhigh|max).",
             verifiedAtIso = RESEARCH_TIMESTAMP_ISO
         ),
         VerifiedCapabilityEntry(
@@ -547,42 +499,6 @@ object CarbonFusionResearchRegistry {
             isPromotedStable = true,
             supportsNativeThinking = true,
             reasoningEffortParamSupported = false
-        ),
-        ModelMetadata(
-            internalId = CLAUDE_FABLE_5_2_INTERNAL_ID,
-            modelName = "Anthropic Claude Fable 5.2",
-            originCompany = OriginCompany.ANTHROPIC,
-            hostingProvider = HostingProvider.ANTHROPIC_DIRECT,
-            officialModelId = CLAUDE_FABLE_5_2_MODEL_ID,
-            apiEndpoint = "https://api.anthropic.com/v1/messages",
-            inputPricePer1M = pricingRegistry[CLAUDE_FABLE_5_2_MODEL_ID]?.inputPer1M ?: 8.00,
-            outputPricePer1M = pricingRegistry[CLAUDE_FABLE_5_2_MODEL_ID]?.outputPer1M ?: 40.00,
-            freeTierEligibility = FreeTierEligibility.PAID_ONLY,
-            rateLimits = "Anthropic Commercial API ($8/1M in, $40/1M out)",
-            contextWindow = 200_000,
-            supportedModalities = setOf(
-                ModelModality.TEXT, ModelModality.CODE, ModelModality.VISION, ModelModality.JSON_MODE
-            ),
-            availabilityStatus = ModelAvailabilityStatus.NOT_CONFIGURED,
-            lastVerifiedTimestamp = RESEARCH_TIMESTAMP_ISO,
-            officialDocsUrl = "https://platform.claude.com/docs/en/models/fable-5-2/overview",
-            version = "fable-5-2",
-            capabilityProfile = ModelCapabilityProfile(
-                reasoningScore = 99,
-                codingScore = 99,
-                mathScore = 97,
-                multilingualScore = 95,
-                speedScore = 85,
-                synthesisScore = 99,
-                accuracyScore = 99,
-                instructionScore = 99,
-                reliabilityScore = 97,
-                researchToolsScore = 96
-            ),
-            isPromotedStable = true,
-            supportsNativeThinking = true,
-            reasoningEffortParamSupported = true,
-            supportsXhighEffort = true
         ),
         ModelMetadata(
             internalId = GPT_6_3_ASTRA_INTERNAL_ID,
@@ -770,8 +686,7 @@ object CarbonFusionResearchRegistry {
         isGenerating: Boolean,
         lastRunFailed: Boolean,
         geminiCarbonAccess: ModelAccessVerificationMatrix?,
-        claudeFableAccess: ModelAccessVerificationMatrix?,
-        frontierMatrices: List<ModelAccessVerificationMatrix> = listOfNotNull(geminiCarbonAccess, claudeFableAccess)
+        frontierMatrices: List<ModelAccessVerificationMatrix> = listOfNotNull(geminiCarbonAccess)
     ): Pair<EngineOperationalStatus, String> {
         if (isGenerating) {
             return EngineOperationalStatus.RUNNING to "Carbon Fusion orchestration actively running."
@@ -779,9 +694,9 @@ object CarbonFusionResearchRegistry {
         if (lastRunFailed && freeHealthyProviderCount == 0) {
             return EngineOperationalStatus.FAILED to "Last execution failed and no healthy providers remain."
         }
-        val matrices = frontierMatrices.ifEmpty { listOfNotNull(geminiCarbonAccess, claudeFableAccess) }
+        val matrices = frontierMatrices.ifEmpty { listOfNotNull(geminiCarbonAccess) }
         val frontierReady = matrices.filter { it.operationalStatus == EngineOperationalStatus.READY }
-        val totalFrontier = matrices.size.coerceAtLeast(2)
+        val totalFrontier = matrices.size.coerceAtLeast(1)
         val restrictedCount = matrices.count {
             it.operationalStatus == EngineOperationalStatus.ACCESS_RESTRICTED ||
                 it.operationalStatus == EngineOperationalStatus.UNAUTHORIZED

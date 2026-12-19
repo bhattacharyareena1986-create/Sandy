@@ -4,9 +4,11 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -19,20 +21,27 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.background
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.outlined.Assessment
+import androidx.compose.material.icons.outlined.BugReport
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.CloudSync
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteSweep
+import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Link
+import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Shield
-import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -45,6 +54,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.OutlinedButton
@@ -67,6 +77,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -75,11 +86,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.BuildConfig
+import com.example.audit.GeminiQaStage
 import com.example.data.models.TargetFramework
-import com.example.fusion.CapabilityVerificationLevel
-import com.example.fusion.CarbonFusionResearchRegistry
-import com.example.fusion.EngineOperationalStatus
-import com.example.fusion.ModelAccessVerificationMatrix
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import com.example.models.HostingProvider
 import com.example.models.ModelAvailabilityStatus
 import com.example.models.ModelMetadata
@@ -90,6 +101,7 @@ import com.example.repositories.CloudSyncStatus
 import com.example.ui.components.ModelsAndFusionReportContent
 import com.example.ui.state.ProviderUiItem
 import com.example.ui.state.SettingsViewModel
+import com.example.ui.state.SuperMixedProviderGroupUi
 import com.example.ui.theme.AnimatedStatusDot
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.SuperMixedDesign
@@ -128,7 +140,6 @@ fun SettingsScreen(
     val healthMap by viewModel.healthSnapshots.collectAsStateWithLifecycle()
     val usageStats by viewModel.usageStats.collectAsStateWithLifecycle()
     val auditReports by viewModel.powerAuditReports.collectAsStateWithLifecycle()
-    val benchmarkSummaries by viewModel.benchmarkSummaries.collectAsStateWithLifecycle()
     val requestRecords by viewModel.requestAuditRecords.collectAsStateWithLifecycle()
     val cooldowns by viewModel.quotaCooldowns.collectAsStateWithLifecycle()
     val deferredTasks by viewModel.deferredTasks.collectAsStateWithLifecycle()
@@ -140,8 +151,8 @@ fun SettingsScreen(
     var pendingFrameworkSwitch by remember { mutableStateOf<TargetFramework?>(null) }
     var inspectedSelection by remember { mutableStateOf<ModelInspectorSelection?>(null) }
     val keyDrafts = remember { mutableStateMapOf<HostingProvider, String>() }
-    var paidGeminiDraft by remember { mutableStateOf("") }
     val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
@@ -239,8 +250,442 @@ fun SettingsScreen(
                     .fillMaxWidth()
                     .testTag("settings_list"),
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 36.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                if (selectedTab == SettingsTab.ALL || selectedTab == SettingsTab.PROVIDERS || selectedTab == SettingsTab.FUSION_REPORT) {
+                    item(key = "section_super_mixed_active_fused") {
+                        SuperMixedActiveFusedModelsCard(
+                            activeCount = uiState.activeFusedModelsCount,
+                            groups = uiState.activeFusedProviderGroups,
+                            isRefreshing = uiState.isRefreshingFusedModels,
+                            onRefresh = { viewModel.refreshActiveFusedModels() }
+                        )
+                    }
+                }
+
+                // VERIFY ALL MODELS — HONEST LIVE DIAGNOSTIC RUNNER
+                if (selectedTab == SettingsTab.ALL || selectedTab == SettingsTab.PROVIDERS || selectedTab == SettingsTab.AUDIT) {
+                    item(key = "section_verify_all_models") {
+                        val verSummary = uiState.modelVerificationSummary
+                        val verDateFmt = remember { SimpleDateFormat("MMM dd, HH:mm:ss", Locale.US) }
+                        SettingsSectionCard(title = "Verify All Models — Live Truth Table") {
+                            Text(
+                                text = "Pings every registered \$0.00 model individually (max 3 concurrent, 15s timeout), logs exact HTTP status, latency, and server-returned JSON model ID to catch spoofing/redirects. Persisted across restarts.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Button(
+                                    onClick = { viewModel.verifyAllModels() },
+                                    enabled = !uiState.isVerifyingAllModels,
+                                    modifier = Modifier.testTag("settings_verify_all_models_button")
+                                ) {
+                                    if (uiState.isVerifyingAllModels) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp,
+                                            color = MaterialTheme.colorScheme.onPrimary
+                                        )
+                                        Spacer(Modifier.size(8.dp))
+                                        Text("Verifying...")
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Outlined.VerifiedUser,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(Modifier.size(6.dp))
+                                        Text("Verify All Models")
+                                    }
+                                }
+                                verSummary.lastRunEpochMs?.let { ts ->
+                                    Text(
+                                        text = "Last: ${verDateFmt.format(Date(ts))}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = tokens.colors.secondaryText
+                                    )
+                                }
+                            }
+                            uiState.verificationProgressText?.let { prog ->
+                                Text(
+                                    text = prog,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = tokens.colors.primaryAccent,
+                                    fontFamily = JetBrainsMonoFontFamily
+                                )
+                            }
+                            if (verSummary.total > 0) {
+                                Surface(
+                                    color = tokens.colors.elevatedBackground,
+                                    shape = RoundedCornerShape(tokens.radii.md),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .border(1.dp, tokens.colors.border, RoundedCornerShape(tokens.radii.md))
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = "Responded: ${verSummary.responded} | No Key: ${verSummary.noApiKey} | Failed/Skipped: ${verSummary.failedOrSkipped}" +
+                                                if (verSummary.mismatches > 0) " | MISMATCH: ${verSummary.mismatches}" else "",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (verSummary.mismatches > 0) tokens.colors.warning else tokens.colors.primaryText
+                                        )
+                                        if (verSummary.openRouterFreeRemaining != null || verSummary.openRouterFreeLimit != null) {
+                                            Text(
+                                                text = "OpenRouter free_model_daily_requests: ${verSummary.openRouterFreeRemaining ?: "?"} remaining" +
+                                                    (verSummary.openRouterFreeLimit?.let { " / $it limit" } ?: ""),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontFamily = JetBrainsMonoFontFamily,
+                                                color = tokens.colors.primaryAccent
+                                            )
+                                        }
+                                        HorizontalDivider(color = tokens.colors.border.copy(alpha = 0.5f))
+                                        verSummary.entries.forEach { entry ->
+                                            val diagStatus = com.example.audit.ModelVerificationSummary.diagnosticLabelFor(entry)
+                                            val statusColor = when {
+                                                entry.modelMismatchDetected -> tokens.colors.warning
+                                                entry.responseReceived -> tokens.colors.success
+                                                entry.httpStatus == "NO_API_KEY" -> tokens.colors.secondaryText
+                                                else -> tokens.colors.error
+                                            }
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(vertical = 3.dp)
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Text(
+                                                        text = entry.displayName,
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = tokens.colors.primaryText,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier.weight(1f)
+                                                    )
+                                                    Text(
+                                                        text = if (entry.latencyMillis > 0L) "$diagStatus • ${entry.latencyMillis}ms" else diagStatus,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        fontFamily = JetBrainsMonoFontFamily,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = statusColor
+                                                    )
+                                                }
+                                                Text(
+                                                    text = "${entry.modelId} • ${entry.provider}" +
+                                                        (entry.actualModelReturned?.let { " → returned: $it" }
+                                                            ?: if (entry.responseReceived) " → model ID not echoed" else ""),
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    fontFamily = JetBrainsMonoFontFamily,
+                                                    color = tokens.colors.secondaryText,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                entry.errorReason?.let { reason ->
+                                                    Text(
+                                                        text = reason,
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = if (entry.modelMismatchDetected) tokens.colors.warning else tokens.colors.error,
+                                                        maxLines = 2,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // GEMINI TEST — AUTONOMOUS QA SUITE
+                if (selectedTab == SettingsTab.ALL || selectedTab == SettingsTab.PROVIDERS || selectedTab == SettingsTab.AUDIT) {
+                    item(key = "section_gemini_test") {
+                        val qaState = uiState.qaState
+                        val activeReport = qaState.latestReport ?: uiState.savedQaReports.firstOrNull()
+                        val dateFmt = remember { SimpleDateFormat("MMM dd, HH:mm:ss", Locale.US) }
+                        SettingsSectionCard(title = "Gemini Test — Autonomous QA Suite") {
+                            Text(
+                                text = "Autonomous 4-stage engine verification: Static Code Audit • WebView Console & FPS Stress • Gameplay Video • Source ZIP & Link.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+
+                            // Rainbow Run Test Button
+                            Box(
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .tactilePressScale(enabled = !qaState.isRunning)
+                                    .clip(RoundedCornerShape(tokens.radii.pill))
+                                    .background(tokens.colors.rainbowTestGradient)
+                                    .clickable(enabled = !qaState.isRunning) { viewModel.runGeminiTest(context) }
+                                    .padding(horizontal = 16.dp, vertical = 10.dp)
+                                    .testTag("settings_run_gemini_test_button")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    if (qaState.isRunning) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp,
+                                            color = tokens.colors.rainbowContentColor
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Outlined.PlayArrow,
+                                            contentDescription = null,
+                                            tint = tokens.colors.rainbowContentColor,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                    Text(
+                                        text = if (qaState.isRunning) "Running 4-Stage QA..." else "Run Full QA Test",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = tokens.colors.rainbowContentColor
+                                    )
+                                }
+                            }
+
+                            // Live Progress Card
+                            if (qaState.isRunning || qaState.stage != GeminiQaStage.IDLE) {
+                                Surface(
+                                    color = tokens.colors.elevatedBackground,
+                                    shape = RoundedCornerShape(tokens.radii.md),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .border(1.dp, tokens.colors.border, RoundedCornerShape(tokens.radii.md))
+                                        .testTag("settings_qa_progress_card")
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = qaState.stage.label,
+                                                style = MaterialTheme.typography.labelLarge,
+                                                fontWeight = FontWeight.Bold,
+                                                color = tokens.colors.primaryAccent
+                                            )
+                                            Text(
+                                                text = "${qaState.progressPercent}%",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.Bold,
+                                                color = tokens.colors.primaryText
+                                            )
+                                        }
+                                        LinearProgressIndicator(
+                                            progress = { (qaState.progressPercent / 100f).coerceIn(0f, 1f) },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(6.dp)
+                                                .clip(RoundedCornerShape(tokens.radii.pill)),
+                                            color = tokens.colors.primaryAccent,
+                                            trackColor = tokens.colors.surfaceBackground
+                                        )
+                                        if (qaState.statusMessage.isNotBlank()) {
+                                            Text(
+                                                text = qaState.statusMessage,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = tokens.colors.secondaryText
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Feedback Banner
+                            qaState.actionFeedback?.let { feedback ->
+                                Surface(
+                                    color = MaterialTheme.colorScheme.secondaryContainer,
+                                    shape = RoundedCornerShape(tokens.radii.sm),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            text = feedback,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        TextButton(onClick = { viewModel.clearQaFeedback() }) {
+                                            Text("OK")
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Latest Report Details & Direct Actions
+                            if (activeReport != null) {
+                                val verdictColor = if (activeReport.overallPassed) tokens.colors.success else tokens.colors.error
+                                Surface(
+                                    color = tokens.colors.elevatedBackground,
+                                    shape = RoundedCornerShape(tokens.radii.md),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .border(1.dp, verdictColor.copy(alpha = 0.45f), RoundedCornerShape(tokens.radii.md))
+                                        .testTag("settings_qa_report_card")
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = activeReport.projectTitle,
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = tokens.colors.primaryText
+                                                )
+                                                Text(
+                                                    text = dateFmt.format(Date(activeReport.createdAtEpochMs)),
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = tokens.colors.secondaryText
+                                                )
+                                            }
+                                            Surface(
+                                                color = tokens.colors.surfaceBackground,
+                                                shape = RoundedCornerShape(tokens.radii.pill),
+                                                modifier = Modifier.border(
+                                                    1.dp,
+                                                    verdictColor.copy(alpha = 0.55f),
+                                                    RoundedCornerShape(tokens.radii.pill)
+                                                )
+                                            ) {
+                                                Text(
+                                                    text = if (activeReport.overallPassed) "PASS" else "ISSUES DETECTED",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = verdictColor,
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                                )
+                                            }
+                                        }
+
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Surface(
+                                                color = tokens.colors.surfaceBackground,
+                                                shape = RoundedCornerShape(tokens.radii.pill),
+                                                modifier = Modifier.border(1.dp, tokens.colors.divider, RoundedCornerShape(tokens.radii.pill))
+                                            ) {
+                                                Text(
+                                                    text = "Avg FPS: ${"%.1f".format(activeReport.averageFps)}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = tokens.colors.primaryAccent,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                                )
+                                            }
+                                            Surface(
+                                                color = tokens.colors.surfaceBackground,
+                                                shape = RoundedCornerShape(tokens.radii.pill),
+                                                modifier = Modifier.border(1.dp, tokens.colors.divider, RoundedCornerShape(tokens.radii.pill))
+                                            ) {
+                                                Text(
+                                                    text = "Issues: ${activeReport.staticIssuesCount}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = if (activeReport.staticIssuesCount == 0) tokens.colors.success else tokens.colors.error,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                                )
+                                            }
+                                            Surface(
+                                                color = tokens.colors.surfaceBackground,
+                                                shape = RoundedCornerShape(tokens.radii.pill),
+                                                modifier = Modifier.border(1.dp, tokens.colors.divider, RoundedCornerShape(tokens.radii.pill))
+                                            ) {
+                                                Text(
+                                                    text = "Errors: ${activeReport.runtimeErrorsCount}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = if (activeReport.runtimeErrorsCount == 0) tokens.colors.success else tokens.colors.error,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                                )
+                                            }
+                                        }
+
+                                        // Direct Download and Share Actions
+                                        FlowRow(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Button(
+                                                onClick = { viewModel.downloadQaReport(context, activeReport) },
+                                                modifier = Modifier.testTag("settings_qa_download_report_button")
+                                            ) {
+                                                Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                Spacer(Modifier.size(6.dp))
+                                                Text("Download Report (.md)")
+                                            }
+                                            Button(
+                                                onClick = { viewModel.downloadQaProjectZip(context, activeReport) },
+                                                modifier = Modifier.testTag("settings_qa_download_zip_button")
+                                            ) {
+                                                Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                Spacer(Modifier.size(6.dp))
+                                                Text("Download Project (.zip)")
+                                            }
+                                            OutlinedButton(
+                                                onClick = { viewModel.shareQaFiles(context, activeReport) },
+                                                modifier = Modifier.testTag("settings_qa_share_files_button")
+                                            ) {
+                                                Icon(Icons.Outlined.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                Spacer(Modifier.size(6.dp))
+                                                Text("Share Files")
+                                            }
+                                            val hasRealUrl = activeReport.liveLinkUrl?.let {
+                                                it.startsWith("https://", ignoreCase = true) || it.startsWith("http://", ignoreCase = true)
+                                            } == true
+                                            OutlinedButton(
+                                                onClick = { viewModel.copyQaLiveLink(context, activeReport) },
+                                                enabled = hasRealUrl || uiState.isGitHubTokenSaved,
+                                                modifier = Modifier.testTag("settings_qa_copy_link_button")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Outlined.Link,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                                Spacer(Modifier.size(6.dp))
+                                                Text(if (hasRealUrl) "Copy Live Link" else "Publish & Copy Gist URL")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // 1. AI PROVIDER CONNECTIONS
                 if (selectedTab == SettingsTab.ALL || selectedTab == SettingsTab.PROVIDERS) {
                     item(key = "section_providers") {
@@ -282,451 +727,138 @@ fun SettingsScreen(
                         }
                     }
 
-                    item(key = "section_official_frontier_portals") {
+                    item(key = "section_optional_paid_byok") {
+                        var showOptionalPaidByok by remember { mutableStateOf(false) }
+                        var paidGeminiDraft by remember { mutableStateOf("") }
                         val keysLocked = uiState.isOwnerPasscodeConfigured && !uiState.isOwnerUnlocked
-                        SettingsSectionCard(title = "1B. Optional Official Frontier Portals (Android Keystore)") {
-                            Surface(
-                                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
-                                shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .border(1.dp, tokens.colors.primaryAccent.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
-                                    .testTag("official_portal_security_notice")
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(10.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.Top
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Outlined.Shield,
-                                        contentDescription = "Official API portal security notice",
-                                        tint = tokens.colors.primaryAccent,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Text(
-                                        text = "Official API Portal Security Notice: Without these optional keys, all 5 flagship compound engines run automatically on your $0.00 Free Pool. If adding commercial keys, obtain them ONLY from official portals (Google AI Studio, OpenAI Platform, Anthropic Console) and NEVER from third-party reseller sites.",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = tokens.colors.primaryText
-                                    )
-                                }
-                            }
-
-                            uiState.officialFrontierProviders.forEach { item ->
-                                ProviderConnectionCard(
-                                    item = item,
-                                    draftKey = keyDrafts[item.provider].orEmpty(),
-                                    keysLocked = keysLocked,
-                                    onDraftChange = { keyDrafts[item.provider] = it },
-                                    onSaveKey = {
-                                        viewModel.saveProviderKey(item.provider, keyDrafts[item.provider].orEmpty())
-                                        keyDrafts[item.provider] = ""
-                                    },
-                                    onClearKey = { viewModel.clearProviderKey(item.provider) },
-                                    onTestConnection = { viewModel.testProviderConnection(item.provider) },
-                                    isOptionalFrontier = true
-                                )
-                            }
-
-                            Surface(
-                                color = tokens.colors.elevatedBackground,
-                                shape = RoundedCornerShape(tokens.radii.md),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .border(1.dp, tokens.colors.border, RoundedCornerShape(tokens.radii.md))
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = "Google AI Studio Official Billing Key",
-                                                style = MaterialTheme.typography.titleSmall,
-                                                fontWeight = FontWeight.SemiBold
-                                            )
-                                            Text(
-                                                text = uiState.paidGeminiMaskedPreview?.let { "Key saved: $it" }
-                                                    ?: "Optional official portal key for Gemini 4 Neon / Carbon 4 escalation",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = if (uiState.paidGeminiConfigured) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                        }
-                                        if (uiState.paidGeminiConfigured) {
-                                            Icon(
-                                                imageVector = Icons.Outlined.CheckCircle,
-                                                contentDescription = "Configured",
-                                                tint = MaterialTheme.colorScheme.secondary,
-                                                modifier = Modifier.size(20.dp)
-                                            )
-                                        }
-                                    }
-                                    OutlinedTextField(
-                                        value = paidGeminiDraft,
-                                        onValueChange = { paidGeminiDraft = it },
-                                        enabled = !keysLocked,
-                                        label = { Text("Enter Google AI Studio Official Key (Optional)") },
-                                        visualTransformation = PasswordVisualTransformation(),
-                                        singleLine = true,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .testTag("provider_key_input_paid_gemini")
-                                    )
-                                    FlowRow(
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        Button(
-                                            onClick = {
-                                                viewModel.savePaidGeminiKey(paidGeminiDraft)
-                                                paidGeminiDraft = ""
-                                            },
-                                            enabled = !keysLocked && paidGeminiDraft.isNotBlank(),
-                                            modifier = Modifier.testTag("save_key_paid_gemini")
-                                        ) {
-                                            Text("Save Key")
-                                        }
-                                        OutlinedButton(
-                                            onClick = { viewModel.testProviderConnection(HostingProvider.GEMINI_PLATFORM_DIRECT) },
-                                            enabled = !uiState.isTestingPaidGemini && uiState.paidGeminiConfigured,
-                                            modifier = Modifier.testTag("test_connection_gemini_platform_direct")
-                                        ) {
-                                            if (uiState.isTestingPaidGemini) {
-                                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                                            } else {
-                                                Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                                                Spacer(Modifier.size(6.dp))
-                                                Text("Verify Access")
-                                            }
-                                        }
-                                        if (uiState.paidGeminiConfigured) {
-                                            OutlinedButton(
-                                                onClick = { viewModel.clearPaidGeminiKey() },
-                                                enabled = !keysLocked,
-                                                modifier = Modifier.testTag("clear_key_paid_gemini")
-                                            ) {
-                                                Text("Clear")
-                                            }
-                                        }
-                                    }
-                                    uiState.paidGeminiTestResult?.let { res ->
-                                        Text(
-                                            text = res.message,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = if (res.success) tokens.colors.success else tokens.colors.error
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    item(key = "section_carbon_fusion_governance") {
-                        val keysLocked = uiState.isOwnerPasscodeConfigured && !uiState.isOwnerUnlocked
-                        val gov = uiState.costGovernanceSnapshot
-                        val policy = gov.policy
-                        SettingsSectionCard(title = "1C. Carbon Fusion Cost Governance & Frontier Access") {
-                            Surface(
-                                color = tokens.colors.elevatedBackground,
-                                shape = RoundedCornerShape(tokens.radii.md),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .border(1.dp, tokens.colors.border, RoundedCornerShape(tokens.radii.md))
-                                    .testTag("cost_governance_card")
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = "Commercial API Execution Opt-In",
-                                                style = MaterialTheme.typography.titleSmall,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = tokens.colors.primaryText
-                                            )
-                                            Text(
-                                                text = if (policy.paidApiExecutionEnabled) {
-                                                    "Authorized up to Session $${"%.2f".format(policy.sessionSpendLimitUsd)} / Global $${"%.2f".format(policy.globalSpendLimitUsd)}"
-                                                } else {
-                                                    "Default $0.00 Free-Only Guard active. Commercial models remain blocked until enabled."
-                                                },
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = if (policy.paidApiExecutionEnabled) tokens.colors.warning else tokens.colors.success
-                                            )
-                                        }
-                                        Switch(
-                                            checked = policy.paidApiExecutionEnabled,
-                                            onCheckedChange = { viewModel.setPaidApiExecutionEnabled(it) },
-                                            enabled = !keysLocked,
-                                            modifier = Modifier.testTag("paid_api_opt_in_switch")
-                                        )
-                                    }
-
-                                    if (keysLocked) {
-                                        Text(
-                                            text = "Unlock Owner Settings below to modify paid execution policy or budget caps.",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = tokens.colors.error
-                                        )
-                                    }
-
-                                    Text(
-                                        text = "Session / Global Budget Caps (USD)",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.Bold,
-                                        color = tokens.colors.primaryAccent
-                                    )
-                                    FlowRow(
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        listOf(
-                                            Triple(0.0, "$0.00 Lock", "budget_cap_0"),
-                                            Triple(1.0, "$1.00 Cap", "budget_cap_1"),
-                                            Triple(5.0, "$5.00 Cap", "budget_cap_5"),
-                                            Triple(25.0, "$25.00 Cap", "budget_cap_25")
-                                        ).forEach { (capUsd, label, tag) ->
-                                            val isSelected = kotlin.math.abs(policy.sessionSpendLimitUsd - capUsd) < 0.01
-                                            FilterChip(
-                                                selected = isSelected,
-                                                enabled = !keysLocked,
-                                                onClick = {
-                                                    viewModel.setBudgetLimits(
-                                                        globalUsd = capUsd,
-                                                        sessionUsd = capUsd,
-                                                        perRequestUsd = if (capUsd <= 0.0) 0.0 else (capUsd / 5.0).coerceAtLeast(0.25)
-                                                    )
-                                                },
-                                                label = { Text(label) },
-                                                modifier = Modifier.testTag(tag)
-                                            )
-                                        }
-                                    }
-
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Text(
-                                            text = "Spent: Session $${"%.4f".format(gov.sessionSpentUsd)} • Global $${"%.4f".format(gov.globalSpentUsd)}",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            fontFamily = JetBrainsMonoFontFamily,
-                                            color = tokens.colors.secondaryText
-                                        )
-                                        OutlinedButton(
-                                            onClick = { viewModel.resetSessionBudget() },
-                                            enabled = !keysLocked,
-                                            modifier = Modifier.testTag("reset_session_spend_button")
-                                        ) {
-                                            Text("Reset Session")
-                                        }
-                                    }
-                                    if (gov.budgetAlerts.isNotEmpty()) {
-                                        gov.budgetAlerts.forEach { alert ->
-                                            Text(
-                                                text = alert,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = tokens.colors.error
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    item(key = "section_1c_access_header") {
-                        Text(
-                            text = "5-Stage Frontier Model Access Verification",
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.Bold,
-                            color = tokens.colors.primaryAccent
-                        )
-                    }
-
-                    items(
-                        items = uiState.frontierAccessMatrices,
-                        key = { "frontier_matrix_${it.modelId}" }
-                    ) { matrix ->
-                        FrontierAccessMatrixCard(
-                            matrix = matrix,
-                            isProbing = matrix.modelId in uiState.probingModelIds,
-                            onProbeAccess = { viewModel.probeFrontierModelAccess(matrix.modelId) }
-                        )
-                    }
-
-                    item(key = "section_1c_provenance_header") {
-                        Text(
-                            text = "Primary-Source Capability Provenance",
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.Bold,
-                            color = tokens.colors.primaryAccent
-                        )
-                    }
-
-                    items(
-                        items = uiState.capabilityEntries,
-                        key = { "capability_entry_${it.id}" }
-                    ) { cap ->
-                        val badgeColor = when (cap.verificationLevel) {
-                            CapabilityVerificationLevel.TESTED -> tokens.colors.success
-                            CapabilityVerificationLevel.DOCUMENTED -> tokens.colors.primaryAccent
-                            CapabilityVerificationLevel.EXPERIMENTAL -> tokens.colors.warning
-                            CapabilityVerificationLevel.ACCESS_RESTRICTED,
-                            CapabilityVerificationLevel.NOT_VERIFIED -> tokens.colors.warning
-                            CapabilityVerificationLevel.UNAVAILABLE,
-                            CapabilityVerificationLevel.NOT_SUPPORTED -> tokens.colors.error
-                        }
                         Surface(
-                            color = tokens.colors.elevatedBackground,
-                            shape = RoundedCornerShape(tokens.radii.sm),
+                            color = tokens.colors.surfaceBackground,
+                            shape = RoundedCornerShape(tokens.radii.lg),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .border(1.dp, tokens.colors.divider, RoundedCornerShape(tokens.radii.sm))
+                                .border(1.dp, tokens.colors.border, RoundedCornerShape(tokens.radii.lg))
                         ) {
                             Column(
-                                modifier = Modifier.padding(10.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
                                 Row(
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .minimumInteractiveComponentSize()
+                                        .clip(RoundedCornerShape(tokens.radii.sm))
+                                        .clickable { showOptionalPaidByok = !showOptionalPaidByok }
+                                        .padding(vertical = 4.dp)
+                                        .testTag("optional_paid_byok_toggle"),
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text(
-                                        text = cap.title,
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.SemiBold,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    Surface(
-                                        color = tokens.colors.surfaceBackground,
-                                        shape = RoundedCornerShape(tokens.radii.pill),
-                                        modifier = Modifier.border(
-                                            1.dp,
-                                            badgeColor.copy(alpha = 0.45f),
-                                            RoundedCornerShape(tokens.radii.pill)
-                                        )
-                                    ) {
+                                    Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = cap.verificationLevel.label,
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = badgeColor,
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                            text = "Optional Paid / BYOK",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            color = tokens.colors.primaryText
+                                        )
+                                        Text(
+                                            text = "Strictly optional: configure your own official OpenAI, Anthropic, or Google AI Studio keys (Keystore-encrypted).",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = tokens.colors.secondaryText
                                         )
                                     }
-                                }
-                                Text(
-                                    text = cap.evidenceNote,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = tokens.colors.secondaryText
-                                )
-                            }
-                        }
-                    }
-
-                    item(key = "section_1c_aa_snapshot") {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(
-                                text = "Artificial Analysis Snapshot (2026-12-17 Reference)",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.Bold,
-                                color = tokens.colors.primaryAccent
-                            )
-                            Surface(
-                                color = tokens.colors.elevatedBackground,
-                                shape = RoundedCornerShape(tokens.radii.sm),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .border(1.dp, tokens.colors.divider, RoundedCornerShape(tokens.radii.sm))
-                                    .testTag("artificial_analysis_snapshot_card")
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(10.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Text(
-                                        text = "Reference leaderboard scores at documented reasoning settings (aggregate scores are context-dependent and never guarantee single-task wins).",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = tokens.colors.secondaryText
+                                    Icon(
+                                        imageVector = if (showOptionalPaidByok) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                                        contentDescription = if (showOptionalPaidByok) "Collapse Optional Paid BYOK" else "Expand Optional Paid BYOK",
+                                        tint = tokens.colors.secondaryText
                                     )
-                                    CarbonFusionResearchRegistry.artificialAnalysisSnapshot2026_12_17.forEach { rec ->
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically
+                                }
+
+                                AnimatedVisibility(visible = showOptionalPaidByok) {
+                                    Column(
+                                        modifier = Modifier.testTag("optional_paid_byok_content"),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        uiState.officialFrontierProviders.forEach { item ->
+                                            ProviderConnectionCard(
+                                                item = item,
+                                                draftKey = keyDrafts[item.provider].orEmpty(),
+                                                keysLocked = keysLocked,
+                                                onDraftChange = { keyDrafts[item.provider] = it },
+                                                onSaveKey = {
+                                                    viewModel.saveProviderKey(item.provider, keyDrafts[item.provider].orEmpty())
+                                                    keyDrafts[item.provider] = ""
+                                                },
+                                                onClearKey = { viewModel.clearProviderKey(item.provider) },
+                                                onTestConnection = { viewModel.testProviderConnection(item.provider) },
+                                                isOptionalFrontier = true
+                                            )
+                                        }
+                                        Surface(
+                                            color = tokens.colors.elevatedBackground,
+                                            shape = RoundedCornerShape(tokens.radii.md),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .border(1.dp, tokens.colors.border, RoundedCornerShape(tokens.radii.md))
                                         ) {
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(
-                                                    text = "${rec.modelName} (${rec.reasoningSetting})",
-                                                    style = MaterialTheme.typography.labelMedium,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    color = tokens.colors.primaryText
-                                                )
-                                                Text(
-                                                    text = rec.methodologyNote,
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = tokens.colors.secondaryText
-                                                )
-                                            }
-                                            Surface(
-                                                color = tokens.colors.surfaceBackground,
-                                                shape = RoundedCornerShape(tokens.radii.pill),
-                                                modifier = Modifier.border(
-                                                    1.dp,
-                                                    tokens.colors.primaryAccent.copy(alpha = 0.4f),
-                                                    RoundedCornerShape(tokens.radii.pill)
-                                                )
+                                            Column(
+                                                modifier = Modifier.padding(12.dp),
+                                                verticalArrangement = Arrangement.spacedBy(8.dp)
                                             ) {
                                                 Text(
-                                                    text = "AA ${"%.1f".format(rec.score)}",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    fontWeight = FontWeight.Bold,
-                                                    color = tokens.colors.primaryAccent,
-                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                                    text = "Google AI Studio (Official Billing Key)",
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    fontWeight = FontWeight.SemiBold
                                                 )
+                                                Text(
+                                                    text = uiState.paidGeminiMaskedPreview?.let { "Key saved: $it" }
+                                                        ?: "Not configured (optional)",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = tokens.colors.secondaryText
+                                                )
+                                                OutlinedTextField(
+                                                    value = paidGeminiDraft,
+                                                    onValueChange = { paidGeminiDraft = it },
+                                                    enabled = !keysLocked,
+                                                    label = { Text("Enter Official Google AI Studio Key") },
+                                                    visualTransformation = PasswordVisualTransformation(),
+                                                    singleLine = true,
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .testTag("paid_gemini_key_input")
+                                                )
+                                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                    Button(
+                                                        onClick = {
+                                                            viewModel.savePaidGeminiKey(paidGeminiDraft)
+                                                            paidGeminiDraft = ""
+                                                        },
+                                                        enabled = !keysLocked && paidGeminiDraft.isNotBlank()
+                                                    ) {
+                                                        Text("Save Key")
+                                                    }
+                                                    if (uiState.paidGeminiConfigured) {
+                                                        OutlinedButton(
+                                                            onClick = { viewModel.clearPaidGeminiKey() },
+                                                            enabled = !keysLocked
+                                                        ) {
+                                                            Text("Clear")
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
-
-                            if (uiState.toolAuditRecords.isNotEmpty()) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = "Scoped Tool Audit Log: ${uiState.toolAuditRecords.size} event(s)",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = tokens.colors.secondaryText
-                                    )
-                                    TextButton(onClick = { viewModel.clearToolAuditLog() }) {
-                                        Text("Clear")
-                                    }
-                                }
-                            }
                         }
                     }
+
                 }
 
-                // 1D. MODELS & FUSION REPORT
+                // 2. MODELS & FUSION REPORT
                 if (selectedTab == SettingsTab.ALL || selectedTab == SettingsTab.FUSION_REPORT) {
                     item(key = "section_models_and_fusion_report") {
-                        SettingsSectionCard(title = "1D. Models & Fusion Report") {
+                        SettingsSectionCard(title = "2. Models & Fusion Report") {
                             ModelsAndFusionReportContent(
                                 uiState = uiState,
                                 onTestActiveApis = { viewModel.testActiveApis() }
@@ -735,10 +867,10 @@ fun SettingsScreen(
                     }
                 }
 
-                // V3: FULL RANKED LIST (STRONGEST AVAILABLE FIRST), POWER AUDIT & BENCHMARK SUITE
+                // 3 & 4: RANKED INDIVIDUAL MODELS (STRONGEST AVAILABLE FIRST) & MODEL POWER AUDIT
                 if (selectedTab == SettingsTab.ALL || selectedTab == SettingsTab.AUDIT) {
                     item(key = "section_top5_ranking") {
-                        SettingsSectionCard(title = "Ranked Individual Models (Strongest to Lightest)") {
+                        SettingsSectionCard(title = "3. Ranked Individual Models (Strongest to Lightest)") {
                             Text(
                                 text = "Strongest available verified $0.00 models appear first. Tap any card to inspect full model metadata and verification state.",
                                 style = MaterialTheme.typography.bodySmall,
@@ -834,7 +966,7 @@ fun SettingsScreen(
                     }
 
                     item(key = "section_power_audit") {
-                        SettingsSectionCard(title = "Model Power Audit & Controlled Benchmarks") {
+                        SettingsSectionCard(title = "4. Model Power Audit") {
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedButton(
                                     onClick = { viewModel.runPowerAudit(runLiveMiniTests = false) },
@@ -856,19 +988,6 @@ fun SettingsScreen(
                                         Icon(Icons.Outlined.Assessment, contentDescription = null, modifier = Modifier.size(16.dp))
                                         Spacer(Modifier.size(6.dp))
                                         Text("Live Power Probe")
-                                    }
-                                }
-                                OutlinedButton(
-                                    onClick = { viewModel.runBenchmarkSuite(runLiveCalls = true) },
-                                    enabled = !uiState.isRunningBenchmarks,
-                                    modifier = Modifier.testTag("run_benchmarks_button")
-                                ) {
-                                    if (uiState.isRunningBenchmarks) {
-                                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                                    } else {
-                                        Icon(Icons.Outlined.Speed, contentDescription = null, modifier = Modifier.size(16.dp))
-                                        Spacer(Modifier.size(6.dp))
-                                        Text("Run Benchmarks")
                                     }
                                 }
                                 OutlinedButton(
@@ -910,26 +1029,14 @@ fun SettingsScreen(
                                     }
                                 }
                             }
-
-                            val liveBench = benchmarkSummaries.filter { it.isLiveTested }
-                            if (liveBench.isNotEmpty()) {
-                                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
-                                Text("Latest Controlled Benchmark Results", style = MaterialTheme.typography.labelLarge)
-                                liveBench.forEach { b ->
-                                    Text(
-                                        text = "${b.modelName}: ${b.measuredAccuracyPct}% accuracy • ${b.averageLatencyMs}ms • ${b.note}",
-                                        style = MaterialTheme.typography.bodySmall
-                                    )
-                                }
-                            }
                         }
                     }
                 }
 
-                // V3: REQUEST INSPECTOR & QUOTA RECOVERY
+                // 5 & 6: REQUEST INSPECTOR & QUOTA RECOVERY
                 if (selectedTab == SettingsTab.ALL || selectedTab == SettingsTab.INSPECTOR) {
                     item(key = "section_request_inspector") {
-                        SettingsSectionCard(title = "API Request Inspector (Sanitized)") {
+                        SettingsSectionCard(title = "5. API Request Inspector (Sanitized)") {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -977,7 +1084,7 @@ fun SettingsScreen(
                     }
 
                     item(key = "section_quota_recovery") {
-                        SettingsSectionCard(title = "Quota Recovery & Deferred Queue (WorkManager)") {
+                        SettingsSectionCard(title = "6. Quota Recovery & Deferred Queue (WorkManager)") {
                             Text(
                                 text = "Active Cooldowns: ${cooldowns.size} • Deferred Tasks: ${deferredTasks.size}",
                                 style = MaterialTheme.typography.labelLarge
@@ -1024,10 +1131,10 @@ fun SettingsScreen(
                     }
                 }
 
-                // 2, 3, 4, 5, 6, 7: AVAILABILITY, REGISTRY, HEALTH, USAGE, PRIVACY, HISTORY
+                // 7, 8, 9, 10, 11, 12: AVAILABILITY, REGISTRY, HEALTH, USAGE, PRIVACY, HISTORY
                 if (selectedTab == SettingsTab.ALL || selectedTab == SettingsTab.REGISTRY) {
                     item(key = "section_availability") {
-                        SettingsSectionCard(title = "2. Free Model Availability") {
+                        SettingsSectionCard(title = "7. Free Model Availability") {
                             uiState.registryModels.forEach { model ->
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -1054,7 +1161,7 @@ fun SettingsScreen(
                     }
 
                     item(key = "section_registry") {
-                        SettingsSectionCard(title = "3. Model Registry Status & Version Check") {
+                        SettingsSectionCard(title = "8. Model Registry Status & Version Check") {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -1147,7 +1254,7 @@ fun SettingsScreen(
                     }
 
                     item(key = "section_health") {
-                        SettingsSectionCard(title = "4. Engine Health & Spend Guard") {
+                        SettingsSectionCard(title = "9. Engine Health & Spend Guard") {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1179,7 +1286,7 @@ fun SettingsScreen(
                     }
 
                     item(key = "section_usage") {
-                        SettingsSectionCard(title = "5. Usage & Quota Dashboard") {
+                        SettingsSectionCard(title = "10. Usage & Quota Dashboard") {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -1233,7 +1340,7 @@ fun SettingsScreen(
                     }
 
                     item(key = "section_privacy") {
-                        SettingsSectionCard(title = "6. Privacy & Collaboration Controls") {
+                        SettingsSectionCard(title = "11. Privacy & Collaboration Controls") {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -1279,7 +1386,7 @@ fun SettingsScreen(
                     }
 
                     item(key = "section_history") {
-                        SettingsSectionCard(title = "7. Conversation History Storage") {
+                        SettingsSectionCard(title = "12. Conversation History Storage") {
                             Text(
                                 text = "All chats and project version snapshots are stored locally in Room SQLite and backed up to your Google Cloud Vault.",
                                 style = MaterialTheme.typography.bodySmall,
@@ -1297,10 +1404,10 @@ fun SettingsScreen(
                     }
                 }
 
-                // 8, 9, 10, 11, 12: ACCOUNT SYNC, THEME, LANGUAGE, ADVANCED FRAMEWORK, APP INFO, OWNER SETTINGS
+                // 13, 14, 15, 16, 17: ACCOUNT SYNC, THEME, LANGUAGE, ADVANCED FRAMEWORK, APP INFO, OWNER SETTINGS
                 if (selectedTab == SettingsTab.ALL || selectedTab == SettingsTab.SYSTEM) {
                     item(key = "section_cloud_vault") {
-                        SettingsSectionCard(title = "Google Account & Cloud Vault Sync") {
+                        SettingsSectionCard(title = "13. Google Account & Cloud Vault Sync") {
                             if (isPreviewSession) {
                                 Text(
                                     text = "Preview Mode (preview@local.dev)",
@@ -1361,7 +1468,7 @@ fun SettingsScreen(
                     }
 
                     item(key = "section_theme") {
-                        SettingsSectionCard(title = "8. Theme") {
+                        SettingsSectionCard(title = "14. Theme") {
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 AppThemeMode.entries.forEach { mode ->
                                     FilterChip(
@@ -1376,7 +1483,7 @@ fun SettingsScreen(
                     }
 
                     item(key = "section_language") {
-                        SettingsSectionCard(title = "9. Language") {
+                        SettingsSectionCard(title = "15. Language") {
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 listOf("Auto-Detect", "English", "বাংলা (Bengali)").forEach { lang ->
                                     FilterChip(
@@ -1390,7 +1497,7 @@ fun SettingsScreen(
                     }
 
                     item(key = "section_advanced_settings") {
-                        SettingsSectionCard(title = "10. Advanced Settings — Framework") {
+                        SettingsSectionCard(title = "16. Advanced Settings — Framework") {
                             var frameworkExpanded by remember { mutableStateOf(false) }
                             Text(
                                 text = "Choose your default target code framework for generated projects.",
@@ -1440,7 +1547,7 @@ fun SettingsScreen(
                     }
 
                     item(key = "section_app_info") {
-                        SettingsSectionCard(title = "11. Application Information") {
+                        SettingsSectionCard(title = "17. Application Information") {
                             Text(
                                 text = "SUPER MIXED MULTI MODEL • v${BuildConfig.VERSION_NAME}",
                                 style = MaterialTheme.typography.labelLarge
@@ -1468,6 +1575,21 @@ fun SettingsScreen(
                             onLock = viewModel::lockOwnerSettings,
                             onChangePasscode = viewModel::changeOwnerPasscode,
                             onResetAndWipeKeys = viewModel::resetOwnerCredentialAndKeys
+                        )
+                    }
+                }
+
+                if (selectedTab == SettingsTab.ALL || selectedTab == SettingsTab.PROVIDERS || selectedTab == SettingsTab.SYSTEM) {
+                    item(key = "section_direct_apk_pwa") {
+                        com.example.ui.components.DirectApkGitHubCard(
+                            isTokenSaved = uiState.isGitHubTokenSaved,
+                            hasWebArtifact = uiState.hasActiveWorkspaceFiles,
+                            buildState = uiState.apkBuildState,
+                            onSaveToken = { viewModel.saveGitHubTokenForApk(it) },
+                            onClearToken = { viewModel.clearGitHubTokenForApk() },
+                            onPushAndBuildApk = { slug -> viewModel.pushAndBuildApk(context, slug) },
+                            onInstallApk = { path -> viewModel.installBuiltApk(context, path) },
+                            onExportPwaZip = { viewModel.exportPwaZip(context) }
                         )
                     }
                 }
@@ -1862,124 +1984,6 @@ private fun ProviderConnectionCard(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-private fun FrontierAccessMatrixCard(
-    matrix: ModelAccessVerificationMatrix,
-    isProbing: Boolean,
-    onProbeAccess: () -> Unit
-) {
-    val tokens = SuperMixedDesign.tokens
-    val statusColor = when (matrix.operationalStatus) {
-        EngineOperationalStatus.READY -> tokens.colors.success
-        EngineOperationalStatus.LIMITED,
-        EngineOperationalStatus.PARTIALLY_AVAILABLE -> tokens.colors.warning
-        EngineOperationalStatus.NOT_CONFIGURED -> tokens.colors.secondaryText
-        else -> tokens.colors.error
-    }
-    Surface(
-        color = tokens.colors.elevatedBackground,
-        shape = RoundedCornerShape(tokens.radii.md),
-        modifier = Modifier
-            .fillMaxWidth()
-            .border(1.dp, tokens.colors.border, RoundedCornerShape(tokens.radii.md))
-            .testTag("model_access_card_${matrix.modelId}")
-    ) {
-        Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = matrix.displayName,
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
-                        color = tokens.colors.primaryText
-                    )
-                    Text(
-                        text = "${matrix.modelId} • ${matrix.hostingProvider.displayName}",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = JetBrainsMonoFontFamily,
-                        color = tokens.colors.secondaryText
-                    )
-                }
-                Surface(
-                    color = tokens.colors.surfaceBackground,
-                    shape = RoundedCornerShape(tokens.radii.pill),
-                    modifier = Modifier.border(
-                        1.dp,
-                        statusColor.copy(alpha = 0.45f),
-                        RoundedCornerShape(tokens.radii.pill)
-                    )
-                ) {
-                    Text(
-                        text = matrix.operationalStatus.label,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = statusColor,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                    )
-                }
-            }
-
-            Text(
-                text = matrix.statusDetail,
-                style = MaterialTheme.typography.bodySmall,
-                color = tokens.colors.secondaryText
-            )
-
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                listOf(
-                    "1. Env" to matrix.codingEnvironmentSupported,
-                    "2. Key" to matrix.runtimeProviderConfigured,
-                    "3. Auth" to matrix.credentialsAccepted,
-                    "4. Model" to matrix.modelAccountAuthorized,
-                    "5. Live" to matrix.lastInferenceSucceeded
-                ).forEach { (stage, ok) ->
-                    val chipColor = if (ok) tokens.colors.success else tokens.colors.secondaryText
-                    Surface(
-                        color = tokens.colors.surfaceBackground,
-                        shape = RoundedCornerShape(tokens.radii.pill),
-                        modifier = Modifier.border(
-                            1.dp,
-                            chipColor.copy(alpha = 0.4f),
-                            RoundedCornerShape(tokens.radii.pill)
-                        )
-                    ) {
-                        Text(
-                            text = if (ok) "$stage: YES" else "$stage: NO",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = chipColor,
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                        )
-                    }
-                }
-            }
-
-            OutlinedButton(
-                onClick = onProbeAccess,
-                enabled = !isProbing && matrix.runtimeProviderConfigured,
-                modifier = Modifier.testTag("probe_model_${matrix.modelId}")
-            ) {
-                if (isProbing) {
-                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                } else {
-                    Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.size(6.dp))
-                    Text("Probe Model Access")
-                }
-            }
-        }
-    }
-}
-
 @Composable
 private fun StatusBadge(status: ModelAvailabilityStatus) {
     val bgColor = when (status) {
@@ -2008,5 +2012,126 @@ private fun StatusBadge(status: ModelAvailabilityStatus) {
             color = textColor,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
         )
+    }
+}
+
+@Composable
+private fun SuperMixedActiveFusedModelsCard(
+    activeCount: Int,
+    groups: List<SuperMixedProviderGroupUi>,
+    isRefreshing: Boolean,
+    onRefresh: () -> Unit
+) {
+    val tokens = SuperMixedDesign.tokens
+    Surface(
+        color = tokens.colors.surfaceBackground,
+        shape = RoundedCornerShape(tokens.radii.md),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, tokens.colors.surfaceAccentBorderGradient, RoundedCornerShape(tokens.radii.md))
+            .testTag("super_mixed_active_fused_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "SUPER MIXED MULTI MODEL — Active Fused Models ($activeCount)",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = tokens.colors.primaryAccent
+                    )
+                    Text(
+                        text = "Strictly $0.00 free active pool executed in parallel",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = tokens.colors.secondaryText
+                    )
+                }
+                OutlinedButton(
+                    onClick = onRefresh,
+                    enabled = !isRefreshing,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .tactilePressScale(enabled = !isRefreshing)
+                        .testTag("refresh_active_free_models_button")
+                ) {
+                    if (isRefreshing) {
+                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(
+                            imageVector = Icons.Outlined.Refresh,
+                            contentDescription = "Refresh free models",
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(Modifier.size(4.dp))
+                        Text(
+                            text = "Refresh Free Models",
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+
+            val configuredGroups = groups.filter { it.isConfigured }
+            val standbyLabels = groups.filter { !it.isConfigured }.map { it.providerLabel }
+
+            configuredGroups.forEach { group ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("fused_provider_group_${group.provider.id}"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Surface(
+                        color = tokens.colors.elevatedBackground,
+                        shape = RoundedCornerShape(6.dp),
+                        modifier = Modifier.border(
+                            1.dp,
+                            tokens.colors.primaryAccent.copy(alpha = 0.35f),
+                            RoundedCornerShape(6.dp)
+                        )
+                    ) {
+                        Text(
+                            text = group.providerLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = tokens.colors.primaryAccent,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                    Text(
+                        text = if (group.activeModelNames.isNotEmpty()) {
+                            group.activeModelNames.joinToString(" • ")
+                        } else {
+                            "Cooling down / temporarily limited"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (group.activeModelNames.isNotEmpty()) tokens.colors.primaryText else tokens.colors.secondaryText,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+
+            if (standbyLabels.isNotEmpty()) {
+                Text(
+                    text = "Standby (configure key below): ${standbyLabels.joinToString(", ")}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = tokens.colors.secondaryText,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
     }
 }

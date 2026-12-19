@@ -12,15 +12,14 @@ import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 
 /**
- * FABLE 5.2 — Interleaved Lead-Agent & Subagent Orchestrator
- * Coordinates incident-commander subagent delegation, adaptive thinking,
- * anti-stop completion gate, and real-time step narration.
+ * Interleaved Lead-Agent & Subagent Orchestrator
+ * Coordinates subagent delegation, adaptive thinking, anti-stop completion gate, and real-time narration.
  */
-class Fable52Orchestrator(
+class AdaptiveOrchestrator(
     private val superMixedEngine: SuperMixedEngine,
     private val auditService: ExecutionAuditService
 ) {
-    fun executeFableFusion(
+    fun executeAdaptiveFusion(
         prompt: String,
         history: List<ChatTurn>,
         imageBitmap: android.graphics.Bitmap? = null,
@@ -33,18 +32,18 @@ class Fable52Orchestrator(
         selectedModelId: String = com.example.orchestration.IntelligentRouter.SUPER_MIXED_ENGINE_ID,
         preferredLanguage: String? = null
     ): Flow<PipelineEvent> = flow {
-        val effort = Fable52EffortMapper.mapPowerStop(powerStop, thinkingMode)
-        auditService.recordAudit("Fable 5.2 Lead-Agent dispatched task with effort '$effort': ${prompt.take(40)}...")
+        val effort = AdaptiveEffortMapper.mapPowerStop(powerStop, thinkingMode)
+        auditService.recordAudit("Adaptive Lead-Agent dispatched task with effort '$effort': ${prompt.take(40)}...")
 
-        val compiledXml = compileFableXmlPrompt(
-            FablePromptParams(
+        val compiledXml = compileAdaptiveXmlPrompt(
+            AdaptivePromptParams(
                 userTask = prompt,
                 effort = effort,
                 ownershipMode = "full-owner",
                 completionEnforced = true
             )
         )
-        auditService.recordAudit("Compiled Fable XML Prompt length: ${compiledXml.length} chars")
+        auditService.recordAudit("Compiled Adaptive XML Prompt length: ${compiledXml.length} chars")
 
         emitAll(
             superMixedEngine.processPrompt(

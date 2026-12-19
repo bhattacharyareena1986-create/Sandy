@@ -53,6 +53,22 @@ data class SuperMixedColorTokens(
                 secondaryAccent.copy(alpha = if (isDark) 0.40f else 0.30f)
             )
         )
+
+    val rainbowTestGradient: Brush
+        get() = Brush.horizontalGradient(
+            colors = listOf(
+                SpectrumRose,
+                SpectrumAmber,
+                SpectrumGold,
+                SpectrumMint,
+                SpectrumAzure,
+                SpectrumViolet,
+                SpectrumMagenta
+            )
+        )
+
+    val rainbowContentColor: Color
+        get() = SpectrumOnFill
 }
 
 @Immutable

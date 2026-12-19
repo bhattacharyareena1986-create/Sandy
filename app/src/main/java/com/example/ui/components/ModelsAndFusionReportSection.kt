@@ -274,7 +274,7 @@ private fun FormulaFusionCard(
 ) {
     val tokens = SuperMixedDesign.tokens
     val activeSubCount = profile.subModels.count { it.isConfiguredAndHealthy }
-    val titleText = if (profile.rank == 6) {
+    val titleText = if (profile.formulaId == FrontierEngineId.SUPER_MIXED) {
         profile.displayName
     } else {
         "#${profile.rank} ${profile.displayName}"

@@ -116,7 +116,7 @@ class ModelRegistry {
                 originCompany = OriginCompany.GOOGLE,
                 hostingProvider = HostingProvider.FIREBASE_AI_LOGIC,
                 officialModelId = "gemini-4-hydrogen",
-                apiEndpoint = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+                apiEndpoint = "firebase-ai-logic://app-check-sdk",
                 inputPricePer1M = 0.0,
                 outputPricePer1M = 0.0,
                 freeTierEligibility = FreeTierEligibility.PERMANENT_FREE,
@@ -151,7 +151,7 @@ class ModelRegistry {
                 originCompany = OriginCompany.GOOGLE,
                 hostingProvider = HostingProvider.FIREBASE_AI_LOGIC,
                 officialModelId = "gemini-3.8-flash",
-                apiEndpoint = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+                apiEndpoint = "firebase-ai-logic://app-check-sdk",
                 inputPricePer1M = 0.0,
                 outputPricePer1M = 0.0,
                 freeTierEligibility = FreeTierEligibility.PERMANENT_FREE,
@@ -185,7 +185,7 @@ class ModelRegistry {
                 originCompany = OriginCompany.GOOGLE,
                 hostingProvider = HostingProvider.FIREBASE_AI_LOGIC,
                 officialModelId = "gemini-3.6-flash",
-                apiEndpoint = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+                apiEndpoint = "firebase-ai-logic://app-check-sdk",
                 inputPricePer1M = 0.0,
                 outputPricePer1M = 0.0,
                 freeTierEligibility = FreeTierEligibility.PERMANENT_FREE,
@@ -219,7 +219,7 @@ class ModelRegistry {
                 originCompany = OriginCompany.GOOGLE,
                 hostingProvider = HostingProvider.FIREBASE_AI_LOGIC,
                 officialModelId = "gemini-3.5-flash-lite",
-                apiEndpoint = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+                apiEndpoint = "firebase-ai-logic://app-check-sdk",
                 inputPricePer1M = 0.0,
                 outputPricePer1M = 0.0,
                 freeTierEligibility = FreeTierEligibility.PERMANENT_FREE,
@@ -253,7 +253,7 @@ class ModelRegistry {
                 originCompany = OriginCompany.GOOGLE,
                 hostingProvider = HostingProvider.FIREBASE_AI_LOGIC,
                 officialModelId = "gemma-4-31b-it",
-                apiEndpoint = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+                apiEndpoint = "firebase-ai-logic://app-check-sdk",
                 inputPricePer1M = 0.0,
                 outputPricePer1M = 0.0,
                 freeTierEligibility = FreeTierEligibility.PERMANENT_FREE,
@@ -322,7 +322,7 @@ class ModelRegistry {
                 capabilityProfile = ModelCapabilityProfile(90, 92, 90, 88, 94, 89, accuracyScore = 90, instructionScore = 89, reliabilityScore = 90, researchToolsScore = 86),
                 supportsNativeThinking = true,
                 reasoningEffortParamSupported = true,
-                groqParsedReasoningRequired = true
+                groqParsedReasoningRequired = false
             ),
             ModelMetadata(
                 internalId = "groq_openai_gpt_oss_20b",
@@ -372,7 +372,7 @@ class ModelRegistry {
                 modelName = "Qwen4 35B A3B (NVIDIA NIM)",
                 originCompany = OriginCompany.ALIBABA,
                 hostingProvider = HostingProvider.NVIDIA_NIM,
-                officialModelId = "Qwen4-35B-A3B",
+                officialModelId = "qwen/qwen4-35b-a3b",
                 apiEndpoint = "https://integrate.api.nvidia.com/v1/chat/completions",
                 inputPricePer1M = 0.0,
                 outputPricePer1M = 0.0,
@@ -383,7 +383,7 @@ class ModelRegistry {
                 availabilityStatus = ModelAvailabilityStatus.NOT_CONFIGURED,
                 lastVerifiedTimestamp = VERIFIED_TS,
                 officialDocsUrl = "https://build.nvidia.com/explore/discover",
-                version = "Qwen4-35B-A3B",
+                version = "qwen4-35b-a3b",
                 capabilityProfile = ModelCapabilityProfile(91, 92, 91, 89, 90, 90, accuracyScore = 91, instructionScore = 90, reliabilityScore = 90, researchToolsScore = 87)
             ),
 
@@ -647,47 +647,6 @@ class ModelRegistry {
                 version = "qwen-3-32b",
                 capabilityProfile = ModelCapabilityProfile(90, 91, 90, 87, 97, 89, accuracyScore = 90, instructionScore = 90, reliabilityScore = 89, researchToolsScore = 86),
                 supportsNativeThinking = true
-            ),
-
-            // 6. GITHUB MODELS FREE TIER (https://models.inference.ai.azure.com/chat/completions)
-            ModelMetadata(
-                internalId = "github_deepseek_r1",
-                modelName = "DeepSeek R1 (GitHub Models)",
-                originCompany = OriginCompany.DEEPSEEK,
-                hostingProvider = HostingProvider.GITHUB_MODELS,
-                officialModelId = "DeepSeek-R1",
-                apiEndpoint = "https://models.inference.ai.azure.com/chat/completions",
-                inputPricePer1M = 0.0,
-                outputPricePer1M = 0.0,
-                freeTierEligibility = FreeTierEligibility.PERMANENT_FREE,
-                rateLimits = "GitHub Models Free Rate Tier",
-                contextWindow = 128_000,
-                supportedModalities = setOf(ModelModality.TEXT, ModelModality.CODE),
-                availabilityStatus = ModelAvailabilityStatus.NOT_CONFIGURED,
-                lastVerifiedTimestamp = VERIFIED_TS,
-                officialDocsUrl = "https://docs.github.com/en/github-models",
-                version = "DeepSeek-R1",
-                capabilityProfile = ModelCapabilityProfile(93, 91, 93, 85, 82, 90, accuracyScore = 93, instructionScore = 90, reliabilityScore = 89, researchToolsScore = 87),
-                supportsNativeThinking = true
-            ),
-            ModelMetadata(
-                internalId = "github_gpt_4o_mini",
-                modelName = "GPT-4o mini (GitHub Models)",
-                originCompany = OriginCompany.OPENAI,
-                hostingProvider = HostingProvider.GITHUB_MODELS,
-                officialModelId = "gpt-4o-mini",
-                apiEndpoint = "https://models.inference.ai.azure.com/chat/completions",
-                inputPricePer1M = 0.0,
-                outputPricePer1M = 0.0,
-                freeTierEligibility = FreeTierEligibility.PERMANENT_FREE,
-                rateLimits = "GitHub Models Free Rate Tier",
-                contextWindow = 128_000,
-                supportedModalities = setOf(ModelModality.TEXT, ModelModality.CODE, ModelModality.JSON_MODE),
-                availabilityStatus = ModelAvailabilityStatus.NOT_CONFIGURED,
-                lastVerifiedTimestamp = VERIFIED_TS,
-                officialDocsUrl = "https://docs.github.com/en/github-models",
-                version = "gpt-4o-mini",
-                capabilityProfile = ModelCapabilityProfile(84, 86, 84, 87, 94, 86, accuracyScore = 85, instructionScore = 87, reliabilityScore = 92, researchToolsScore = 85)
             )
         )
     }

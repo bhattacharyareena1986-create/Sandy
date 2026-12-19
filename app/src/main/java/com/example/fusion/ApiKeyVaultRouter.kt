@@ -11,15 +11,15 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Fable 5.2 Sanitized API Payload Helper enforcing Anthropic claude-fable-5-2 rules:
+ * Adaptive Anthropic Messages Sanitized API Payload Helper enforcing Claude Opus 5.5 rules:
  * - ALWAYS omit temperature, top_p, top_k
  * - ALWAYS send thinking = { type: "adaptive" }
  * - NEVER send forced tool_choice ("any" or "tool"); strictly "auto"
  */
-data class FableApiRequestPayload(
-    val model: String = "claude-fable-5-2",
+data class AdaptiveAnthropicRequestPayload(
+    val model: String = "claude-opus-5-5",
     val prompt: String,
-    val effort: String = FableEffort.HIGH,
+    val effort: String = AdaptiveEffort.HIGH,
     val temperature: Double? = null,
     val topP: Double? = null,
     val topK: Int? = null,
@@ -29,17 +29,17 @@ data class FableApiRequestPayload(
 
 object MultiEngineGuard {
 
-    fun sanitizeFablePayload(payload: FableApiRequestPayload): FableApiRequestPayload {
+    fun sanitizeAdaptiveAnthropicPayload(payload: AdaptiveAnthropicRequestPayload): AdaptiveAnthropicRequestPayload {
         val safeEffort = payload.effort.lowercase().takeIf {
-            it in setOf(FableEffort.LOW, FableEffort.MEDIUM, FableEffort.HIGH, FableEffort.XHIGH, FableEffort.MAX)
-        } ?: FableEffort.HIGH
+            it in setOf(AdaptiveEffort.LOW, AdaptiveEffort.MEDIUM, AdaptiveEffort.HIGH, AdaptiveEffort.XHIGH, AdaptiveEffort.MAX)
+        } ?: AdaptiveEffort.HIGH
         val safeToolChoice = if (payload.toolChoiceType.lowercase() in setOf("any", "tool")) {
             "auto"
         } else {
             payload.toolChoiceType.lowercase().ifBlank { "auto" }
         }
         return payload.copy(
-            model = "claude-fable-5-2",
+            model = "claude-opus-5-5",
             effort = safeEffort,
             temperature = null,
             topP = null,
@@ -49,8 +49,8 @@ object MultiEngineGuard {
         )
     }
 
-    fun toFableMessagesJson(payload: FableApiRequestPayload): JSONObject {
-        val safe = sanitizeFablePayload(payload)
+    fun toAdaptiveMessagesJson(payload: AdaptiveAnthropicRequestPayload): JSONObject {
+        val safe = sanitizeAdaptiveAnthropicPayload(payload)
         return JSONObject().apply {
             put("model", safe.model)
             put("thinking", JSONObject().put("type", "adaptive"))
@@ -98,7 +98,6 @@ class ApiKeyVaultRouter(
         val hasPaidGeminiKey = credentialStore?.hasPaidGeminiBillingKey() == true
 
         val flags = EngineLiveApiFlags(
-            fable52LiveApi = hasAnthropicKey,
             astra63LiveApi = hasOpenAiKey,
             neon4LiveApi = hasPaidGeminiKey,
             carbon4LiveApi = hasPaidGeminiKey,
@@ -136,7 +135,6 @@ class ApiKeyVaultRouter(
                 }
 
             if (hasAnthropicKey) {
-                add(ProviderPoolHealthItem("Anthropic Console", "claude-fable-5-2", "paid"))
                 add(ProviderPoolHealthItem("Anthropic Console", "claude-opus-5-5", "paid"))
             }
             if (hasOpenAiKey) {

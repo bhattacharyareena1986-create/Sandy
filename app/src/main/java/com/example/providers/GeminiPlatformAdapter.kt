@@ -229,6 +229,9 @@ class GeminiPlatformAdapter(
                         parsed.promptTokens?.let { promptTokens = it }
                         parsed.completionTokens?.let { completionTokens = it }
                         parsed.modelVersion?.let { returnedModelVersion = it }
+                        if (parsed.thoughtText.isNotEmpty()) {
+                            emit(ProviderStreamEvent.ThinkingDelta(parsed.thoughtText))
+                        }
                         if (parsed.text.isNotEmpty()) {
                             textBuffer.append(parsed.text)
                             emit(ProviderStreamEvent.TextDelta(parsed.text))
@@ -239,6 +242,9 @@ class GeminiPlatformAdapter(
                     promptTokens = parsed.promptTokens
                     completionTokens = parsed.completionTokens
                     returnedModelVersion = parsed.modelVersion
+                    if (parsed.thoughtText.isNotEmpty()) {
+                        emit(ProviderStreamEvent.ThinkingDelta(parsed.thoughtText))
+                    }
                     if (parsed.text.isNotEmpty()) {
                         textBuffer.append(parsed.text)
                         emit(ProviderStreamEvent.TextDelta(parsed.text))
@@ -263,7 +269,8 @@ class GeminiPlatformAdapter(
                             quotaNote = QUOTA_UNAVAILABLE_MSG,
                             latencyMs = System.currentTimeMillis() - start,
                             appliedReasoningConfig = appliedCfg,
-                            serverReturnedModelId = returnedModelVersion ?: modelId
+                            serverReturnedModelId = returnedModelVersion ?: modelId,
+                            rawServerModelId = returnedModelVersion
                         )
                     )
                 )
@@ -337,7 +344,8 @@ class GeminiPlatformAdapter(
                         quotaNote = QUOTA_UNAVAILABLE_MSG,
                         latencyMs = System.currentTimeMillis() - start,
                         appliedReasoningConfig = appliedCfg,
-                        serverReturnedModelId = parsed.modelVersion ?: modelId
+                        serverReturnedModelId = parsed.modelVersion ?: modelId,
+                        rawServerModelId = parsed.modelVersion
                     )
                 }
             } catch (e: CancellationException) {
@@ -412,15 +420,26 @@ class GeminiPlatformAdapter(
         )
     ): JSONObject {
         val modelId = request.model.officialModelId.removePrefix("models/")
-        val isNeon = modelId.contains("neon", ignoreCase = true)
-        val allowedLevels = if (isNeon) setOf("LOW", "MEDIUM", "HIGH", "XHIGH") else setOf("LOW", "MEDIUM", "HIGH")
-        val normalizedInputLevel = thinkingLevel.uppercase()
-        val safeLevel = when {
-            normalizedInputLevel == "MINIMAL" -> "MEDIUM"
-            normalizedInputLevel in allowedLevels -> normalizedInputLevel
-            isNeon -> "HIGH"
-            else -> "MEDIUM"
+        val effectiveRequestedEffort = if (
+            modelId.contains("neon", ignoreCase = true) &&
+            thinkingLevel.equals("MINIMAL", ignoreCase = true)
+        ) {
+            "MEDIUM"
+        } else {
+            thinkingLevel
         }
+        val sanitized = com.example.thinking.RequestParameterSanitizer.sanitize(
+            provider = hostingProvider,
+            officialModelId = modelId,
+            requestedEffort = effectiveRequestedEffort,
+            isBuildMode = request.isBuildMode,
+            requestedMaxTokens = when (request.powerStop) {
+                PowerStop.MAXIMUM_POWER -> 65_536
+                PowerStop.ULTIMATE_MAX_POWER -> 32_768
+                PowerStop.DEFAULT -> 16_384
+            }
+        )
+        val safeLevel = (sanitized.thinkingLevel ?: "low").uppercase()
         val contents = JSONArray()
         request.history.takeLast(12).filter { it.text.isNotBlank() }.forEach { turn ->
             contents.put(
@@ -445,11 +464,13 @@ class GeminiPlatformAdapter(
         contents.put(JSONObject().put("role", "user").put("parts", userParts))
 
         val genConfig = JSONObject().apply {
-            put("thinkingConfig", JSONObject().put("thinkingLevel", safeLevel))
+            if (sanitized.thinkingLevel != null) {
+                put("thinkingConfig", JSONObject().put("thinkingLevel", safeLevel))
+            }
             val maxTokens = when (request.powerStop) {
                 PowerStop.MAXIMUM_POWER -> 65_536
                 PowerStop.ULTIMATE_MAX_POWER -> 32_768
-                PowerStop.DEFAULT -> 16_384
+                PowerStop.DEFAULT -> sanitized.maxOutputTokens.coerceAtLeast(16_384)
             }
             put("maxOutputTokens", maxTokens)
             // Strictly omit temperature, top_p, top_k, and explicit cachedContent for Gemini 4 Carbon / Neon
@@ -502,6 +523,7 @@ class GeminiPlatformAdapter(
 
     private data class ParsedChunk(
         val text: String,
+        val thoughtText: String,
         val promptTokens: Int?,
         val completionTokens: Int?,
         val modelVersion: String?
@@ -510,6 +532,7 @@ class GeminiPlatformAdapter(
     private fun parseGenerateContentChunk(root: JSONObject): ParsedChunk {
         val candidates = root.optJSONArray("candidates") ?: JSONArray()
         val sb = StringBuilder()
+        val thoughtSb = StringBuilder()
         if (candidates.length() > 0) {
             val parts = candidates.optJSONObject(0)
                 ?.optJSONObject("content")
@@ -517,9 +540,12 @@ class GeminiPlatformAdapter(
             if (parts != null) {
                 for (i in 0 until parts.length()) {
                     val part = parts.optJSONObject(i) ?: continue
-                    if (part.optBoolean("thought", false)) continue
                     val text = part.optString("text", "")
-                    if (text.isNotEmpty()) sb.append(text)
+                    if (part.optBoolean("thought", false)) {
+                        if (text.isNotEmpty()) thoughtSb.append(text)
+                    } else if (text.isNotEmpty()) {
+                        sb.append(text)
+                    }
                 }
             }
         }
@@ -527,7 +553,7 @@ class GeminiPlatformAdapter(
         val pTok = usage?.takeIf { it.has("promptTokenCount") }?.optInt("promptTokenCount")
         val cTok = usage?.takeIf { it.has("candidatesTokenCount") }?.optInt("candidatesTokenCount")
         val ver = root.optString("modelVersion", "").takeIf { it.isNotBlank() }
-        return ParsedChunk(sb.toString(), pTok, cTok, ver)
+        return ParsedChunk(sb.toString(), thoughtSb.toString(), pTok, cTok, ver)
     }
 
     private fun mapHttpFailure(code: Int, headers: okhttp3.Headers, rawBody: String): ProviderException {

@@ -138,7 +138,7 @@ class SuperMixPriorityFusionTest {
     }
 
     @Test
-    fun `formula fusion registry routes Carbon 4 Fable 5_2 Neon and Super Mixed across all active providers and survives partial failures`() = runBlocking {
+    fun `formula fusion registry routes Carbon 4 Opus 5_5 Neon and Super Mixed across all active providers and survives partial failures`() = runBlocking {
         val registry = ModelRegistry()
         listOf(
             HostingProvider.FIREBASE_AI_LOGIC,
@@ -170,15 +170,15 @@ class SuperMixPriorityFusionTest {
         assertTrue(carbonPlan.collaborators.any { it.internalId == "openrouter_nemotron_3_ultra_free" })
         assertTrue(carbonPlan.collaborators.any { it.internalId == "groq_openai_gpt_oss_120b" })
 
-        val fablePlan = router.buildRoutingPlan(
+        val opusPlan = router.buildRoutingPlan(
             classification = task,
             configuredProviders = configured,
             healthMap = quota.healthSnapshots.value,
             collaborationEnabled = true,
             thinkingMode = ThinkingMode.CRITICAL,
-            selectedModelId = FrontierEngineId.FABLE_5_2
+            selectedModelId = FrontierEngineId.OPUS_5_5
         )
-        assertEquals("openrouter_muse_ember_1_1_free", fablePlan.primaryModel?.internalId)
+        assertEquals("openrouter_glm_5_3_free", opusPlan.primaryModel?.internalId)
 
         val neonPlan = router.buildRoutingPlan(
             classification = task,
@@ -307,7 +307,7 @@ class SuperMixPriorityFusionTest {
         composeRule.onNodeWithTag("settings_tab_fusion_report").performClick()
         composeRule.waitForIdle()
 
-        composeRule.onNodeWithText("1D. Models & Fusion Report").assertIsDisplayed()
+        composeRule.onNodeWithText("2. Models & Fusion Report").assertIsDisplayed()
         composeRule.onNodeWithTag("fusion_report_provider_health_card").assertIsDisplayed()
         composeRule.onNodeWithTag("fusion_provider_health_firebase_ai_logic").assertIsDisplayed()
         composeRule.onNodeWithTag("fusion_provider_health_openrouter_free").assertIsDisplayed()
@@ -336,12 +336,12 @@ class SuperMixPriorityFusionTest {
             .performScrollTo()
             .assertIsDisplayed()
 
-        composeRule.onNodeWithTag("fusion_formula_card_${FrontierEngineId.FABLE_5_2}")
+        composeRule.onNodeWithTag("fusion_formula_card_${FrontierEngineId.ASTRA_6_3}")
             .performScrollTo()
             .performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag(
-            "formula_${FrontierEngineId.FABLE_5_2}_sub_openrouter_muse_ember_1_1_free",
+            "formula_${FrontierEngineId.ASTRA_6_3}_sub_openrouter_muse_ember_1_1_free",
             useUnmergedTree = true
         )
             .performScrollTo()
@@ -355,9 +355,9 @@ class SuperMixPriorityFusionTest {
         composeRule.onNodeWithTag("directory_model_openrouter_muse_ember_1_1_free").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("directory_model_openrouter_glm_5_3_free").performScrollTo().assertIsDisplayed()
 
-        // Confirm FormulaFusionRegistry stays 100% synced with all 6 formulas
-        assertEquals(6, FormulaFusionRegistry.profiles.size)
-        assertEquals(FrontierEngineId.CARBON_4, FrontierEngineCatalog.topFiveEngines.first().id)
+        // Confirm FormulaFusionRegistry stays 100% synced with all 5 profiles
+        assertEquals(5, FormulaFusionRegistry.profiles.size)
+        assertEquals(FrontierEngineId.CARBON_4, FrontierEngineCatalog.topFrontierEngines.first().id)
         assertFalse(FormulaFusionRegistry.getProfile(FrontierEngineId.SUPER_MIXED).preferredSubModelIds.isEmpty())
     }
 }

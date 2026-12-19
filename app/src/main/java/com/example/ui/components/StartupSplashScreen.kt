@@ -206,7 +206,7 @@ fun BrandedStartupOverlay(
         latestOnRevealComplete()
     }
 
-    val backdropColor = Color(0xFF080E1A)
+    val backdropColor = Color(0xFF070D14)
     val accentCyan = tokens.colors.primaryAccent
     val accentEmerald = tokens.colors.secondaryAccent
 

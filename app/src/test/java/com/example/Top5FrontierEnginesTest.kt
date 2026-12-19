@@ -18,6 +18,7 @@ import com.example.data.models.PowerStop
 import com.example.data.models.TargetFramework
 import com.example.data.models.ThinkingMode
 import com.example.database.SuperMixedDatabase
+import com.example.fusion.AdaptiveAnthropicRequestPayload
 import com.example.fusion.ApiKeyVaultRouter
 import com.example.fusion.Astra63Blueprints
 import com.example.fusion.Astra63Engine
@@ -25,7 +26,6 @@ import com.example.fusion.AstraRequestPayload
 import com.example.fusion.Carbon4Blueprints
 import com.example.fusion.EngineControlOverrides
 import com.example.fusion.EngineTierMode
-import com.example.fusion.FableApiRequestPayload
 import com.example.fusion.FrontierEngineCatalog
 import com.example.fusion.FrontierEngineId
 import com.example.fusion.MultiEngineGuard
@@ -106,26 +106,24 @@ class Top5FrontierEnginesTest {
     }
 
     @Test
-    fun `top 5 ranking order and model dropdown cleanliness`() {
-        val top5 = FrontierEngineCatalog.topFiveEngines
-        assertEquals(5, top5.size)
+    fun `top frontier ranking order and model dropdown cleanliness`() {
+        val topFrontier = FrontierEngineCatalog.topFrontierEngines
+        assertEquals(4, topFrontier.size)
         assertEquals(
             listOf(
                 FrontierEngineId.CARBON_4,
-                FrontierEngineId.FABLE_5_2,
                 FrontierEngineId.NEON_4,
                 FrontierEngineId.ASTRA_6_3,
                 FrontierEngineId.OPUS_5_5
             ),
-            top5.map { it.id }
+            topFrontier.map { it.id }
         )
-        assertEquals(listOf(1, 2, 3, 4, 5), top5.map { it.rank })
-        assertTrue(top5.first().isDefault)
-        assertEquals("gemini-4-carbon", top5[0].canonicalModelId)
-        assertEquals("claude-fable-5-2", top5[1].canonicalModelId)
-        assertEquals("gemini-4-neon", top5[2].canonicalModelId)
-        assertEquals("gpt-6.3-astra", top5[3].canonicalModelId)
-        assertEquals("claude-opus-5-5", top5[4].canonicalModelId)
+        assertEquals(listOf(1, 2, 3, 4), topFrontier.map { it.rank })
+        assertTrue(topFrontier.first().isDefault)
+        assertEquals("gemini-4-carbon", topFrontier[0].canonicalModelId)
+        assertEquals("gemini-4-neon", topFrontier[1].canonicalModelId)
+        assertEquals("gpt-6.3-astra", topFrontier[2].canonicalModelId)
+        assertEquals("claude-opus-5-5", topFrontier[3].canonicalModelId)
 
         val registry = ModelRegistry()
         val quota = QuotaManager()
@@ -155,16 +153,11 @@ class Top5FrontierEnginesTest {
         composeRule.onNodeWithTag("model_selector_pill").performClick()
         composeRule.waitForIdle()
 
-        composeRule.onNodeWithTag("model_option_carbon_4_compound").assertIsDisplayed()
-        composeRule.onNodeWithText("#1 Carbon 4").assertIsDisplayed()
-        composeRule.onNodeWithTag("model_option_fable_5_2_compound").assertIsDisplayed()
-        composeRule.onNodeWithText("#2 Fable 5.2").assertIsDisplayed()
-        composeRule.onNodeWithTag("model_option_neon_4_compound").assertIsDisplayed()
-        composeRule.onNodeWithText("#3 Gemini 4 Neon").assertIsDisplayed()
-        composeRule.onNodeWithTag("model_option_astra_6_3_compound").assertIsDisplayed()
-        composeRule.onNodeWithText("#4 GPT-6.3 Astra").assertIsDisplayed()
-        composeRule.onNodeWithTag("model_option_opus_5_5_compound").assertIsDisplayed()
-        composeRule.onNodeWithText("#5 Claude Opus 5.5").assertIsDisplayed()
+        // Unconfigured commercial/frontier compound engines remain hidden until configured/authorized
+        composeRule.onNodeWithTag("model_option_carbon_4_compound").assertDoesNotExist()
+        composeRule.onNodeWithTag("model_option_neon_4_compound").assertDoesNotExist()
+        composeRule.onNodeWithTag("model_option_astra_6_3_compound").assertDoesNotExist()
+        composeRule.onNodeWithTag("model_option_opus_5_5_compound").assertDoesNotExist()
 
         composeRule.onNodeWithTag("model_option_super_mixed").assertIsDisplayed()
         composeRule.onNode(
@@ -176,6 +169,55 @@ class Top5FrontierEnginesTest {
         // Strictly zero paid clutter tags
         composeRule.onNodeWithText("Paid API Only", substring = true).assertDoesNotExist()
         composeRule.onNodeWithText("· Paid", substring = true).assertDoesNotExist()
+
+        // When a commercial/frontier API is authorized via Keystore, ApiKeyVaultRouter surfaces live access
+        val astraSecrets = context.getSharedPreferences("top5_authorized_astra_secrets", Context.MODE_PRIVATE)
+        astraSecrets.edit().clear().commit()
+        val credStore = SecureCredentialStore(astraSecrets, PlainCipher()).apply {
+            saveApiKey(HostingProvider.OPENAI_DIRECT, "sk-authorized-astra-test")
+        }
+        val authorizedEngine = SuperMixedEngine(
+            modelRegistry = registry,
+            router = router,
+            coordinator = EnsembleCoordinator(providerManager, registry, quota),
+            providerManager = providerManager,
+            quotaManager = quota,
+            apiKeyVaultRouter = ApiKeyVaultRouter(registry, credStore, quota)
+        )
+        val authorizedVm = ChatViewModel(
+            engine = authorizedEngine,
+            conversationRepository = ConversationRepository(database.conversationDao()),
+            preferencesRepository = AppPreferencesRepository(context),
+            providerManager = providerManager,
+            credentialStore = credStore
+        )
+        assertTrue(authorizedVm.uiState.value.engineRuntimeStatus.engines.astra63LiveApi)
+    }
+
+    @Test
+    fun `authorized frontier engine renders in model selector dropdown when configured`() {
+        composeRule.setContent {
+            SuperMixedTheme(darkTheme = true) {
+                com.example.ui.components.TopIntelligenceControlBar(
+                    selectedModelId = FrontierEngineId.SUPER_MIXED,
+                    thinkingMode = ThinkingMode.NORMAL,
+                    topRankedModels = emptyList(),
+                    isUnifiedEngineAvailable = true,
+                    activeFreeProviderCount = 1,
+                    onSelectModel = {},
+                    onSelectThinkingMode = {},
+                    engineRuntimeStatus = com.example.fusion.EngineRuntimeStatus(
+                        engines = com.example.fusion.EngineLiveApiFlags(astra63LiveApi = true)
+                    )
+                )
+            }
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("model_selector_pill").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("model_option_astra_6_3_compound").assertIsDisplayed()
+        composeRule.onNodeWithText("#3 GPT-6.3 Astra").assertIsDisplayed()
+        composeRule.onNodeWithTag("model_option_carbon_4_compound").assertDoesNotExist()
     }
 
     @Test
@@ -257,7 +299,7 @@ class Top5FrontierEnginesTest {
     }
 
     @Test
-    fun `opus 55 payload sanitizer enforces adaptive thinking auto tool choice strips foreign blocks and fable guard omits sampling`() {
+    fun `opus 55 payload sanitizer enforces adaptive thinking auto tool choice strips foreign blocks and adaptive guard omits sampling`() {
         val unsafeOpus = OpusRequestPayload(
             prompt = "Refactor orchestration pipeline",
             effort = "max",
@@ -265,7 +307,7 @@ class Top5FrontierEnginesTest {
             toolChoiceType = "any",
             maxTokens = 4_096,
             carriedThinkingBlocks = listOf(
-                ThinkingBlockEntry("claude-fable-5-2", "sig_foreign", "foreign thought"),
+                ThinkingBlockEntry("gemini-4-neon", "sig_foreign", "foreign thought"),
                 ThinkingBlockEntry("claude-opus-5-5", "sig_native", "native opus thought"),
                 ThinkingBlockEntry("gpt-6.3-astra", "sig_astra", "foreign astra thought")
             )
@@ -283,7 +325,7 @@ class Top5FrontierEnginesTest {
         assertEquals("auto", opusJson.getJSONObject("tool_choice").getString("type"))
         assertEquals("max", opusJson.getJSONObject("output_config").getString("effort"))
 
-        val unsafeFable = FableApiRequestPayload(
+        val unsafeAdaptive = AdaptiveAnthropicRequestPayload(
             prompt = "Solve graph problem",
             effort = "xhigh",
             temperature = 0.5,
@@ -291,16 +333,16 @@ class Top5FrontierEnginesTest {
             topK = 20,
             toolChoiceType = "tool"
         )
-        val safeFable = MultiEngineGuard.sanitizeFablePayload(unsafeFable)
-        assertNull(safeFable.temperature)
-        assertNull(safeFable.topP)
-        assertNull(safeFable.topK)
-        assertEquals("adaptive", safeFable.thinkingType)
-        assertEquals("auto", safeFable.toolChoiceType)
-        val fableJson = MultiEngineGuard.toFableMessagesJson(unsafeFable)
-        assertFalse(fableJson.has("temperature"))
-        assertFalse(fableJson.has("top_p"))
-        assertFalse(fableJson.has("top_k"))
+        val safeAdaptive = MultiEngineGuard.sanitizeAdaptiveAnthropicPayload(unsafeAdaptive)
+        assertNull(safeAdaptive.temperature)
+        assertNull(safeAdaptive.topP)
+        assertNull(safeAdaptive.topK)
+        assertEquals("adaptive", safeAdaptive.thinkingType)
+        assertEquals("auto", safeAdaptive.toolChoiceType)
+        val adaptiveJson = MultiEngineGuard.toAdaptiveMessagesJson(unsafeAdaptive)
+        assertFalse(adaptiveJson.has("temperature"))
+        assertFalse(adaptiveJson.has("top_p"))
+        assertFalse(adaptiveJson.has("top_k"))
     }
 
     @Test
@@ -353,7 +395,6 @@ class Top5FrontierEnginesTest {
         // Initial default: strictly Free Pool
         val initialStatus = vaultRouter.computeRuntimeStatus(configuredFree)
         assertEquals(EngineTierMode.FREE_POOL, initialStatus.activeTier)
-        assertFalse(initialStatus.engines.fable52LiveApi)
         assertFalse(initialStatus.engines.astra63LiveApi)
         assertFalse(initialStatus.engines.neon4LiveApi)
         assertFalse(initialStatus.engines.carbon4LiveApi)
@@ -369,7 +410,7 @@ class Top5FrontierEnginesTest {
         assertTrue(hybridStatus.engines.astra63LiveApi)
         assertTrue(hybridStatus.engines.neon4LiveApi)
         assertTrue(hybridStatus.engines.carbon4LiveApi)
-        assertFalse(hybridStatus.engines.fable52LiveApi)
+        assertFalse(hybridStatus.engines.opus55LiveApi)
 
         val paidOnlyStatus = vaultRouter.computeRuntimeStatus(emptySet())
         assertEquals(EngineTierMode.PAID_FRONTIER, paidOnlyStatus.activeTier)
@@ -392,8 +433,12 @@ class Top5FrontierEnginesTest {
             }
         }
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("official_portal_security_notice"))
-        composeRule.onNodeWithTag("official_portal_security_notice").assertIsDisplayed()
+        composeRule.onNodeWithText("1. AI Provider Connections ($0.00 Free-Only)").assertIsDisplayed()
+        composeRule.onNodeWithText("Refresh Free Models").assertIsDisplayed()
+        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("optional_paid_byok_toggle"))
+        composeRule.onNodeWithTag("optional_paid_byok_toggle").assertIsDisplayed()
+        composeRule.onNodeWithTag("optional_paid_byok_content").assertDoesNotExist()
+        composeRule.onNodeWithTag("official_portal_security_notice").assertDoesNotExist()
         composeRule.onNodeWithText("Paid API Only", substring = true).assertDoesNotExist()
         composeRule.onNodeWithText("· Paid", substring = true).assertDoesNotExist()
     }
@@ -428,8 +473,8 @@ class Top5FrontierEnginesTest {
             apiKeyVaultRouter = vaultRouter
         )
 
-        // All Top 5 engine IDs are recognized as compound engines by IntelligentRouter
-        FrontierEngineCatalog.topFiveEngines.forEach { desc ->
+        // All Frontier engine IDs are recognized as compound engines by IntelligentRouter
+        FrontierEngineCatalog.topFrontierEngines.forEach { desc ->
             assertTrue(router.isCompoundEngine(desc.id))
         }
 
@@ -484,7 +529,7 @@ class Top5FrontierEnginesTest {
         composeRule.onNodeWithTag("engine_blueprints_button").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("engine_blueprints_dialog").assertIsDisplayed()
-        composeRule.onNodeWithText("#4 GPT-6.3 Astra Blueprints").assertIsDisplayed()
+        composeRule.onNodeWithText("#3 GPT-6.3 Astra Blueprints").assertIsDisplayed()
         composeRule.onNodeWithTag("astra_persistent_mode_switch").performClick()
         composeRule.waitForIdle()
         assertTrue(viewModel.uiState.value.engineOverrides.astraPersistentMode)

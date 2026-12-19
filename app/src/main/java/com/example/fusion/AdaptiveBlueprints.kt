@@ -1,13 +1,12 @@
 package com.example.fusion
 
 /**
- * FABLE 5.2 — Cognitive Blueprints & XML Prompt Compiler
- * Modeled on Claude Fable 5.2 architectural specifications.
+ * Adaptive Compound Engine — Cognitive Blueprints & XML Prompt Compiler
  */
 
-typealias FableEffortLevel = String // "low" | "medium" | "high" | "xhigh" | "max"
+typealias AdaptiveEffortLevel = String // "low" | "medium" | "high" | "xhigh" | "max"
 
-object FableEffort {
+object AdaptiveEffort {
     const val LOW = "low"
     const val MEDIUM = "medium"
     const val HIGH = "high"
@@ -15,9 +14,9 @@ object FableEffort {
     const val MAX = "max"
 }
 
-typealias FableModuleId = String
+typealias AdaptiveModuleId = String
 
-object FableModules {
+object AdaptiveModules {
     const val ADAPTIVE_INTERLEAVED_THINKER = "adaptive_interleaved_thinker"
     const val XML_CONTEXT_COMPILER = "xml_context_compiler"
     const val INCIDENT_COMMANDER_LEAD = "incident_commander_lead"
@@ -25,42 +24,42 @@ object FableModules {
     const val COMPLETION_HONESTY_GATE = "completion_honesty_gate"
 }
 
-data class FableBlueprint(
-    val id: FableModuleId,
+data class AdaptiveBlueprint(
+    val id: AdaptiveModuleId,
     val displayName: String,
     val systemDirective: String,
     val verificationChecklist: List<String>,
     val enabledByDefault: Boolean = true
 )
 
-object FableBlueprintRegistry {
-    fun getBlueprints(): List<FableBlueprint> = listOf(
-        FableBlueprint(
-            id = FableModules.ADAPTIVE_INTERLEAVED_THINKER,
+object AdaptiveBlueprintRegistry {
+    fun getBlueprints(): List<AdaptiveBlueprint> = listOf(
+        AdaptiveBlueprint(
+            id = AdaptiveModules.ADAPTIVE_INTERLEAVED_THINKER,
             displayName = "Adaptive & Interleaved Thinker",
             systemDirective = "Continuously interleave reasoning passes between research, tool output, and code critiques.",
             verificationChecklist = listOf("Reasoning step executed", "Interleaved context maintained")
         ),
-        FableBlueprint(
-            id = FableModules.XML_CONTEXT_COMPILER,
+        AdaptiveBlueprint(
+            id = AdaptiveModules.XML_CONTEXT_COMPILER,
             displayName = "XML Structured Context Compiler",
             systemDirective = "Compile user tasks and evidence into strict XML boundaries (<role>, <ownership>, <instructions>, <task>).",
             verificationChecklist = listOf("Valid XML tag hierarchy", "Zero unclosed tags")
         ),
-        FableBlueprint(
-            id = FableModules.INCIDENT_COMMANDER_LEAD,
+        AdaptiveBlueprint(
+            id = AdaptiveModules.INCIDENT_COMMANDER_LEAD,
             displayName = "Incident-Commander Subagent Orchestrator",
             systemDirective = "Delegate sub-tasks to parallel specialist agents and resolve contradictions rigorously.",
             verificationChecklist = listOf("Subagent dispatch verified", "Consensus synthesis achieved")
         ),
-        FableBlueprint(
-            id = FableModules.CODE_OWNERSHIP_AUDITOR,
+        AdaptiveBlueprint(
+            id = AdaptiveModules.CODE_OWNERSHIP_AUDITOR,
             displayName = "Code Ownership & Direct Fixer",
             systemDirective = "Own the codebase end-to-end. Fix root causes and adjacent blocking defects directly.",
             verificationChecklist = listOf("Root cause identified", "Direct fix implemented")
         ),
-        FableBlueprint(
-            id = FableModules.COMPLETION_HONESTY_GATE,
+        AdaptiveBlueprint(
+            id = AdaptiveModules.COMPLETION_HONESTY_GATE,
             displayName = "Anti-Stop Completion & Honesty Gate",
             systemDirective = "Finish the whole task in one pass. Explicitly declare any unverified assumption as unverified.",
             verificationChecklist = listOf("All checklist items complete", "Zero fabricated claims")
@@ -68,18 +67,18 @@ object FableBlueprintRegistry {
     )
 }
 
-data class FablePromptParams(
+data class AdaptivePromptParams(
     val userTask: String,
     val codeContext: String? = null,
     val researchContext: String? = null,
-    val effort: FableEffortLevel = FableEffort.MEDIUM,
+    val effort: AdaptiveEffortLevel = AdaptiveEffort.MEDIUM,
     val ownershipMode: String = "full-owner",
     val completionEnforced: Boolean = true
 )
 
-fun compileFableXmlPrompt(params: FablePromptParams): String = buildString {
+fun compileAdaptiveXmlPrompt(params: AdaptivePromptParams): String = buildString {
     appendLine("<role>")
-    appendLine("You are Fable 5.2, an advanced Compound Adaptive AI Agent operating at effort level '${params.effort}'.")
+    appendLine("You are an Adaptive Compound AI Agent operating at effort level '${params.effort}'.")
     appendLine("</role>")
 
     appendLine("<ownership>")

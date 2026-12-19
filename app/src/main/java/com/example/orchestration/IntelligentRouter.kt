@@ -37,7 +37,8 @@ class IntelligentRouter(
         thinkingMode: ThinkingMode = ThinkingMode.HIGH,
         powerStop: PowerStop = PowerStop.DEFAULT,
         selectedModelId: String = SUPER_MIXED_ENGINE_ID,
-        nowEpochMs: Long = System.currentTimeMillis()
+        nowEpochMs: Long = System.currentTimeMillis(),
+        rawPrompt: String = ""
     ): RoutingPlan {
         // Explicit individual model mode: strictly route to the chosen model only
         if (!isCompoundEngine(selectedModelId)) {
@@ -134,9 +135,24 @@ class IntelligentRouter(
             else -> MoADepth.FAST
         }
 
+        val isCasualGreeting = classification.isCasualGreeting
+        val executionMode = FastPathIntentClassifier.classify(
+            prompt = rawPrompt.ifBlank { classification.confidenceReason },
+            classification = classification
+        )
+        val isFastChat = isCasualGreeting ||
+            (executionMode == ExecutionMode.FAST_CHAT &&
+                powerStop == PowerStop.DEFAULT &&
+                thinkingMode != ThinkingMode.CRITICAL &&
+                thinkingMode != ThinkingMode.SUPER_EXTREME)
+
         val wantsDeepReasoning = when {
+            isCasualGreeting -> false
+            executionMode == ExecutionMode.BUILD_MODE -> true
+            executionMode == ExecutionMode.DEEP_REASONING -> true
             powerStop != PowerStop.DEFAULT -> true
             thinkingMode == ThinkingMode.NORMAL -> false
+            isFastChat -> false
             thinkingMode == ThinkingMode.HIGH -> classification.complexity != TaskComplexity.SIMPLE ||
                 classification.category != TaskCategory.GENERAL_CHAT
             else -> true
@@ -154,7 +170,7 @@ class IntelligentRouter(
         }
 
         val prioritizedPool = (
-            if (!collaborationEnabled || !wantsDeepReasoning) {
+            if (!collaborationEnabled || !wantsDeepReasoning || isCasualGreeting) {
                 scored.sortedByDescending { model ->
                     model.capabilityProfile.speedScore +
                         (if (classification.requiresVision && model.hostingProvider == HostingProvider.FIREBASE_AI_LOGIC) 500 else 0)
@@ -182,31 +198,30 @@ class IntelligentRouter(
         val distinctHostModels = prioritizedPool
             .distinctBy { it.hostingProvider }
 
+        val isSuperMixedEngine = FrontierEngineCatalog.normalizeEngineId(selectedModelId) == FrontierEngineId.SUPER_MIXED
+        val allHealthyPool = (fusionPlan.activeSubModels + distinctHostModels + prioritizedPool)
+            .distinctBy { it.internalId }
+
         val (ensembleMode, collaborators, synthesizer) = when {
+            isCasualGreeting -> {
+                Triple("SINGLE_FAST_ROUTE", emptyList(), null)
+            }
             !collaborationEnabled || classification.requiresVision || !wantsDeepReasoning -> {
                 Triple("SINGLE_FAST_ROUTE", emptyList(), null)
             }
-            (powerStop == PowerStop.MAXIMUM_POWER || thinkingMode == ThinkingMode.SUPER_EXTREME) && prioritizedPool.size >= 2 -> {
-                // Parallel dispatch across ALL healthy configured models across providers
-                val pool = (fusionPlan.activeSubModels + distinctHostModels + prioritizedPool)
-                    .distinctBy { it.internalId }
+            (isSuperMixedEngine && prioritizedPool.size >= 2) ||
+                ((powerStop == PowerStop.MAXIMUM_POWER || thinkingMode == ThinkingMode.SUPER_EXTREME) && prioritizedPool.size >= 2) -> {
+                // True Parallel MoA dispatch across ALL healthy configured $0.00 models across all providers
                 val judge = prioritizedPool.maxByOrNull { it.capabilityProfile.weightedRankingScore } ?: primary
-                Triple("MULTI_PROVIDER_MOA", pool, judge)
+                Triple("MULTI_PROVIDER_MOA", allHealthyPool, judge)
             }
             (powerStop == PowerStop.ULTIMATE_MAX_POWER || thinkingMode == ThinkingMode.CRITICAL) && prioritizedPool.size >= 2 -> {
-                val maxPoolSize = if (FrontierEngineCatalog.normalizeEngineId(selectedModelId) == FrontierEngineId.SUPER_MIXED) 6 else 5
-                val pool = (fusionPlan.activeSubModels + distinctHostModels + prioritizedPool)
-                    .distinctBy { it.internalId }
-                    .take(maxPoolSize)
+                val pool = allHealthyPool.take(5)
                 val judge = prioritizedPool.maxByOrNull { it.capabilityProfile.synthesisScore } ?: primary
                 Triple("MULTI_PROVIDER_MOA", pool, judge)
             }
             distinctHostModels.size >= 2 || fusionPlan.activeSubModels.size >= 2 -> {
-                val maxCollabs = when {
-                    FrontierEngineCatalog.normalizeEngineId(selectedModelId) == FrontierEngineId.SUPER_MIXED -> 6
-                    effectiveDepth == MoADepth.MAX -> 5
-                    else -> 4
-                }
+                val maxCollabs = if (effectiveDepth == MoADepth.MAX) 5 else 4
                 val selected = (fusionPlan.activeSubModels + distinctHostModels)
                     .distinctBy { it.internalId }
                     .take(maxCollabs)

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <files-path
+        name="gemini_qa_files"
+        path="gemini_qa/" />
+    <cache-path
+        name="gemini_qa_cache"
+        path="gemini_qa/" />
+    <cache-path
+        name="apk_builds_cache"
+        path="apk_builds/" />
+    <cache-path
+        name="pwa_exports_cache"
+        path="pwa_exports/" />
+</paths>

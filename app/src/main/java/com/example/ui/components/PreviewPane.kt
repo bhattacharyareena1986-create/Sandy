@@ -10,12 +10,14 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -27,8 +29,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -37,19 +41,25 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.outlined.AutoFixHigh
+import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Fullscreen
 import androidx.compose.material.icons.outlined.FullscreenExit
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Preview
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -57,6 +67,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -73,16 +84,19 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.example.audit.GeminiQaRunState
 import com.example.data.models.PowerStop
+import com.example.data.models.SuperMixExecutionState
+import com.example.data.models.SuperMixStage
 import com.example.data.models.TargetFramework
+import com.example.database.GeminiTestReportEntity
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.SuperMixedDesign
+import com.example.ui.theme.SuperMixedMotion
 import com.example.ui.theme.rememberReducedMotion
 import com.example.ui.theme.tactilePressScale
 import com.example.workspace.FrameworkTemplateRegistry
 import com.example.workspace.ProjectWorkspaceState
-
-import androidx.compose.runtime.LaunchedEffect
 
 enum class PreviewSubTab(val label: String) {
     LIVE("Live Preview"),
@@ -114,6 +128,19 @@ fun PreviewPane(
     requestedSubTab: PreviewSubTab? = null,
     onBackToChat: (() -> Unit)? = null,
     activePowerStop: PowerStop? = null,
+    superMixState: SuperMixExecutionState = SuperMixExecutionState(),
+    geminiQaState: GeminiQaRunState = GeminiQaRunState(),
+    savedQaReports: List<GeminiTestReportEntity> = emptyList(),
+    onRunGeminiTest: () -> Unit = {},
+    onSelectQaReport: (GeminiTestReportEntity?) -> Unit = {},
+    onDeleteQaReport: (GeminiTestReportEntity) -> Unit = {},
+    onExportQaReportAndZip: (GeminiTestReportEntity) -> Unit = {},
+    onDownloadQaReport: ((GeminiTestReportEntity) -> Unit)? = null,
+    onDownloadQaProjectZip: ((GeminiTestReportEntity) -> Unit)? = null,
+    onShareQaFiles: ((GeminiTestReportEntity) -> Unit)? = null,
+    onExportQaGameplayVideo: (GeminiTestReportEntity) -> Unit = {},
+    onCopyQaLiveLink: (GeminiTestReportEntity) -> Unit = {},
+    onClearQaFeedback: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val tokens = SuperMixedDesign.tokens
@@ -199,6 +226,38 @@ fun PreviewPane(
                     }
 
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        val previewContext = androidx.compose.ui.platform.LocalContext.current
+                        val hasHtmlForPwa = !workspaceState.previewHtml.isNullOrBlank() ||
+                            workspaceState.files.any { it.path.endsWith(".html", ignoreCase = true) }
+                        IconButton(
+                            onClick = {
+                                val res = com.example.workspace.PwaBundleExporter.exportToDownloads(
+                                    context = previewContext,
+                                    appTitle = workspaceState.selectedFilePath?.substringBeforeLast('.') ?: "Super Mixed Web App",
+                                    previewHtml = workspaceState.previewHtml,
+                                    files = workspaceState.files
+                                )
+                                val msg = res.fold(
+                                    onSuccess = { r ->
+                                        if (r.savedToDownloads) "Saved PWA ZIP to Downloads/SuperMixedMultiModel/${r.savedDisplayName}"
+                                        else "Prepared PWA ZIP (${r.savedDisplayName})"
+                                    },
+                                    onFailure = { e -> e.localizedMessage ?: "PWA export failed" }
+                                )
+                                android.widget.Toast.makeText(previewContext, msg, android.widget.Toast.LENGTH_SHORT).show()
+                            },
+                            enabled = hasHtmlForPwa,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .tactilePressScale(enabled = hasHtmlForPwa)
+                                .testTag("preview_export_pwa_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Download,
+                                contentDescription = "Export Installable PWA ZIP",
+                                tint = if (hasHtmlForPwa) tokens.colors.secondaryAccent else tokens.colors.disabled
+                            )
+                        }
                         IconButton(
                             onClick = onRefresh,
                             modifier = Modifier
@@ -357,7 +416,7 @@ fun PreviewPane(
                     ) {
                         Icon(Icons.Outlined.AutoFixHigh, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.size(6.dp))
-                        Text("Auto-Fix with Super Mixed")
+                        Text("Auto-Fix Error")
                     }
                 }
             }
@@ -388,6 +447,17 @@ fun PreviewPane(
                         onRollbackVersion = onRollbackVersion
                     )
                 }
+            }
+
+            androidx.compose.animation.AnimatedVisibility(
+                visible = superMixState.isRunning,
+                enter = SuperMixedMotion.panelEnter(tokens.motion, reducedMotion),
+                exit = SuperMixedMotion.panelExit(tokens.motion, reducedMotion),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(12.dp)
+            ) {
+                PreviewLiveBuildProgressCard(superMixState = superMixState)
             }
         }
     }
@@ -772,5 +842,193 @@ private fun VersionsAndConsoleBody(
                 }
             }
         }
+    }
+}
+
+private enum class ChecklistPhaseState {
+    COMPLETED,
+    IN_PROGRESS,
+    REMAINING
+}
+
+@Composable
+private fun PreviewLiveBuildProgressCard(
+    superMixState: SuperMixExecutionState,
+    modifier: Modifier = Modifier
+) {
+    val tokens = SuperMixedDesign.tokens
+    val elapsedText = formatClockDuration(superMixState.elapsedMillis)
+    val totalProposers = superMixState.totalProposers.coerceAtLeast(1)
+    val stage1State = when (superMixState.currentStage) {
+        SuperMixStage.INITIALIZING,
+        SuperMixStage.PARALLEL_THINKING -> ChecklistPhaseState.IN_PROGRESS
+        SuperMixStage.DEEP_SYNTHESIS,
+        SuperMixStage.EXTRACTING_PREVIEW,
+        SuperMixStage.COMPLETED -> ChecklistPhaseState.COMPLETED
+        SuperMixStage.FAILED -> ChecklistPhaseState.REMAINING
+    }
+    val stage2State = when (superMixState.currentStage) {
+        SuperMixStage.INITIALIZING,
+        SuperMixStage.PARALLEL_THINKING -> ChecklistPhaseState.REMAINING
+        SuperMixStage.DEEP_SYNTHESIS -> ChecklistPhaseState.IN_PROGRESS
+        SuperMixStage.EXTRACTING_PREVIEW,
+        SuperMixStage.COMPLETED -> ChecklistPhaseState.COMPLETED
+        SuperMixStage.FAILED -> ChecklistPhaseState.REMAINING
+    }
+    val stage3State = when (superMixState.currentStage) {
+        SuperMixStage.EXTRACTING_PREVIEW -> ChecklistPhaseState.IN_PROGRESS
+        SuperMixStage.COMPLETED -> ChecklistPhaseState.COMPLETED
+        else -> ChecklistPhaseState.REMAINING
+    }
+
+    Surface(
+        color = tokens.colors.surfaceBackground.copy(alpha = 0.96f),
+        shape = RoundedCornerShape(tokens.radii.lg),
+        tonalElevation = tokens.elevation.raised,
+        modifier = modifier
+            .fillMaxWidth()
+            .border(1.dp, tokens.colors.surfaceAccentBorderGradient, RoundedCornerShape(tokens.radii.lg))
+            .testTag("preview_live_build_progress")
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    color = tokens.colors.elevatedBackground,
+                    shape = RoundedCornerShape(tokens.radii.pill),
+                    modifier = Modifier.border(
+                        1.dp,
+                        tokens.colors.primaryAccent.copy(alpha = 0.45f),
+                        RoundedCornerShape(tokens.radii.pill)
+                    )
+                ) {
+                    Text(
+                        text = superMixState.activeEngineName.ifBlank { "SUPER MIXED MULTI MODEL" },
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = tokens.colors.primaryAccent,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+                Text(
+                    text = "$elapsedText • ${superMixState.progressPercent}%",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = tokens.colors.primaryText,
+                    modifier = Modifier.testTag("preview_build_percent")
+                )
+            }
+
+            LinearProgressIndicator(
+                progress = { (superMixState.progressPercent / 100f).coerceIn(0f, 1f) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(tokens.radii.pill)),
+                color = tokens.colors.primaryAccent,
+                trackColor = tokens.colors.elevatedBackground
+            )
+
+            if (superMixState.fusedModelNames.isNotEmpty()) {
+                Text(
+                    text = "Fused (${superMixState.fusedModelNames.size}): ${superMixState.fusedModelNames.joinToString(", ")}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = tokens.colors.secondaryText,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.testTag("preview_build_fused_models")
+                )
+            }
+            if (superMixState.remainingWork.isNotBlank()) {
+                Text(
+                    text = superMixState.remainingWork,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = tokens.colors.primaryText,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.testTag("preview_build_remaining_work")
+                )
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                BuildChecklistRow(
+                    label = "Parallel Multi-Model Thinking (${superMixState.completedProposers}/$totalProposers models completed)",
+                    phaseState = stage1State
+                )
+                BuildChecklistRow(
+                    label = "Deep Master Synthesis (fusing best code & logic)",
+                    phaseState = stage2State
+                )
+                BuildChecklistRow(
+                    label = "Preview Bundle Extraction & Live WebView Render",
+                    phaseState = stage3State
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun BuildChecklistRow(
+    label: String,
+    phaseState: ChecklistPhaseState
+) {
+    val tokens = SuperMixedDesign.tokens
+    val textColor = when (phaseState) {
+        ChecklistPhaseState.COMPLETED -> tokens.colors.success
+        ChecklistPhaseState.IN_PROGRESS -> tokens.colors.primaryText
+        ChecklistPhaseState.REMAINING -> tokens.colors.secondaryText
+    }
+    val statusBadge = when (phaseState) {
+        ChecklistPhaseState.COMPLETED -> "Completed"
+        ChecklistPhaseState.IN_PROGRESS -> "In Progress"
+        ChecklistPhaseState.REMAINING -> "Remaining"
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        when (phaseState) {
+            ChecklistPhaseState.COMPLETED -> Icon(
+                imageVector = Icons.Outlined.CheckCircle,
+                contentDescription = "Completed",
+                tint = tokens.colors.success,
+                modifier = Modifier.size(16.dp)
+            )
+            ChecklistPhaseState.IN_PROGRESS -> CircularProgressIndicator(
+                modifier = Modifier.size(14.dp),
+                strokeWidth = 2.dp,
+                color = tokens.colors.primaryAccent
+            )
+            ChecklistPhaseState.REMAINING -> Box(
+                modifier = Modifier
+                    .size(14.dp)
+                    .padding(3.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(tokens.colors.secondaryText.copy(alpha = 0.45f))
+            )
+        }
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall,
+            fontWeight = if (phaseState == ChecklistPhaseState.IN_PROGRESS) FontWeight.SemiBold else FontWeight.Normal,
+            color = textColor,
+            modifier = Modifier.weight(1f)
+        )
+        Text(
+            text = statusBadge,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = textColor
+        )
     }
 }

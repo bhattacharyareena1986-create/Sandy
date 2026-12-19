@@ -74,9 +74,14 @@ fun MessageBubble(
         ConversationRepository.decodeActivityEventsJson(message.activityEventsJson)
     }
 
+    val isPersistedInProgress = message.terminalState == "IN_PROGRESS"
     val terminalTaskState = remember(message.terminalState, message.isError) {
-        message.terminalState?.let { raw -> runCatching { TaskState.valueOf(raw) }.getOrNull() }
-            ?: if (message.isError) TaskState.FAILED else TaskState.COMPLETED
+        when (message.terminalState) {
+            "IN_PROGRESS" -> TaskState.RUNNING
+            null -> if (message.isError) TaskState.FAILED else TaskState.COMPLETED
+            else -> runCatching { TaskState.valueOf(message.terminalState) }
+                .getOrElse { if (message.isError) TaskState.FAILED else TaskState.COMPLETED }
+        }
     }
     val hasPreviewArtifact = remember(message.previewHtml, message.artifactsJson) {
         !message.previewHtml.isNullOrBlank() || !message.artifactsJson.isNullOrBlank()
@@ -126,7 +131,11 @@ fun MessageBubble(
                 tokens.colors.border
             }
             val statusDotColor = taskStateStatusColor(terminalTaskState)
-            val statusLabel = accessibleTaskStateLabel(terminalTaskState)
+            val statusLabel = if (isPersistedInProgress) {
+                "In Progress • Saved"
+            } else {
+                accessibleTaskStateLabel(terminalTaskState)
+            }
             val headerModelName = message.modelDisplayName?.takeIf { it.isNotBlank() }
                 ?: if (message.isError) "Engine Notice" else "SUPER MIXED MULTI MODEL"
 
@@ -168,7 +177,7 @@ fun MessageBubble(
                         }
                         AnimatedStatusDot(
                             color = statusDotColor,
-                            isPulsing = false,
+                            isPulsing = isPersistedInProgress,
                             accessibilityLabel = "Response status: $statusLabel",
                             modifier = Modifier.testTag("message_status_dot_${message.id}")
                         )
@@ -184,11 +193,13 @@ fun MessageBubble(
                     Surface(
                         color = tokens.colors.elevatedBackground,
                         shape = RoundedCornerShape(tokens.radii.pill),
-                        modifier = Modifier.border(
-                            width = 1.dp,
-                            color = statusDotColor.copy(alpha = 0.35f),
-                            shape = RoundedCornerShape(tokens.radii.pill)
-                        )
+                        modifier = Modifier
+                            .border(
+                                width = 1.dp,
+                                color = statusDotColor.copy(alpha = 0.35f),
+                                shape = RoundedCornerShape(tokens.radii.pill)
+                            )
+                            .testTag("message_status_pill_${message.id}")
                     ) {
                         Text(
                             text = statusLabel,
@@ -203,7 +214,90 @@ fun MessageBubble(
                     }
                 }
 
-                MarkdownMessageContent(markdown = message.content)
+                val distinctParticipantTraces = remember(traces) { traces.distinctBy { it.modelId } }
+                if (!message.isError && (distinctParticipantTraces.size >= 2 || headerModelName == "SUPER MIXED MULTI MODEL") && distinctParticipantTraces.isNotEmpty()) {
+                    var fusedExpanded by remember(message.id) { mutableStateOf(false) }
+                    val succeededCount = distinctParticipantTraces.count { it.status == "SUCCESS" }
+                    Surface(
+                        color = tokens.colors.elevatedBackground,
+                        shape = RoundedCornerShape(tokens.radii.pill),
+                        modifier = Modifier
+                            .border(1.dp, tokens.colors.border, RoundedCornerShape(tokens.radii.pill))
+                            .clip(RoundedCornerShape(tokens.radii.pill))
+                            .minimumInteractiveComponentSize()
+                            .clickable { fusedExpanded = !fusedExpanded }
+                            .testTag("message_fused_models_chip_${message.id}")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = "Fused Models ($succeededCount/${distinctParticipantTraces.size} Done)",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = tokens.colors.primaryText
+                            )
+                            Icon(
+                                imageVector = if (fusedExpanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                                contentDescription = if (fusedExpanded) "Hide fused models" else "Show fused models",
+                                tint = tokens.colors.secondaryText,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
+                    }
+                    AnimatedVisibility(
+                        visible = fusedExpanded,
+                        enter = SuperMixedMotion.panelEnter(tokens.motion, reducedMotion),
+                        exit = SuperMixedMotion.panelExit(tokens.motion, reducedMotion)
+                    ) {
+                        Surface(
+                            color = tokens.colors.secondaryBackground,
+                            shape = RoundedCornerShape(tokens.radii.sm),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, tokens.colors.divider, RoundedCornerShape(tokens.radii.sm))
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                distinctParticipantTraces.forEach { trace ->
+                                    val badgeStatus = if (trace.status == "SUCCESS") "Done" else "Skipped"
+                                    val badgeColor = if (trace.status == "SUCCESS") tokens.colors.success else tokens.colors.secondaryText
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "${trace.providerId.name} • ${trace.modelId}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = tokens.colors.primaryText,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Text(
+                                            text = badgeStatus,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = badgeColor
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                val displayMarkdown = if (isPersistedInProgress && message.content.isBlank()) {
+                    "Background generation saved — response is initializing or waiting to resume..."
+                } else {
+                    message.content
+                }
+                MarkdownMessageContent(markdown = displayMarkdown)
 
                 if (showRoutingBadge && !message.routingSummary.isNullOrBlank()) {
                     Surface(

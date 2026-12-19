@@ -76,10 +76,11 @@ enum class HostingProvider(
         defaultBaseUrl = "https://api.cerebras.ai/v1/",
         docsUrl = "https://inference-docs.cerebras.ai/"
     ),
+    @Deprecated("GitHub Models free tier retired; kept strictly for legacy deserialization.")
     GITHUB_MODELS(
         id = "github_models",
         providerId = ProviderId.GITHUB_MODELS,
-        displayName = "GitHub Models Free Tier",
+        displayName = "GitHub Models (Retired)",
         requiresUserApiKey = true,
         defaultBaseUrl = "https://models.inference.ai.azure.com/",
         docsUrl = "https://docs.github.com/en/github-models"
@@ -98,7 +99,7 @@ enum class HostingProvider(
         displayName = "Anthropic Console",
         requiresUserApiKey = true,
         defaultBaseUrl = "https://api.anthropic.com/v1/",
-        docsUrl = "https://platform.claude.com/docs/en/models/fable-5-2/overview"
+        docsUrl = "https://platform.claude.com/docs/en/models/opus-5-5/overview"
     ),
     GEMINI_PLATFORM_DIRECT(
         id = "gemini_platform_direct",
@@ -243,7 +244,8 @@ data class ClassificationResult(
     val complexity: TaskComplexity,
     val requiresVision: Boolean,
     val detectedLanguageHint: String?,
-    val confidenceReason: String
+    val confidenceReason: String,
+    val isCasualGreeting: Boolean = false
 )
 
 data class RoutingPlan(

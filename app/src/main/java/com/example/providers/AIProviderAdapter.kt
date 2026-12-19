@@ -26,10 +26,12 @@ data class ProviderRequest(
     val powerStop: PowerStop = PowerStop.DEFAULT,
     val requestId: String = UUID.randomUUID().toString(),
     val astraPersistentMode: Boolean = false,
-    val previousInteractionId: String? = null
+    val previousInteractionId: String? = null,
+    val isBuildMode: Boolean = false
 )
 
 sealed interface ProviderStreamEvent {
+    data class ThinkingDelta(val delta: String) : ProviderStreamEvent
     data class TextDelta(val delta: String) : ProviderStreamEvent
     data class Completed(val result: ProviderCompletionResult) : ProviderStreamEvent
 }
@@ -41,7 +43,8 @@ data class ProviderCompletionResult(
     val quotaNote: String = QUOTA_UNAVAILABLE_MSG,
     val latencyMs: Long = 0L,
     val appliedReasoningConfig: String = "Default",
-    val serverReturnedModelId: String? = null
+    val serverReturnedModelId: String? = null,
+    val rawServerModelId: String? = null
 )
 
 data class ConnectionTestResult(
@@ -65,6 +68,11 @@ data class RemoteModelDescriptor(
     val promptPrice: Double?,
     val completionPrice: Double?,
     val contextLength: Int?
+)
+
+data class OpenRouterKeyQuota(
+    val freeDailyRemaining: Int?,
+    val freeDailyLimit: Int?
 )
 
 class ProviderException(

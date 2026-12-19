@@ -238,6 +238,13 @@ class OpenAiResponsesAdapter(
 
                         val eventJson = runCatching { JSONObject(dataPayload) }.getOrNull() ?: continue
                         when (eventJson.optString("type", "")) {
+                            "response.reasoning_summary_text.delta",
+                            "response.reasoning_text.delta" -> {
+                                val delta = eventJson.optString("delta", "")
+                                if (delta.isNotEmpty()) {
+                                    emit(ProviderStreamEvent.ThinkingDelta(delta))
+                                }
+                            }
                             "response.output_text.delta" -> {
                                 val delta = eventJson.optString("delta", "")
                                 if (delta.isNotEmpty()) {
@@ -303,7 +310,8 @@ class OpenAiResponsesAdapter(
                             quotaNote = quotaNote,
                             latencyMs = System.currentTimeMillis() - start,
                             appliedReasoningConfig = appliedCfg,
-                            serverReturnedModelId = returnedModelId ?: request.model.officialModelId
+                            serverReturnedModelId = returnedModelId ?: request.model.officialModelId,
+                            rawServerModelId = returnedModelId
                         )
                     )
                 )
@@ -387,7 +395,8 @@ class OpenAiResponsesAdapter(
                         quotaNote = quotaNote,
                         latencyMs = System.currentTimeMillis() - start,
                         appliedReasoningConfig = appliedCfg,
-                        serverReturnedModelId = parsed.modelId ?: request.model.officialModelId
+                        serverReturnedModelId = parsed.modelId ?: request.model.officialModelId,
+                        rawServerModelId = parsed.modelId
                     )
                 }
             } catch (e: CancellationException) {

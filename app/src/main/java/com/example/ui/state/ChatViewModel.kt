@@ -9,21 +9,28 @@ import android.provider.OpenableColumns
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.audit.GeminiQaRunState
+import com.example.audit.GeminiTestRunner
 import com.example.benchmark.ModelPerformanceEvaluator
 import com.example.data.models.ActivityEventItem
 import com.example.data.models.AttachedFileItem
 import com.example.data.models.AttachmentImportState
 import com.example.data.models.AttachmentSource
 import com.example.data.models.ExecutionStepItem
+import com.example.data.models.FusedModelParticipant
+import com.example.data.models.FusedModelRunStatus
 import com.example.data.models.PipelineEvent
 import com.example.data.models.PowerStop
 import com.example.data.models.ProjectCreationType
+import com.example.data.models.SuperMixExecutionState
+import com.example.data.models.SuperMixStage
 import com.example.data.models.TargetFramework
 import com.example.data.models.TaskState
 import com.example.data.models.TaskStateMachine
 import com.example.data.models.ThinkingMode
 import com.example.database.ConversationEntity
 import com.example.database.DeferredTaskEntity
+import com.example.database.GeminiTestReportEntity
 import com.example.database.MessageEntity
 import com.example.fusion.CarbonFusionResearchRegistry
 import com.example.fusion.CostGovernanceManager
@@ -31,9 +38,13 @@ import com.example.fusion.CostGovernanceSnapshot
 import com.example.fusion.EngineControlOverrides
 import com.example.fusion.EngineOperationalStatus
 import com.example.fusion.EngineRuntimeStatus
+import com.example.fusion.FrontierEngineCatalog
 import com.example.fusion.ModelAccessVerificationMatrix
 import com.example.models.HostingProvider
+import com.example.models.ModelAvailabilityStatus
 import com.example.models.RankedModelItem
+import com.example.orchestration.ActiveGenerationSnapshot
+import com.example.orchestration.BackgroundGenerationRegistry
 import com.example.orchestration.IntelligentRouter
 import com.example.orchestration.QuotaManager
 import com.example.orchestration.SuperMixedEngine
@@ -53,17 +64,23 @@ import com.example.workspace.ProjectVersionManager
 import com.example.workspace.ProjectWorkspaceManager
 import com.example.workspace.ProjectWorkspaceState
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.UUID
@@ -92,9 +109,11 @@ data class ChatUiState(
     val activeStarterCard: StarterPromptCardData? = null,
     val isGenerating: Boolean = false,
     val activeRequestId: String? = null,
+    val activeAssistantMessageId: String? = null,
     val taskState: TaskState = TaskState.DRAFT,
     val statusBanner: String? = null,
     val streamingText: String = "",
+    val streamingThinkingText: String = "",
     val streamingModelLabel: String? = null,
     val activeFreeProviderCount: Int = 1,
     val selectedModelId: String = IntelligentRouter.SUPER_MIXED_ENGINE_ID,
@@ -117,7 +136,9 @@ data class ChatUiState(
     val carbonFusionStatus: EngineOperationalStatus = EngineOperationalStatus.READY,
     val carbonFusionStatusDetail: String = "",
     val frontierAccessMatrices: List<ModelAccessVerificationMatrix> = emptyList(),
-    val costGovernanceSnapshot: CostGovernanceSnapshot = CostGovernanceSnapshot()
+    val costGovernanceSnapshot: CostGovernanceSnapshot = CostGovernanceSnapshot(),
+    val superMixExecutionState: SuperMixExecutionState = SuperMixExecutionState(),
+    val activeFusedModels: List<FusedModelParticipant> = emptyList()
 ) {
     val importedContextAttachments: List<String>
         get() = attachedFiles.filter { it.state == AttachmentImportState.READY }.map { it.contextBlock }
@@ -143,7 +164,10 @@ class ChatViewModel(
     private val gitHubImportService: GitHubImportService = GitHubImportService(),
     private val googleDriveImportService: GoogleDriveImportService = GoogleDriveImportService(),
     private val credentialStore: SecureCredentialStore? = null,
-    private val costGovernanceManager: CostGovernanceManager? = null
+    private val costGovernanceManager: CostGovernanceManager? = null,
+    private val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    private val generationRegistry: BackgroundGenerationRegistry = BackgroundGenerationRegistry(),
+    private val geminiTestRunner: GeminiTestRunner? = null
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(ChatUiState())
@@ -156,13 +180,27 @@ class ChatViewModel(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), AppPreferences())
 
     val conversations: StateFlow<List<ConversationEntity>> = searchQueryFlow
-        .flatMapLatest { query -> conversationRepository.searchConversations(query) }
+        .flatMapLatest { query ->
+            conversationRepository.searchConversations(query).catch { err ->
+                if (err is IllegalStateException && err.message?.contains("closed", ignoreCase = true) == true) {
+                    emit(emptyList())
+                } else {
+                    throw err
+                }
+            }
+        }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
 
     val messages: StateFlow<List<MessageEntity>> = activeConvIdFlow
         .flatMapLatest { convId ->
             if (convId == null) flowOf(emptyList())
-            else conversationRepository.observeMessages(convId)
+            else conversationRepository.observeMessages(convId).catch { err ->
+                if (err is IllegalStateException && err.message?.contains("closed", ignoreCase = true) == true) {
+                    emit(emptyList())
+                } else {
+                    throw err
+                }
+            }
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
 
@@ -174,7 +212,26 @@ class ChatViewModel(
     val cooldowns: StateFlow<Map<com.example.models.HostingProvider, QuotaCooldownInfo>> =
         quotaRecoveryManager?.cooldowns ?: MutableStateFlow(emptyMap())
 
+    private val _superMixExecutionState = MutableStateFlow(SuperMixExecutionState())
+    val superMixExecutionState: StateFlow<SuperMixExecutionState> = _superMixExecutionState.asStateFlow()
+
+    val qaRunState: StateFlow<GeminiQaRunState> =
+        geminiTestRunner?.runState ?: MutableStateFlow(GeminiQaRunState())
+
+    val savedQaReports: StateFlow<List<GeminiTestReportEntity>> = activeConvIdFlow
+        .flatMapLatest { convId ->
+            (geminiTestRunner?.observeSavedReports(convId) ?: flowOf(emptyList())).catch { err ->
+                if (err is IllegalStateException && err.message?.contains("closed", ignoreCase = true) == true) {
+                    emit(emptyList())
+                } else {
+                    throw err
+                }
+            }
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), emptyList())
+
     private var generationJob: Job? = null
+    private var lastDeletedSnapshot: Pair<ConversationEntity, List<MessageEntity>>? = null
 
     init {
         refreshActiveProviderCount()
@@ -183,6 +240,9 @@ class ChatViewModel(
                 isGitHubTokenSaved = !credentialStore?.getGitHubToken().isNullOrBlank(),
                 isDriveConnected = !credentialStore?.getGoogleDriveToken().isNullOrBlank()
             )
+        }
+        generationRegistry.getLatestActiveSnapshot()?.let { activeSnap ->
+            rebindToSnapshot(activeSnap)
         }
         viewModelScope.launch {
             preferencesRepository.preferencesFlow.collect { prefs ->
@@ -216,16 +276,45 @@ class ChatViewModel(
         }
     }
 
+    private fun rebindToSnapshot(snap: ActiveGenerationSnapshot) {
+        activeConvIdFlow.value = snap.conversationId
+        _superMixExecutionState.value = snap.superMixExecutionState
+        _uiState.update {
+            it.copy(
+                activeConversationId = snap.conversationId,
+                isGenerating = snap.isGenerating,
+                activeRequestId = snap.requestId,
+                activeAssistantMessageId = snap.assistantMessageId,
+                taskState = snap.taskState,
+                streamingText = snap.streamingText,
+                streamingThinkingText = snap.streamingThinkingText,
+                statusBanner = snap.statusBanner,
+                streamingModelLabel = snap.streamingModelLabel,
+                executionSteps = snap.executionSteps,
+                activityEvents = snap.activityEvents,
+                lookedThroughFiles = snap.lookedThroughFiles,
+                editedFiles = snap.editedFiles,
+                thinkingStartedAtMs = snap.thinkingStartedAtMs,
+                thinkingCompletedDurationMs = snap.thinkingCompletedDurationMs,
+                superMixExecutionState = snap.superMixExecutionState,
+                activeFusedModels = snap.activeFusedModels.ifEmpty { it.activeFusedModels },
+                errorBanner = null
+            )
+        }
+    }
+
     fun refreshActiveProviderCount() {
         val configured = providerManager.getConfiguredProviders()
         quotaRecoveryManager?.recomputeUnifiedAvailability(configured)
         val count = configured.size
         val runtimeStatus = engine.computeRuntimeStatus()
+        val fusedModels = buildActiveFusedParticipants(configured)
         _uiState.update {
             it.copy(
                 activeFreeProviderCount = count,
                 isUnifiedEngineAvailable = quotaRecoveryManager?.isUnifiedEngineAvailable?.value ?: (count > 0),
-                engineRuntimeStatus = runtimeStatus
+                engineRuntimeStatus = runtimeStatus,
+                activeFusedModels = fusedModels
             )
         }
         recomputeCarbonFusionStatus()
@@ -272,16 +361,6 @@ class ChatViewModel(
             lastInferenceOk = false,
             paidExecutionAllowed = paidAllowed
         )
-        val claudeFableMatrix = CarbonFusionResearchRegistry.evaluateFrontierAccess(
-            modelId = CarbonFusionResearchRegistry.CLAUDE_FABLE_5_2_MODEL_ID,
-            displayName = "Anthropic Claude Fable 5.2",
-            provider = HostingProvider.ANTHROPIC_DIRECT,
-            hasKey = hasAnthropicKey,
-            probeSucceeded = if (hasAnthropicKey) null else false,
-            probeHttpCode = null,
-            lastInferenceOk = false,
-            paidExecutionAllowed = paidAllowed
-        )
         val astraMatrix = CarbonFusionResearchRegistry.evaluateFrontierAccess(
             modelId = CarbonFusionResearchRegistry.GPT_6_3_ASTRA_MODEL_ID,
             displayName = "OpenAI GPT-6.3 Astra",
@@ -313,13 +392,12 @@ class ChatViewModel(
             paidExecutionAllowed = paidAllowed
         )
 
-        val matrices = listOf(geminiCarbonMatrix, claudeFableMatrix, astraMatrix, neonMatrix, opusMatrix)
+        val matrices = listOf(geminiCarbonMatrix, astraMatrix, neonMatrix, opusMatrix)
         val (overallStatus, overallDetail) = CarbonFusionResearchRegistry.computeCarbonFusionOverallStatus(
             freeHealthyProviderCount = healthyFreeCount,
             isGenerating = generating,
             lastRunFailed = lastRunFailed,
             geminiCarbonAccess = geminiCarbonMatrix,
-            claudeFableAccess = claudeFableMatrix,
             frontierMatrices = matrices
         )
         _uiState.update {
@@ -359,7 +437,50 @@ class ChatViewModel(
                 )
             }
         }
-        _uiState.update { it.copy(topRankedModels = ranked) }
+        val fusedModels = buildActiveFusedParticipants(configured)
+        _uiState.update { it.copy(topRankedModels = ranked, activeFusedModels = fusedModels) }
+    }
+
+    private fun buildActiveFusedParticipants(
+        configured: Set<HostingProvider> = providerManager.getConfiguredProviders()
+    ): List<FusedModelParticipant> {
+        val healthMap = quotaManager?.healthSnapshots?.value.orEmpty()
+        val nowMs = System.currentTimeMillis()
+        return engine.getRegistryModels()
+            .filter { model ->
+                model.isStrictlyZeroCost &&
+                    model.isPromotedStable &&
+                    !model.isRetired &&
+                    model.hostingProvider in configured &&
+                    model.availabilityStatus == ModelAvailabilityStatus.FREE_API_AVAILABLE &&
+                    (healthMap[model.hostingProvider]?.cooldownUntilEpochMs ?: 0L) <= nowMs
+            }
+            .sortedByDescending { it.capabilityProfile.weightedRankingScore }
+            .map { model ->
+                FusedModelParticipant(
+                    internalId = model.internalId,
+                    modelName = model.modelName,
+                    officialModelId = model.officialModelId,
+                    providerDisplayName = model.hostingProvider.displayName,
+                    providerShortBadge = shortProviderBadge(model.hostingProvider),
+                    status = FusedModelRunStatus.ACTIVE
+                )
+            }
+    }
+
+    private fun shortProviderBadge(provider: HostingProvider): String = when (provider) {
+        HostingProvider.FIREBASE_AI_LOGIC -> "GEMINI"
+        HostingProvider.NVIDIA_NIM -> "NVIDIA"
+        HostingProvider.OPENROUTER_FREE -> "OPENROUTER"
+        HostingProvider.GROQ -> "GROQ"
+        HostingProvider.MISTRAL_DIRECT -> "MISTRAL"
+        HostingProvider.CEREBRAS -> "CEREBRAS"
+        else -> provider.id.uppercase()
+    }
+
+    private fun updateSuperMixState(state: SuperMixExecutionState) {
+        _superMixExecutionState.value = state
+        _uiState.update { it.copy(superMixExecutionState = state) }
     }
 
     fun selectModelOrUnifiedEngine(modelId: String) {
@@ -795,50 +916,76 @@ class ChatViewModel(
     }
 
     fun startNewConversation() {
-        stopGeneration()
+        // Detach UI to a clean draft without cancelling any background generations in other threads.
         activeConvIdFlow.value = null
         viewModelScope.launch {
             workspaceManager.loadForConversation(null)
         }
+        val resetMix = SuperMixExecutionState()
+        _superMixExecutionState.value = resetMix
         _uiState.update {
             it.copy(
                 activeConversationId = null,
+                isGenerating = false,
+                activeRequestId = null,
+                activeAssistantMessageId = null,
                 attachedBitmap = null,
                 attachedImageUri = null,
                 attachedFiles = emptyList(),
                 activeStarterCard = null,
                 taskState = TaskState.DRAFT,
                 streamingText = "",
+                streamingThinkingText = "",
                 statusBanner = null,
+                streamingModelLabel = null,
                 executionSteps = emptyList(),
                 activityEvents = emptyList(),
                 lookedThroughFiles = 0,
                 editedFiles = 0,
                 thinkingStartedAtMs = null,
                 thinkingCompletedDurationMs = null,
-                errorBanner = null
+                errorBanner = null,
+                superMixExecutionState = resetMix
             )
         }
     }
 
     fun selectConversation(conversationId: String) {
-        stopGeneration()
         activeConvIdFlow.value = conversationId
+        val activeSnap = generationRegistry.getSnapshot(conversationId)
+        if (activeSnap != null && activeSnap.isGenerating) {
+            rebindToSnapshot(activeSnap)
+            viewModelScope.launch {
+                if (workspaceState.value.conversationId != conversationId) {
+                    val existingMsgs = conversationRepository.getMessagesOnce(conversationId)
+                    val latestCompleted = existingMsgs.lastOrNull { it.role == "assistant" && !it.isError && it.terminalState != "IN_PROGRESS" }
+                    workspaceManager.loadForConversation(conversationId, latestCompleted?.content)
+                }
+            }
+            return
+        }
+
         viewModelScope.launch {
             val existingMsgs = conversationRepository.getMessagesOnce(conversationId)
             val latestAssistant = existingMsgs.lastOrNull { it.role == "assistant" }
             workspaceManager.loadForConversation(conversationId, latestAssistant?.takeIf { !it.isError }?.content)
             val restoredSteps = ConversationRepository.decodeStepsJson(latestAssistant?.stepsJson)
             val restoredActivity = ConversationRepository.decodeActivityEventsJson(latestAssistant?.activityEventsJson)
-            val restoredTaskState = latestAssistant?.terminalState
-                ?.let { raw -> runCatching { TaskState.valueOf(raw) }.getOrNull() }
-                ?: if (latestAssistant != null) {
+            val restoredTaskState = when (latestAssistant?.terminalState) {
+                "IN_PROGRESS" -> TaskState.RUNNING
+                null -> if (latestAssistant != null) {
                     if (latestAssistant.isError) TaskState.FAILED else TaskState.COMPLETED
                 } else {
                     TaskState.DRAFT
                 }
+                else -> runCatching { TaskState.valueOf(latestAssistant.terminalState) }
+                    .getOrElse { if (latestAssistant.isError) TaskState.FAILED else TaskState.COMPLETED }
+            }
             _uiState.update {
                 it.copy(
+                    isGenerating = false,
+                    activeRequestId = null,
+                    activeAssistantMessageId = null,
                     executionSteps = restoredSteps,
                     activityEvents = restoredActivity,
                     taskState = restoredTaskState,
@@ -846,27 +993,51 @@ class ChatViewModel(
                 )
             }
         }
+        val resetMix = SuperMixExecutionState()
+        _superMixExecutionState.value = resetMix
         _uiState.update {
             it.copy(
                 activeConversationId = conversationId,
+                isGenerating = false,
+                activeRequestId = null,
+                activeAssistantMessageId = null,
                 streamingText = "",
+                streamingThinkingText = "",
                 statusBanner = null,
+                streamingModelLabel = null,
                 executionSteps = emptyList(),
                 activityEvents = emptyList(),
                 taskState = TaskState.DRAFT,
                 thinkingStartedAtMs = null,
                 thinkingCompletedDurationMs = null,
-                errorBanner = null
+                errorBanner = null,
+                superMixExecutionState = resetMix
             )
         }
     }
 
     fun deleteConversation(conversationId: String) {
         viewModelScope.launch {
-            if (_uiState.value.activeConversationId == conversationId) {
-                startNewConversation()
-            }
-            conversationRepository.deleteConversation(conversationId)
+            deleteConversationWithUndo(conversationId)
+        }
+    }
+
+    suspend fun deleteConversationWithUndo(conversationId: String): ConversationEntity? {
+        val snapshot = conversationRepository.getConversationSnapshot(conversationId) ?: return null
+        lastDeletedSnapshot = snapshot
+        generationRegistry.cancel(conversationId)
+        if (_uiState.value.activeConversationId == conversationId) {
+            startNewConversation()
+        }
+        conversationRepository.deleteConversation(conversationId)
+        return snapshot.first
+    }
+
+    fun undoLastDeletedConversation() {
+        val snapshot = lastDeletedSnapshot ?: return
+        lastDeletedSnapshot = null
+        viewModelScope.launch {
+            conversationRepository.restoreConversationSnapshot(snapshot.first, snapshot.second)
         }
     }
 
@@ -942,15 +1113,45 @@ class ChatViewModel(
             }
         }
 
-        generationJob = viewModelScope.launch {
+        val activeEngineId = currentState.selectedModelId
+        val isCompoundSelected = FrontierEngineCatalog.isCompoundEngineId(activeEngineId)
+        val pinnedEngineLabel = if (isCompoundSelected) {
+            FrontierEngineCatalog.displayLabelFor(activeEngineId)
+        } else {
+            currentState.topRankedModels.find { it.model.internalId == activeEngineId }?.model?.modelName
+                ?: activeEngineId
+        }
+        val initialParticipants = if (isCompoundSelected) buildActiveFusedParticipants() else emptyList()
+        val initialSuperMixState = SuperMixExecutionState(
+            isRunning = true,
+            activeEngineName = pinnedEngineLabel,
+            fusedModelNames = initialParticipants.map { it.modelName },
+            participants = initialParticipants,
+            completedProposers = 0,
+            totalProposers = initialParticipants.size,
+            currentStage = SuperMixStage.INITIALIZING,
+            progressPercent = 5,
+            elapsedMillis = 0L,
+            remainingStepsSummary = if (isCompoundSelected) {
+                "Initializing ${initialParticipants.size.coerceAtLeast(1)} active free model(s)..."
+            } else {
+                "Initializing $pinnedEngineLabel..."
+            }
+        )
+
+        generationJob = appScope.launch {
+            val selfJob = coroutineContext[Job]
+            _superMixExecutionState.value = initialSuperMixState
             _uiState.update {
                 it.copy(
                     isGenerating = true,
                     activeRequestId = requestId,
+                    activeAssistantMessageId = null,
                     taskState = TaskState.QUEUED,
                     streamingText = "",
-                    statusBanner = "Understand & Decompose...",
-                    streamingModelLabel = null,
+                    streamingThinkingText = "",
+                    statusBanner = initialSuperMixState.remainingStepsSummary,
+                    streamingModelLabel = pinnedEngineLabel,
                     executionSteps = emptyList(),
                     activityEvents = emptyList(),
                     lookedThroughFiles = initialLookedThrough,
@@ -960,34 +1161,170 @@ class ChatViewModel(
                     allModelsExhaustedRetryUntilMs = null,
                     errorBanner = null,
                     carbonFusionStatus = EngineOperationalStatus.RUNNING,
-                    carbonFusionStatusDetail = "Carbon Fusion orchestration actively running."
+                    carbonFusionStatusDetail = "Carbon Fusion orchestration actively running.",
+                    activeFusedModels = if (initialParticipants.isNotEmpty()) initialParticipants else it.activeFusedModels,
+                    superMixExecutionState = initialSuperMixState
                 )
             }
 
+            val prefs = preferences.value
+            val activeThinking = currentState.thinkingMode
+            val activePower = currentState.powerStop
+            val activeFramework = currentState.targetFramework
+
+            var resolvedConvId: String? = null
+            var assistantMessageId: String? = null
+            var assistantCreatedAt = 0L
+
+            val snapshotLock = Any()
+            var latestStreamText = ""
+            var latestThinkingText = ""
+            var latestModelLabel = pinnedEngineLabel
+            var latestSteps = emptyList<ExecutionStepItem>()
+            var latestActivity = emptyList<ActivityEventItem>()
+            var isDirtyForDb = false
+            val isFinished = java.util.concurrent.atomic.AtomicBoolean(false)
+
+            var tickerJob: Job? = null
+
+            fun isViewingThisConversation(): Boolean =
+                resolvedConvId != null && activeConvIdFlow.value == resolvedConvId
+
             try {
-                val convId = currentState.activeConversationId
-                    ?: conversationRepository.createConversation(basePrompt).id.also { newId ->
-                        activeConvIdFlow.value = newId
-                        _uiState.update { it.copy(activeConversationId = newId) }
+                val convId = withContext(NonCancellable) {
+                    val cId = currentState.activeConversationId
+                        ?: conversationRepository.createConversation(basePrompt).id.also { newId ->
+                            if (activeConvIdFlow.value == null) {
+                                activeConvIdFlow.value = newId
+                                _uiState.update { it.copy(activeConversationId = newId) }
+                            }
+                        }
+                    resolvedConvId = cId
+
+                    val priorMessages = conversationRepository.getMessagesOnce(cId)
+                    val historyTurns = priorMessages
+                        .filter { !it.isError && it.content.isNotBlank() && it.terminalState != "IN_PROGRESS" }
+                        .map { ChatTurn(role = it.role, text = it.content) }
+
+                    val userMsg = conversationRepository.appendMessage(
+                        conversationId = cId,
+                        role = "user",
+                        content = basePrompt,
+                        attachmentUri = attachedUri
+                    )
+
+                    val aId = UUID.randomUUID().toString()
+                    val aCreatedAt = maxOf(System.currentTimeMillis(), userMsg.timestamp + 1L)
+                    assistantMessageId = aId
+                    assistantCreatedAt = aCreatedAt
+
+                    conversationRepository.upsertAssistantProgress(
+                        conversationId = cId,
+                        messageId = aId,
+                        createdAtTimestamp = aCreatedAt,
+                        content = "",
+                        taskCategory = null,
+                        routingSummary = initialSuperMixState.remainingStepsSummary,
+                        latencyMs = 0L,
+                        isError = false,
+                        thinkingMode = activeThinking.displayName,
+                        modelDisplayName = pinnedEngineLabel,
+                        terminalState = "IN_PROGRESS",
+                        syncToCloud = false
+                    )
+                    cId to historyTurns
+                }
+
+                val targetConvId = convId.first
+                val historyTurns = convId.second
+                val aId = assistantMessageId!!
+
+                if (selfJob != null) {
+                    generationRegistry.register(
+                        conversationId = targetConvId,
+                        job = selfJob,
+                        snapshot = ActiveGenerationSnapshot(
+                            conversationId = targetConvId,
+                            requestId = requestId,
+                            assistantMessageId = aId,
+                            isGenerating = true,
+                            taskState = TaskState.QUEUED,
+                            streamingText = "",
+                            streamingThinkingText = "",
+                            statusBanner = initialSuperMixState.remainingStepsSummary,
+                            streamingModelLabel = pinnedEngineLabel,
+                            lookedThroughFiles = initialLookedThrough,
+                            thinkingStartedAtMs = startElapsedMs,
+                            superMixExecutionState = initialSuperMixState,
+                            activeFusedModels = initialParticipants
+                        )
+                    )
+                }
+
+                if (isViewingThisConversation()) {
+                    _uiState.update { it.copy(activeAssistantMessageId = aId) }
+                }
+
+                tickerJob = launch {
+                    while (isActive && !isFinished.get()) {
+                        delay(500L)
+                        if (isFinished.get()) break
+                        val elapsed = (monotonicNowMs() - startElapsedMs).coerceAtLeast(0L)
+                        var textSnap = ""
+                        var labelSnap = pinnedEngineLabel
+                        var stepsSnap = emptyList<ExecutionStepItem>()
+                        var actSnap = emptyList<ActivityEventItem>()
+                        var shouldFlush = false
+                        synchronized(snapshotLock) {
+                            if (isDirtyForDb) {
+                                shouldFlush = true
+                                isDirtyForDb = false
+                            }
+                            textSnap = latestStreamText
+                            labelSnap = latestModelLabel
+                            stepsSnap = latestSteps
+                            actSnap = latestActivity
+                        }
+
+                        generationRegistry.updateSnapshot(targetConvId) { snap ->
+                            if (snap.requestId != requestId) snap
+                            else snap.copy(
+                                superMixExecutionState = snap.superMixExecutionState.copy(elapsedMillis = elapsed)
+                            )
+                        }
+
+                        if (isViewingThisConversation()) {
+                            _uiState.update { current ->
+                                if (!current.isGenerating || current.activeRequestId != requestId) {
+                                    current
+                                } else {
+                                    val updatedMix = current.superMixExecutionState.copy(elapsedMillis = elapsed)
+                                    _superMixExecutionState.value = updatedMix
+                                    current.copy(superMixExecutionState = updatedMix)
+                                }
+                            }
+                        }
+
+                        if (shouldFlush) {
+                            runCatching {
+                                conversationRepository.upsertAssistantProgress(
+                                    conversationId = targetConvId,
+                                    messageId = aId,
+                                    createdAtTimestamp = assistantCreatedAt,
+                                    content = textSnap,
+                                    latencyMs = elapsed,
+                                    isError = false,
+                                    thinkingMode = activeThinking.displayName,
+                                    modelDisplayName = labelSnap,
+                                    terminalState = "IN_PROGRESS",
+                                    steps = stepsSnap,
+                                    activityEvents = actSnap,
+                                    syncToCloud = false
+                                )
+                            }
+                        }
                     }
-
-                val priorMessages = conversationRepository.getMessagesOnce(convId)
-                val historyTurns = priorMessages
-                    .filter { !it.isError && it.content.isNotBlank() }
-                    .map { ChatTurn(role = it.role, text = it.content) }
-
-                conversationRepository.appendMessage(
-                    conversationId = convId,
-                    role = "user",
-                    content = basePrompt,
-                    attachmentUri = attachedUri
-                )
-
-                val prefs = preferences.value
-                val activeThinking = currentState.thinkingMode
-                val activePower = currentState.powerStop
-                val activeFramework = currentState.targetFramework
-                val activeEngineId = currentState.selectedModelId
+                }
 
                 engine.processPrompt(
                     prompt = effectivePromptForEngine,
@@ -1002,35 +1339,113 @@ class ChatViewModel(
                     preferredLanguage = prefs.preferredLanguage,
                     engineOverrides = currentState.engineOverrides
                 ).collect { event ->
-                    if (_uiState.value.activeRequestId != requestId) return@collect
                     when (event) {
                         is PipelineEvent.TaskStateChanged -> {
-                            _uiState.update { current ->
-                                val shouldFreeze = !TaskStateMachine.isActiveTimerRunning(event.state)
-                                current.copy(
+                            val currentSnap = generationRegistry.getSnapshot(targetConvId)
+                            val frozenDuration = if (!TaskStateMachine.isActiveTimerRunning(event.state) && currentSnap?.thinkingCompletedDurationMs == null) {
+                                (monotonicNowMs() - startElapsedMs).coerceAtLeast(0L)
+                            } else {
+                                currentSnap?.thinkingCompletedDurationMs
+                            }
+                            generationRegistry.updateSnapshot(targetConvId) { snap ->
+                                snap.copy(
                                     taskState = event.state,
                                     statusBanner = event.detail ?: event.state.displayName,
-                                    thinkingCompletedDurationMs = if (shouldFreeze && current.thinkingCompletedDurationMs == null) {
-                                        (monotonicNowMs() - startElapsedMs).coerceAtLeast(0L)
-                                    } else {
-                                        current.thinkingCompletedDurationMs
-                                    }
+                                    thinkingCompletedDurationMs = frozenDuration
                                 )
+                            }
+                            if (isViewingThisConversation()) {
+                                _uiState.update { current ->
+                                    if (current.activeRequestId != requestId) current
+                                    else current.copy(
+                                        taskState = event.state,
+                                        statusBanner = event.detail ?: event.state.displayName,
+                                        thinkingCompletedDurationMs = frozenDuration ?: current.thinkingCompletedDurationMs
+                                    )
+                                }
+                            }
+                        }
+                        is PipelineEvent.SuperMixProgress -> {
+                            val liveElapsed = maxOf(
+                                event.state.elapsedMillis,
+                                (monotonicNowMs() - startElapsedMs).coerceAtLeast(0L)
+                            )
+                            val stabilizedState = if (event.state.currentStage == SuperMixStage.COMPLETED) {
+                                event.state.copy(
+                                    isRunning = true,
+                                    activeEngineName = if (isCompoundSelected) pinnedEngineLabel else event.state.activeEngineName,
+                                    currentStage = SuperMixStage.EXTRACTING_PREVIEW,
+                                    progressPercent = 98,
+                                    elapsedMillis = liveElapsed,
+                                    remainingStepsSummary = "Finalizing Live Preview & saving workspace"
+                                )
+                            } else {
+                                event.state.copy(
+                                    activeEngineName = if (isCompoundSelected) pinnedEngineLabel else event.state.activeEngineName,
+                                    elapsedMillis = liveElapsed
+                                )
+                            }
+                            val nextLabel = if (isCompoundSelected) pinnedEngineLabel else stabilizedState.activeEngineName
+                            synchronized(snapshotLock) {
+                                latestModelLabel = nextLabel
+                            }
+                            generationRegistry.updateSnapshot(targetConvId) { snap ->
+                                snap.copy(
+                                    superMixExecutionState = stabilizedState,
+                                    streamingModelLabel = nextLabel,
+                                    statusBanner = stabilizedState.remainingStepsSummary.ifBlank { snap.statusBanner }
+                                )
+                            }
+                            if (isViewingThisConversation()) {
+                                _superMixExecutionState.value = stabilizedState
+                                _uiState.update { current ->
+                                    if (current.activeRequestId != requestId) current
+                                    else current.copy(
+                                        superMixExecutionState = stabilizedState,
+                                        streamingModelLabel = nextLabel,
+                                        statusBanner = stabilizedState.remainingStepsSummary.ifBlank { current.statusBanner }
+                                    )
+                                }
                             }
                         }
                         is PipelineEvent.ActivityLogged -> {
-                            _uiState.update { current ->
-                                current.copy(activityEvents = (current.activityEvents + event.event).takeLast(50))
+                            var updatedActivity = emptyList<ActivityEventItem>()
+                            synchronized(snapshotLock) {
+                                updatedActivity = (latestActivity + event.event).takeLast(50)
+                                latestActivity = updatedActivity
+                                isDirtyForDb = true
+                            }
+                            generationRegistry.updateSnapshot(targetConvId) { snap ->
+                                snap.copy(activityEvents = updatedActivity)
+                            }
+                            if (isViewingThisConversation()) {
+                                _uiState.update { current ->
+                                    if (current.activeRequestId != requestId) current
+                                    else current.copy(activityEvents = updatedActivity)
+                                }
                             }
                         }
                         is PipelineEvent.StageStarted -> {
-                            _uiState.update {
-                                it.copy(statusBanner = "${event.stage}: ${event.message}")
+                            val currentSnap = generationRegistry.getSnapshot(targetConvId)
+                            val msg = if (isCompoundSelected) {
+                                currentSnap?.superMixExecutionState?.remainingStepsSummary.orEmpty().ifBlank { event.message }
+                            } else {
+                                "${event.stage}: ${event.message}"
+                            }
+                            generationRegistry.updateSnapshot(targetConvId) { snap ->
+                                snap.copy(statusBanner = msg)
+                            }
+                            if (isViewingThisConversation()) {
+                                _uiState.update { current ->
+                                    if (current.activeRequestId != requestId) current
+                                    else current.copy(statusBanner = msg)
+                                }
                             }
                         }
                         is PipelineEvent.StepUpdate -> {
-                            _uiState.update { state ->
-                                val mutable = state.executionSteps.toMutableList()
+                            var updatedSteps = emptyList<ExecutionStepItem>()
+                            synchronized(snapshotLock) {
+                                val mutable = latestSteps.toMutableList()
                                 val existingIdx = mutable.indexOfFirst { it.stepId == event.stepId }
                                 val item = ExecutionStepItem(
                                     stepId = event.stepId,
@@ -1038,20 +1453,36 @@ class ChatViewModel(
                                     status = event.status,
                                     detail = event.detail
                                 )
-                                if (existingIdx >= 0) {
-                                    mutable[existingIdx] = item
-                                } else {
-                                    mutable.add(item)
+                                if (existingIdx >= 0) mutable[existingIdx] = item else mutable.add(item)
+                                updatedSteps = mutable
+                                latestSteps = updatedSteps
+                                isDirtyForDb = true
+                            }
+                            generationRegistry.updateSnapshot(targetConvId) { snap ->
+                                snap.copy(executionSteps = updatedSteps)
+                            }
+                            if (isViewingThisConversation()) {
+                                _uiState.update { state ->
+                                    if (state.activeRequestId != requestId) state
+                                    else state.copy(executionSteps = updatedSteps)
                                 }
-                                state.copy(executionSteps = mutable)
                             }
                         }
                         is PipelineEvent.WorkspaceFileStats -> {
-                            _uiState.update {
-                                it.copy(
+                            generationRegistry.updateSnapshot(targetConvId) { snap ->
+                                snap.copy(
                                     lookedThroughFiles = event.lookedThroughFiles,
                                     editedFiles = event.editedFiles
                                 )
+                            }
+                            if (isViewingThisConversation()) {
+                                _uiState.update {
+                                    if (it.activeRequestId != requestId) it
+                                    else it.copy(
+                                        lookedThroughFiles = event.lookedThroughFiles,
+                                        editedFiles = event.editedFiles
+                                    )
+                                }
                             }
                         }
                         is PipelineEvent.SilentModelCooldown -> {
@@ -1059,40 +1490,115 @@ class ChatViewModel(
                         }
                         is PipelineEvent.AllModelsExhausted -> {
                             val stoppedAt = (monotonicNowMs() - startElapsedMs).coerceAtLeast(0L)
-                            _uiState.update {
-                                it.copy(
+                            val prevMix = generationRegistry.getSnapshot(targetConvId)?.superMixExecutionState ?: initialSuperMixState
+                            val exhaustedMix = prevMix.copy(
+                                isRunning = false,
+                                currentStage = SuperMixStage.FAILED,
+                                elapsedMillis = stoppedAt,
+                                remainingStepsSummary = event.message
+                            )
+                            generationRegistry.updateSnapshot(targetConvId) { snap ->
+                                snap.copy(
                                     taskState = TaskState.WAITING_FOR_QUOTA_RESET,
                                     thinkingCompletedDurationMs = stoppedAt,
-                                    allModelsExhaustedRetryUntilMs = System.currentTimeMillis() + event.retryInMs,
-                                    errorBanner = null
+                                    superMixExecutionState = exhaustedMix
                                 )
+                            }
+                            if (isViewingThisConversation()) {
+                                _superMixExecutionState.value = exhaustedMix
+                                _uiState.update {
+                                    if (it.activeRequestId != requestId) it
+                                    else it.copy(
+                                        taskState = TaskState.WAITING_FOR_QUOTA_RESET,
+                                        thinkingCompletedDurationMs = stoppedAt,
+                                        allModelsExhaustedRetryUntilMs = System.currentTimeMillis() + event.retryInMs,
+                                        errorBanner = null,
+                                        superMixExecutionState = exhaustedMix
+                                    )
+                                }
+                            }
+                        }
+                        is PipelineEvent.ThinkingChunk -> {
+                            var updatedThinking = ""
+                            synchronized(snapshotLock) {
+                                latestThinkingText = (latestThinkingText + event.text).takeLast(12_000)
+                                updatedThinking = latestThinkingText
+                            }
+                            generationRegistry.updateSnapshot(targetConvId) { snap ->
+                                snap.copy(streamingThinkingText = updatedThinking)
+                            }
+                            if (isViewingThisConversation()) {
+                                _uiState.update {
+                                    if (it.activeRequestId != requestId) it
+                                    else it.copy(streamingThinkingText = updatedThinking)
+                                }
                             }
                         }
                         is PipelineEvent.TokenChunk -> {
-                            _uiState.update {
-                                it.copy(streamingText = it.streamingText + event.text)
+                            var updatedText = ""
+                            synchronized(snapshotLock) {
+                                latestStreamText += event.text
+                                updatedText = latestStreamText
+                                isDirtyForDb = true
+                            }
+                            generationRegistry.updateSnapshot(targetConvId) { snap ->
+                                snap.copy(streamingText = updatedText)
+                            }
+                            if (isViewingThisConversation()) {
+                                _uiState.update {
+                                    if (it.activeRequestId != requestId) it
+                                    else it.copy(streamingText = updatedText)
+                                }
                             }
                         }
                         is PipelineEvent.ProviderFinished -> {
-                            _uiState.update {
-                                it.copy(
-                                    streamingModelLabel = event.trace.modelId,
-                                    statusBanner = "${event.trace.originCompany} (${event.trace.modelId}) • ${event.trace.status} • ${event.trace.latencyMs}ms"
+                            val label = if (isCompoundSelected) {
+                                pinnedEngineLabel
+                            } else {
+                                event.trace.modelId
+                            }
+                            val banner = if (isCompoundSelected) {
+                                generationRegistry.getSnapshot(targetConvId)?.superMixExecutionState?.remainingStepsSummary
+                            } else {
+                                "${event.trace.originCompany} (${event.trace.modelId}) • ${event.trace.status} • ${event.trace.latencyMs}ms"
+                            }
+                            synchronized(snapshotLock) {
+                                latestModelLabel = label
+                                isDirtyForDb = true
+                            }
+                            generationRegistry.updateSnapshot(targetConvId) { snap ->
+                                snap.copy(
+                                    streamingModelLabel = label,
+                                    statusBanner = banner?.ifBlank { snap.statusBanner } ?: snap.statusBanner
                                 )
+                            }
+                            if (isViewingThisConversation()) {
+                                _uiState.update { current ->
+                                    if (current.activeRequestId != requestId) current
+                                    else current.copy(
+                                        streamingModelLabel = label,
+                                        statusBanner = banner?.ifBlank { current.statusBanner } ?: current.statusBanner
+                                    )
+                                }
                             }
                         }
                         is PipelineEvent.Completed -> {
+                            isFinished.set(true)
+                            tickerJob?.cancel()
+                            val prevMix = generationRegistry.getSnapshot(targetConvId)?.superMixExecutionState ?: initialSuperMixState
+                            val extractingState = prevMix.copy(
+                                isRunning = true,
+                                currentStage = SuperMixStage.EXTRACTING_PREVIEW,
+                                progressPercent = 98,
+                                elapsedMillis = (monotonicNowMs() - startElapsedMs).coerceAtLeast(0L),
+                                remainingStepsSummary = "Finalizing Live Preview & saving workspace"
+                            )
+                            if (isViewingThisConversation()) {
+                                updateSuperMixState(extractingState)
+                            }
+
                             val validation = event.codeValidation
                                 ?: FrameworkTemplateRegistry.validateForFramework(activeFramework, event.artifacts, event.previewHtml)
-                            workspaceManager.updateFromTurnOutput(
-                                conversationId = convId,
-                                markdownResponse = event.finalAnswerMarkdown,
-                                files = event.artifacts,
-                                previewHtml = event.previewHtml,
-                                validation = validation,
-                                summaryNote = basePrompt.take(80),
-                                targetFramework = activeFramework
-                            )
                             val researchNote = event.researchSummary?.let { " • Research=${it.performedLiveSearch}" }.orEmpty()
                             val succeededSubModels = event.traces
                                 .filter { it.status == "SUCCESS" }
@@ -1102,50 +1608,85 @@ class ChatViewModel(
                                 ?.joinToString(" + ")
                                 ?.let { " • Models: $it" }
                                 .orEmpty()
-                            val finalSteps = event.steps.ifEmpty { _uiState.value.executionSteps }
-                            val finalActivity = event.activityEvents.ifEmpty { _uiState.value.activityEvents }
-                            conversationRepository.appendMessage(
-                                conversationId = convId,
-                                role = "assistant",
-                                content = event.finalAnswerMarkdown,
-                                taskCategory = event.taskCategory.displayName,
-                                routingSummary = "${event.thinkingMode.displayName} • ${event.powerStop.displayName} • ${event.ensembleMode} • ${event.totalLatencyMs}ms$researchNote$subModelsNote",
-                                latencyMs = event.totalLatencyMs,
-                                isError = false,
-                                thinkingMode = event.thinkingMode.displayName,
-                                ensembleMode = event.ensembleMode,
-                                traces = event.traces,
-                                artifacts = event.artifacts,
-                                previewHtml = event.previewHtml,
-                                modelDisplayName = event.modelDisplayName,
-                                terminalState = event.taskState.name,
-                                steps = finalSteps,
-                                activityEvents = finalActivity
-                            )
+                            val (snapSteps, snapActivity) = synchronized(snapshotLock) {
+                                latestSteps to latestActivity
+                            }
+                            val finalSteps = event.steps.ifEmpty { snapSteps }
+                            val finalActivity = event.activityEvents.ifEmpty { snapActivity }
+
+                            withContext(NonCancellable) {
+                                workspaceManager.updateFromTurnOutput(
+                                    conversationId = targetConvId,
+                                    markdownResponse = event.finalAnswerMarkdown,
+                                    files = event.artifacts,
+                                    previewHtml = event.previewHtml,
+                                    validation = validation,
+                                    summaryNote = basePrompt.take(80),
+                                    targetFramework = activeFramework
+                                )
+                                conversationRepository.upsertAssistantProgress(
+                                    conversationId = targetConvId,
+                                    messageId = aId,
+                                    createdAtTimestamp = assistantCreatedAt,
+                                    content = event.finalAnswerMarkdown,
+                                    taskCategory = event.taskCategory.displayName,
+                                    routingSummary = "${event.thinkingMode.displayName} • ${event.powerStop.displayName} • ${event.ensembleMode} • ${event.totalLatencyMs}ms$researchNote$subModelsNote",
+                                    latencyMs = event.totalLatencyMs,
+                                    isError = false,
+                                    thinkingMode = event.thinkingMode.displayName,
+                                    ensembleMode = event.ensembleMode,
+                                    traces = event.traces,
+                                    artifacts = event.artifacts,
+                                    previewHtml = event.previewHtml,
+                                    modelDisplayName = event.modelDisplayName,
+                                    terminalState = event.taskState.name,
+                                    steps = finalSteps,
+                                    activityEvents = finalActivity,
+                                    syncToCloud = true
+                                )
+                                generationRegistry.complete(targetConvId, requestId)
+                            }
+
                             refreshActiveProviderCount()
                             val backingModels = event.traces
                                 .map { "${it.originCompany} / ${it.modelId} (${it.status})" }
                                 .distinct()
                             val completedElapsed = (monotonicNowMs() - startElapsedMs).coerceAtLeast(event.totalLatencyMs)
-                            _uiState.update {
-                                it.copy(
-                                    isGenerating = false,
-                                    activeRequestId = null,
-                                    taskState = event.taskState,
-                                    streamingText = "",
-                                    statusBanner = null,
-                                    streamingModelLabel = null,
-                                    executionSteps = finalSteps,
-                                    activityEvents = finalActivity,
-                                    lookedThroughFiles = event.lookedThroughFiles,
-                                    editedFiles = event.editedFiles,
-                                    thinkingCompletedDurationMs = completedElapsed,
-                                    allModelsExhaustedRetryUntilMs = null,
-                                    lastTurnBackingModels = backingModels
-                                )
+                            val finishedMixState = extractingState.copy(
+                                isRunning = false,
+                                activeEngineName = if (isCompoundSelected) pinnedEngineLabel else event.modelDisplayName,
+                                currentStage = SuperMixStage.COMPLETED,
+                                progressPercent = 100,
+                                elapsedMillis = completedElapsed,
+                                remainingStepsSummary = "Completed"
+                            )
+                            if (isViewingThisConversation()) {
+                                _superMixExecutionState.value = finishedMixState
+                                _uiState.update {
+                                    it.copy(
+                                        isGenerating = false,
+                                        activeRequestId = null,
+                                        activeAssistantMessageId = null,
+                                        taskState = event.taskState,
+                                        streamingText = "",
+                                        streamingThinkingText = "",
+                                        statusBanner = null,
+                                        streamingModelLabel = null,
+                                        executionSteps = finalSteps,
+                                        activityEvents = finalActivity,
+                                        lookedThroughFiles = event.lookedThroughFiles,
+                                        editedFiles = event.editedFiles,
+                                        thinkingCompletedDurationMs = completedElapsed,
+                                        allModelsExhaustedRetryUntilMs = null,
+                                        lastTurnBackingModels = backingModels,
+                                        superMixExecutionState = finishedMixState
+                                    )
+                                }
                             }
                         }
                         is PipelineEvent.Error -> {
+                            isFinished.set(true)
+                            tickerJob?.cancel()
                             val stoppedAt = (monotonicNowMs() - startElapsedMs).coerceAtLeast(0L)
                             val errState = when (event.code) {
                                 "ALL_MODELS_EXHAUSTED" -> TaskState.WAITING_FOR_QUOTA_RESET
@@ -1155,31 +1696,61 @@ class ChatViewModel(
                                 "COMMERCIAL_PROVIDER_NOT_CONFIGURED" -> TaskState.WAITING_FOR_AUTHORIZATION
                                 else -> TaskState.FAILED
                             }
-                            if (event.code != "ALL_MODELS_EXHAUSTED") {
-                                conversationRepository.appendMessage(
-                                    conversationId = convId,
-                                    role = "assistant",
-                                    content = event.message,
-                                    taskCategory = "Error",
-                                    routingSummary = "Failed [${event.code}]",
-                                    latencyMs = stoppedAt,
-                                    isError = true,
-                                    terminalState = errState.name,
-                                    steps = _uiState.value.executionSteps,
-                                    activityEvents = _uiState.value.activityEvents
-                                )
+                            val (partialText, snapSteps, snapActivity) = synchronized(snapshotLock) {
+                                Triple(latestStreamText.trim(), latestSteps, latestActivity)
                             }
-                            _uiState.update {
-                                it.copy(
-                                    isGenerating = false,
-                                    activeRequestId = null,
-                                    taskState = errState,
-                                    streamingText = "",
-                                    statusBanner = null,
-                                    streamingModelLabel = null,
-                                    thinkingCompletedDurationMs = stoppedAt,
-                                    errorBanner = if (event.code == "ALL_MODELS_EXHAUSTED") null else event.message
-                                )
+                            withContext(NonCancellable) {
+                                if (event.code == "ALL_MODELS_EXHAUSTED" && partialText.isBlank()) {
+                                    conversationRepository.deleteMessage(aId)
+                                } else {
+                                    val contentToSave = if (partialText.isNotBlank()) {
+                                        "$partialText\n\n**Error:** ${event.message}"
+                                    } else {
+                                        event.message
+                                    }
+                                    conversationRepository.upsertAssistantProgress(
+                                        conversationId = targetConvId,
+                                        messageId = aId,
+                                        createdAtTimestamp = assistantCreatedAt,
+                                        content = contentToSave,
+                                        taskCategory = "Error",
+                                        routingSummary = "Failed [${event.code}]",
+                                        latencyMs = stoppedAt,
+                                        isError = true,
+                                        thinkingMode = activeThinking.displayName,
+                                        modelDisplayName = latestModelLabel,
+                                        terminalState = errState.name,
+                                        steps = snapSteps,
+                                        activityEvents = snapActivity,
+                                        syncToCloud = true
+                                    )
+                                }
+                                generationRegistry.complete(targetConvId, requestId)
+                            }
+                            val prevMix = generationRegistry.getSnapshot(targetConvId)?.superMixExecutionState ?: initialSuperMixState
+                            val failedMix = prevMix.copy(
+                                isRunning = false,
+                                currentStage = SuperMixStage.FAILED,
+                                elapsedMillis = stoppedAt,
+                                remainingStepsSummary = event.message
+                            )
+                            if (isViewingThisConversation()) {
+                                _superMixExecutionState.value = failedMix
+                                _uiState.update {
+                                    it.copy(
+                                        isGenerating = false,
+                                        activeRequestId = null,
+                                        activeAssistantMessageId = null,
+                                        taskState = errState,
+                                        streamingText = "",
+                                        streamingThinkingText = "",
+                                        statusBanner = null,
+                                        streamingModelLabel = null,
+                                        thinkingCompletedDurationMs = stoppedAt,
+                                        errorBanner = if (event.code == "ALL_MODELS_EXHAUSTED") null else event.message,
+                                        superMixExecutionState = failedMix
+                                    )
+                                }
                             }
                             recomputeCarbonFusionStatus(
                                 isGeneratingOverride = false,
@@ -1190,65 +1761,243 @@ class ChatViewModel(
                     }
                 }
             } catch (e: CancellationException) {
-                val partial = _uiState.value.streamingText.trim()
-                val convId = _uiState.value.activeConversationId
-                val cancelledElapsed = (monotonicNowMs() - startElapsedMs).coerceAtLeast(0L)
-                if (partial.isNotEmpty() && convId != null) {
-                    conversationRepository.appendMessage(
-                        conversationId = convId,
-                        role = "assistant",
-                        content = "$partial\n\n_(Generation stopped by user)_",
-                        routingSummary = "Stopped by user",
-                        latencyMs = cancelledElapsed,
-                        isError = false,
-                        terminalState = TaskState.CANCELLED.name,
-                        steps = _uiState.value.executionSteps,
-                        activityEvents = _uiState.value.activityEvents
-                    )
+                isFinished.set(true)
+                tickerJob?.cancel()
+                val (partial, snapSteps, snapActivity) = synchronized(snapshotLock) {
+                    Triple(latestStreamText.trim(), latestSteps, latestActivity)
                 }
-                _uiState.update {
-                    it.copy(
-                        isGenerating = false,
-                        activeRequestId = null,
-                        taskState = TaskState.CANCELLED,
-                        streamingText = "",
-                        statusBanner = null,
-                        streamingModelLabel = null,
-                        thinkingCompletedDurationMs = cancelledElapsed
+                val convId = resolvedConvId
+                val aId = assistantMessageId
+                val cancelledElapsed = (monotonicNowMs() - startElapsedMs).coerceAtLeast(0L)
+                withContext(NonCancellable) {
+                    if (convId != null && aId != null) {
+                        if (partial.isNotEmpty()) {
+                            conversationRepository.upsertAssistantProgress(
+                                conversationId = convId,
+                                messageId = aId,
+                                createdAtTimestamp = assistantCreatedAt,
+                                content = "$partial\n\n_(Generation stopped by user)_",
+                                routingSummary = "Stopped by user",
+                                latencyMs = cancelledElapsed,
+                                isError = false,
+                                thinkingMode = activeThinking.displayName,
+                                modelDisplayName = latestModelLabel,
+                                terminalState = TaskState.CANCELLED.name,
+                                steps = snapSteps,
+                                activityEvents = snapActivity,
+                                syncToCloud = true
+                            )
+                        } else {
+                            conversationRepository.deleteMessage(aId)
+                        }
+                    }
+                    if (convId != null) {
+                        generationRegistry.complete(convId, requestId)
+                    }
+                }
+                if (convId != null && isViewingThisConversation()) {
+                    val cancelledMix = _uiState.value.superMixExecutionState.copy(
+                        isRunning = false,
+                        currentStage = SuperMixStage.FAILED,
+                        elapsedMillis = cancelledElapsed,
+                        remainingStepsSummary = "Stopped by user"
                     )
+                    _superMixExecutionState.value = cancelledMix
+                    _uiState.update {
+                        it.copy(
+                            isGenerating = false,
+                            activeRequestId = null,
+                            activeAssistantMessageId = null,
+                            taskState = TaskState.CANCELLED,
+                            streamingText = "",
+                            streamingThinkingText = "",
+                            statusBanner = null,
+                            streamingModelLabel = null,
+                            thinkingCompletedDurationMs = cancelledElapsed,
+                            superMixExecutionState = cancelledMix
+                        )
+                    }
                 }
                 throw e
             } catch (e: Exception) {
+                isFinished.set(true)
+                tickerJob?.cancel()
                 val failedElapsed = (monotonicNowMs() - startElapsedMs).coerceAtLeast(0L)
-                _uiState.update {
-                    it.copy(
-                        isGenerating = false,
-                        activeRequestId = null,
-                        taskState = TaskState.FAILED,
-                        streamingText = "",
-                        statusBanner = null,
-                        streamingModelLabel = null,
-                        thinkingCompletedDurationMs = failedElapsed,
-                        errorBanner = e.localizedMessage ?: "Failed to generate response."
-                    )
+                val (partial, snapSteps, snapActivity) = synchronized(snapshotLock) {
+                    Triple(latestStreamText.trim(), latestSteps, latestActivity)
                 }
+                val convId = resolvedConvId
+                val aId = assistantMessageId
+                val errMsg = e.localizedMessage ?: "Failed to generate response."
+                withContext(NonCancellable) {
+                    if (convId != null && aId != null) {
+                        conversationRepository.upsertAssistantProgress(
+                            conversationId = convId,
+                            messageId = aId,
+                            createdAtTimestamp = assistantCreatedAt,
+                            content = if (partial.isNotBlank()) "$partial\n\n**Error:** $errMsg" else errMsg,
+                            taskCategory = "Error",
+                            routingSummary = "Failed",
+                            latencyMs = failedElapsed,
+                            isError = true,
+                            thinkingMode = activeThinking.displayName,
+                            modelDisplayName = latestModelLabel,
+                            terminalState = TaskState.FAILED.name,
+                            steps = snapSteps,
+                            activityEvents = snapActivity,
+                            syncToCloud = true
+                        )
+                    }
+                    if (convId != null) {
+                        generationRegistry.complete(convId, requestId)
+                    }
+                }
+                if (convId == null || isViewingThisConversation()) {
+                    val failedMix = _uiState.value.superMixExecutionState.copy(
+                        isRunning = false,
+                        currentStage = SuperMixStage.FAILED,
+                        elapsedMillis = failedElapsed,
+                        remainingStepsSummary = errMsg
+                    )
+                    _superMixExecutionState.value = failedMix
+                    _uiState.update {
+                        it.copy(
+                            isGenerating = false,
+                            activeRequestId = null,
+                            activeAssistantMessageId = null,
+                            taskState = TaskState.FAILED,
+                            streamingText = "",
+                            streamingThinkingText = "",
+                            statusBanner = null,
+                            streamingModelLabel = null,
+                            thinkingCompletedDurationMs = failedElapsed,
+                            errorBanner = errMsg,
+                            superMixExecutionState = failedMix
+                        )
+                    }
+                }
+            } finally {
+                isFinished.set(true)
+                tickerJob?.cancel()
             }
         }
     }
 
     fun stopGeneration() {
-        val elapsed = _uiState.value.thinkingStartedAtMs?.let { (monotonicNowMs() - it).coerceAtLeast(0L) }
+        val elapsed = _uiState.value.thinkingStartedAtMs?.let { (monotonicNowMs() - it).coerceAtLeast(0L) } ?: 0L
+        val activeConvId = _uiState.value.activeConversationId
+        if (activeConvId != null) {
+            generationRegistry.cancel(activeConvId)
+        }
         generationJob?.cancel()
         generationJob = null
+        val stoppedMix = _uiState.value.superMixExecutionState.copy(
+            isRunning = false,
+            currentStage = SuperMixStage.FAILED,
+            elapsedMillis = elapsed,
+            remainingStepsSummary = "Stopped by user"
+        )
+        _superMixExecutionState.value = stoppedMix
         _uiState.update {
             it.copy(
                 isGenerating = false,
                 activeRequestId = null,
+                activeAssistantMessageId = null,
                 taskState = if (it.isGenerating) TaskState.CANCELLED else it.taskState,
                 thinkingCompletedDurationMs = it.thinkingCompletedDurationMs ?: elapsed,
-                statusBanner = null
+                streamingThinkingText = "",
+                statusBanner = null,
+                superMixExecutionState = stoppedMix
             )
         }
+    }
+
+    fun runGeminiTest(context: Context) {
+        val runner = geminiTestRunner ?: return
+        if (runner.runState.value.isRunning) return
+        val ws = workspaceState.value
+        val convId = _uiState.value.activeConversationId ?: "preview_session"
+        val title = conversations.value.firstOrNull { it.id == convId }?.title
+            ?: ws.files.firstOrNull()?.path
+            ?: "Live Preview Project"
+        val appContext = context.applicationContext
+        appScope.launch {
+            runner.runQaPipeline(
+                context = appContext,
+                conversationId = convId,
+                projectTitle = title,
+                files = ws.files,
+                previewHtml = ws.previewHtml
+            )
+        }
+    }
+
+    fun selectQaReport(report: GeminiTestReportEntity?) {
+        geminiTestRunner?.selectReport(report)
+    }
+
+    fun deleteQaReport(report: GeminiTestReportEntity) {
+        appScope.launch {
+            geminiTestRunner?.deleteReport(report)
+        }
+    }
+
+    fun downloadQaReport(context: Context, report: GeminiTestReportEntity) {
+        val runner = geminiTestRunner ?: return
+        val appContext = context.applicationContext
+        appScope.launch {
+            runner.downloadReport(appContext, report)
+        }
+    }
+
+    fun downloadQaProjectZip(context: Context, report: GeminiTestReportEntity) {
+        val runner = geminiTestRunner ?: return
+        val appContext = context.applicationContext
+        appScope.launch {
+            runner.downloadProjectZip(appContext, report)
+        }
+    }
+
+    fun shareQaFiles(context: Context, report: GeminiTestReportEntity) {
+        val runner = geminiTestRunner ?: return
+        val appContext = context.applicationContext
+        appScope.launch {
+            runner.shareReportFiles(appContext, report)
+        }
+    }
+
+    fun exportQaReportAndZip(context: Context, report: GeminiTestReportEntity) {
+        val runner = geminiTestRunner ?: return
+        val appContext = context.applicationContext
+        appScope.launch {
+            runner.exportReportAndZip(appContext, report)
+        }
+    }
+
+    fun exportQaGameplayVideo(context: Context, report: GeminiTestReportEntity) {
+        val runner = geminiTestRunner ?: return
+        val appContext = context.applicationContext
+        appScope.launch {
+            runner.exportGameplayVideo(appContext, report)
+        }
+    }
+
+    fun copyQaLiveLink(context: Context, report: GeminiTestReportEntity) {
+        val runner = geminiTestRunner ?: return
+        val ws = workspaceState.value
+        val appContext = context.applicationContext
+        appScope.launch {
+            runner.createOrCopyLiveLink(
+                context = appContext,
+                report = report,
+                previewHtml = ws.previewHtml,
+                files = ws.files
+            )
+        }
+    }
+
+    fun clearQaFeedback() {
+        geminiTestRunner?.clearActionFeedback()
     }
 
     fun regenerateLastResponse() {
@@ -1313,7 +2062,10 @@ class ChatViewModel(
         private val gitHubImportService: GitHubImportService = GitHubImportService(),
         private val googleDriveImportService: GoogleDriveImportService = GoogleDriveImportService(),
         private val credentialStore: SecureCredentialStore? = null,
-        private val costGovernanceManager: CostGovernanceManager? = null
+        private val costGovernanceManager: CostGovernanceManager? = null,
+        private val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+        private val generationRegistry: BackgroundGenerationRegistry = BackgroundGenerationRegistry(),
+        private val geminiTestRunner: GeminiTestRunner? = null
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -1329,7 +2081,10 @@ class ChatViewModel(
                 gitHubImportService = gitHubImportService,
                 googleDriveImportService = googleDriveImportService,
                 credentialStore = credentialStore,
-                costGovernanceManager = costGovernanceManager
+                costGovernanceManager = costGovernanceManager,
+                appScope = appScope,
+                generationRegistry = generationRegistry,
+                geminiTestRunner = geminiTestRunner
             ) as T
         }
     }

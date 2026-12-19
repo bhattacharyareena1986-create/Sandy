@@ -18,9 +18,12 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.outlined.Block
@@ -82,6 +85,7 @@ fun ThinkingDrawer(
     taskState: TaskState = TaskState.DRAFT,
     activityEvents: List<ActivityEventItem> = emptyList(),
     conversationKey: String? = null,
+    streamingThinkingText: String = "",
     modifier: Modifier = Modifier
 ) {
     val tokens = SuperMixedDesign.tokens
@@ -257,6 +261,59 @@ fun ThinkingDrawer(
                         }
                     }
 
+                    if (streamingThinkingText.isNotBlank()) {
+                        var thinkingProcessExpanded by rememberSaveable(conversationKey) { mutableStateOf(true) }
+                        HorizontalDivider(color = tokens.colors.divider)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(tokens.radii.sm))
+                                .clickable { thinkingProcessExpanded = !thinkingProcessExpanded }
+                                .padding(vertical = 4.dp)
+                                .testTag("thinking_process_toggle"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "Thinking Process",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = tokens.colors.primaryText
+                            )
+                            Icon(
+                                imageVector = if (thinkingProcessExpanded) Icons.Outlined.KeyboardArrowUp else Icons.Outlined.KeyboardArrowDown,
+                                contentDescription = if (thinkingProcessExpanded) "Collapse thinking process" else "Expand thinking process",
+                                tint = tokens.colors.secondaryText,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                        if (thinkingProcessExpanded) {
+                            val scrollState = rememberScrollState()
+                            LaunchedEffect(streamingThinkingText.length) {
+                                scrollState.scrollTo(scrollState.maxValue)
+                            }
+                            Surface(
+                                color = tokens.colors.elevatedBackground,
+                                shape = RoundedCornerShape(tokens.radii.sm),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 200.dp)
+                                    .border(1.dp, tokens.colors.divider, RoundedCornerShape(tokens.radii.sm))
+                                    .testTag("thinking_process_content")
+                            ) {
+                                Text(
+                                    text = streamingThinkingText.trim(),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = tokens.colors.secondaryText,
+                                    modifier = Modifier
+                                        .verticalScroll(scrollState)
+                                        .padding(8.dp)
+                                )
+                            }
+                        }
+                    }
+
                     if (steps.isNotEmpty()) {
                         Text(
                             text = "Working through steps",
@@ -380,4 +437,11 @@ fun formatElapsedDuration(durationMs: Long): String {
     val minutes = totalSeconds / 60L
     val seconds = totalSeconds % 60L
     return "${minutes}m ${seconds}s"
+}
+
+fun formatClockDuration(durationMs: Long): String {
+    val totalSeconds = (durationMs / 1000L).coerceAtLeast(0L)
+    val minutes = totalSeconds / 60L
+    val seconds = totalSeconds % 60L
+    return "%02d:%02d".format(minutes, seconds)
 }

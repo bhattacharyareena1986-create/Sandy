@@ -224,7 +224,6 @@ class ContextManagementEngine {
      * - GPT-6.3 Astra: 922,000 max input (or 272,000 base-tier cost cliff cap when preserveAstraBaseCostTier=true)
      * - Gemini 4 Neon / Carbon: 1,048,576 unified token window
      * - Claude Opus 5.5: 1,000,000 flat-rate context window
-     * - Claude Fable 5.2: 200,000 context window
      * - Free-pool models: safely bounded at <= 32,000 tokens to avoid TPM rejections.
      */
     fun prepareContextForModel(

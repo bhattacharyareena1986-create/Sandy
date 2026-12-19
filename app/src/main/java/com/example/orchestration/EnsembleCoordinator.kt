@@ -6,12 +6,16 @@ import com.example.audit.APIRequestInspector
 import com.example.data.models.ActivityEventItem
 import com.example.data.models.ActivityEventKind
 import com.example.data.models.ExecutionStepItem
+import com.example.data.models.FusedModelParticipant
+import com.example.data.models.FusedModelRunStatus
 import com.example.data.models.PipelineEvent
 import com.example.data.models.PowerStop
 import com.example.data.models.ProviderCallTrace
 import com.example.data.models.ProviderId
 import com.example.data.models.ResearchSummary
 import com.example.data.models.StepStatus
+import com.example.data.models.SuperMixExecutionState
+import com.example.data.models.SuperMixStage
 import com.example.data.models.TargetFramework
 import com.example.data.models.TaskCategory
 import com.example.data.models.TaskState
@@ -21,10 +25,13 @@ import com.example.fusion.CarbonFusionResearchRegistry
 import com.example.fusion.ContextManagementEngine
 import com.example.fusion.CostAuthorizationDecision
 import com.example.fusion.CostGovernanceManager
+import com.example.fusion.FrontierEngineCatalog
+import com.example.fusion.FrontierEngineId
 import com.example.models.HostingProvider
 import com.example.models.ModelAvailabilityStatus
 import com.example.models.ModelMetadata
 import com.example.models.RoutingPlan
+import com.example.models.TaskComplexity
 import com.example.providers.ChatTurn
 import com.example.providers.ProviderException
 import com.example.providers.ProviderManager
@@ -36,21 +43,27 @@ import com.example.research.SuperMixedResearchEngine
 import com.example.thinking.NativeThinkingAdapter
 import com.example.workspace.FrameworkTemplateRegistry
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.channelFlow
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Coordinates multi-stage Mixture-of-Agents pipelines across all 4 ThinkingModes x 3 PowerStops:
+ * Coordinates multi-stage Mixture-of-Agents (MoA) pipelines across all 4 ThinkingModes x 3 PowerStops:
  * 1) Understand, Inspect & Plan (+ optional $0.00 live research & secret redaction)
- * 2) Parallel Specialist Dispatch (or Direct Model Stream when single-model routed)
+ * 2) True Parallel Proposer Fan-Out across ALL active healthy $0.00 models via supervisorScope
  * 3) Critical & Adversarial Red-Team Verification (honestly marked SKIPPED/BLOCKED if not executed)
- * 4) Final Judge Synthesis, Cost Recording & Framework File Verification
+ * 4) Layer-2 Master Aggregator Synthesis, Cost Recording & Framework File Verification
  */
 class EnsembleCoordinator(
     private val providerManager: ProviderManager,
@@ -63,7 +76,8 @@ class EnsembleCoordinator(
     private val costGovernanceManager: CostGovernanceManager? = null,
     private val contextEngine: ContextManagementEngine = ContextManagementEngine()
 ) {
-    private val parallelSemaphore = Semaphore(MAX_PARALLEL_MODEL_CALLS)
+    private val _executionState = MutableStateFlow(SuperMixExecutionState())
+    val executionState: StateFlow<SuperMixExecutionState> = _executionState.asStateFlow()
 
     fun execute(
         prompt: String,
@@ -78,13 +92,69 @@ class EnsembleCoordinator(
         selectedEngineLabel: String = "CARBON FUSION ENGINE",
         extraSystemDirective: String? = null,
         redactionsApplied: Int = 0,
-        engineOverrides: com.example.fusion.EngineControlOverrides = com.example.fusion.EngineControlOverrides()
+        engineOverrides: com.example.fusion.EngineControlOverrides = com.example.fusion.EngineControlOverrides(),
+        selectedModelId: String = IntelligentRouter.SUPER_MIXED_ENGINE_ID
     ): Flow<PipelineEvent> = channelFlow {
         val startElapsedMs = monotonicNowMs()
         val traces = mutableListOf<ProviderCallTrace>()
+        val traceMutex = Mutex()
         val stepsMap = linkedMapOf<String, ExecutionStepItem>()
         val activityEvents = mutableListOf<ActivityEventItem>()
         var taskState = TaskState.QUEUED
+
+        val isSuperMixedSelected = FrontierEngineCatalog.normalizeEngineId(selectedModelId) == FrontierEngineId.SUPER_MIXED ||
+            selectedModelId == IntelligentRouter.SUPER_MIXED_ENGINE_ID
+        val isCompoundExecution = FrontierEngineCatalog.isCompoundEngineId(selectedModelId) &&
+            (plan.ensembleMode == "MULTI_PROVIDER_MOA" || plan.ensembleMode == "INTERNAL_3PASS_MOA" || plan.collaborators.size >= 2)
+        val bannerEngineName = when {
+            isSuperMixedSelected -> "SUPER MIXED MULTI MODEL"
+            isCompoundExecution -> FrontierEngineCatalog.displayLabelFor(selectedModelId)
+            else -> plan.primaryModel?.modelName ?: "SUPER MIXED MULTI MODEL"
+        }
+        val participantMap = linkedMapOf<String, FusedModelParticipant>().apply {
+            val initialPool = if (plan.collaborators.isNotEmpty()) plan.collaborators else listOfNotNull(plan.primaryModel)
+            val healthMap = quotaManager.healthSnapshots.value
+            val nowMs = System.currentTimeMillis()
+            initialPool.forEach { model ->
+                val coolingDown = modelCooldownRegistry?.isCoolingDown(model.internalId, nowMs) == true ||
+                    (healthMap[model.hostingProvider]?.cooldownUntilEpochMs ?: 0L) > nowMs ||
+                    model.availabilityStatus != ModelAvailabilityStatus.FREE_API_AVAILABLE
+                put(
+                    model.internalId,
+                    FusedModelParticipant(
+                        internalId = model.internalId,
+                        modelName = model.modelName,
+                        officialModelId = model.officialModelId,
+                        providerDisplayName = model.hostingProvider.displayName,
+                        providerShortBadge = shortProviderBadge(model.hostingProvider),
+                        status = if (coolingDown) FusedModelRunStatus.SKIPPED else FusedModelRunStatus.ACTIVE,
+                        detail = if (coolingDown) "Cooldown" else null
+                    )
+                )
+            }
+        }
+        val healthyInitialCount = participantMap.values.count { it.status != FusedModelRunStatus.SKIPPED }
+        var currentSuperMixState = SuperMixExecutionState(
+            isRunning = true,
+            activeEngineName = bannerEngineName,
+            fusedModelNames = participantMap.values.filter { it.status != FusedModelRunStatus.SKIPPED }.map { it.modelName },
+            participants = participantMap.values.toList(),
+            completedProposers = 0,
+            totalProposers = healthyInitialCount.coerceAtLeast(1),
+            currentStage = SuperMixStage.INITIALIZING,
+            progressPercent = 5,
+            elapsedMillis = 0L,
+            remainingStepsSummary = "Preparing ${healthyInitialCount.coerceAtLeast(1)} active free model(s) & context"
+        )
+
+        suspend fun publishSuperMixState(nextState: SuperMixExecutionState) {
+            val timedState = nextState.copy(
+                elapsedMillis = (monotonicNowMs() - startElapsedMs).coerceAtLeast(0L)
+            )
+            currentSuperMixState = timedState
+            _executionState.value = timedState
+            send(PipelineEvent.SuperMixProgress(timedState))
+        }
 
         suspend fun transitionTask(next: TaskState, detail: String? = null) {
             taskState = if (TaskStateMachine.canTransition(taskState, next)) {
@@ -124,12 +194,27 @@ class EnsembleCoordinator(
                 val secs = ((recoveryMs + 999L) / 1000L).coerceAtLeast(1L)
                 val msg = plan.rejectionReason
                     ?: "All configured free-tier models are currently cooling down. Earliest retry in ${secs}s."
+                publishSuperMixState(
+                    currentSuperMixState.copy(
+                        isRunning = false,
+                        currentStage = SuperMixStage.FAILED,
+                        remainingStepsSummary = msg
+                    )
+                )
                 transitionTask(TaskState.WAITING_FOR_QUOTA_RESET, msg)
                 logActivity(ActivityEventKind.WARNING, "Waiting for quota reset", msg)
                 send(PipelineEvent.AllModelsExhausted(retryInMs = recoveryMs, message = msg))
                 send(PipelineEvent.Error(code = "ALL_MODELS_EXHAUSTED", message = msg, recoverable = true))
             } else {
-                transitionTask(TaskState.FAILED, plan.rejectionReason ?: "No eligible free provider")
+                val errMsg = plan.rejectionReason ?: "No eligible free provider"
+                publishSuperMixState(
+                    currentSuperMixState.copy(
+                        isRunning = false,
+                        currentStage = SuperMixStage.FAILED,
+                        remainingStepsSummary = errMsg
+                    )
+                )
+                transitionTask(TaskState.FAILED, errMsg)
                 send(
                     PipelineEvent.Error(
                         code = "NO_ELIGIBLE_FREE_PROVIDER",
@@ -141,6 +226,8 @@ class EnsembleCoordinator(
             }
             return@channelFlow
         }
+
+        publishSuperMixState(currentSuperMixState)
 
         transitionTask(TaskState.INSPECTING, "Classifying task & reading active context")
         transitionTask(TaskState.PREPARING_CONTEXT, "Redacting secrets & budgeting context window")
@@ -172,15 +259,17 @@ class EnsembleCoordinator(
             )
         }
 
-        // Optional $0.00 live research stage
+        // Optional $0.00 live research stage (never delay casual greetings)
         var researchSummary: ResearchSummary? = null
-        val researchEligible = researchEngine != null && (
+        val executionMode = FastPathIntentClassifier.classify(prompt, plan.classification)
+        val researchEligible = !plan.classification.isCasualGreeting &&
+            researchEngine != null && (
             thinkingMode == ThinkingMode.SUPER_EXTREME ||
                 powerStop != PowerStop.DEFAULT ||
                 (thinkingMode == ThinkingMode.CRITICAL &&
                     researchEngine.shouldTriggerResearch(prompt, alwaysForExtreme = false))
             )
-        if (researchEligible && researchEngine != null) {
+        if (researchEligible) {
             val alwaysResearch = thinkingMode == ThinkingMode.SUPER_EXTREME || powerStop == PowerStop.MAXIMUM_POWER
             if (researchEngine.shouldTriggerResearch(prompt, alwaysForExtreme = alwaysResearch)) {
                 send(
@@ -209,12 +298,19 @@ class EnsembleCoordinator(
         }
         val effectiveHistory = sanitizedContext.trimmedHistory
         transitionTask(TaskState.PLANNING, "Preparing ${targetFramework.label} execution plan")
+        val isCasual = plan.classification.isCasualGreeting
+        val isGeneralFastChat = executionMode == ExecutionMode.FAST_CHAT &&
+            targetFramework == TargetFramework.WEB_APP_GAME &&
+            plan.classification.category != TaskCategory.APP_BUILDER &&
+            plan.classification.category != TaskCategory.PROGRAMMING
         val systemDirective = buildBaseSystemInstruction(
             languageInstruction = languageInstruction,
             thinkingMode = thinkingMode,
             powerStop = powerStop,
             targetFramework = targetFramework,
-            extraSystemDirective = extraSystemDirective
+            extraSystemDirective = extraSystemDirective,
+            isCasualGreeting = isCasual,
+            isGeneralFastChat = isGeneralFastChat
         )
         logActivity(
             ActivityEventKind.PLANNING,
@@ -227,28 +323,40 @@ class EnsembleCoordinator(
 
         when (plan.ensembleMode) {
             "MULTI_PROVIDER_MOA" -> {
+                val totalProposers = plan.collaborators.size.coerceAtLeast(1)
                 val activeProviders = plan.collaborators.mapNotNull { it.hostingProvider.providerId }.distinct()
+                val completedCounter = AtomicInteger(0)
                 emitStep(
                     "parallel_dispatch",
                     "Parallel Specialist Dispatch",
                     StepStatus.RUNNING,
-                    "${plan.collaborators.size} healthy model(s)"
+                    "${plan.collaborators.size} healthy model(s) running simultaneously"
                 )
                 send(
                     PipelineEvent.StageStarted(
                         stage = "ARCHITECT",
-                        message = "${thinkingMode.displayName} (${powerStop.displayName}): Dispatching ${plan.collaborators.size} healthy free models in parallel...",
+                        message = "${thinkingMode.displayName} (${powerStop.displayName}): Launching ${plan.collaborators.size} healthy free models in true parallel...",
                         providers = activeProviders
                     )
                 )
+                publishSuperMixState(
+                    currentSuperMixState.copy(
+                        currentStage = SuperMixStage.PARALLEL_THINKING,
+                        completedProposers = 0,
+                        totalProposers = totalProposers,
+                        progressPercent = 10,
+                        remainingStepsSummary = "Running $totalProposers/$totalProposers parallel models, then Deep Synthesis & Preview render"
+                    )
+                )
 
-                val candidates = coroutineScope {
+                val candidates = supervisorScope {
                     plan.collaborators.mapIndexed { idx, model ->
-                        async {
-                            parallelSemaphore.withPermit {
-                                val role = if (idx == 0) "ARCHITECT" else "SPECIALIST"
-                                val roleLabel = if (idx == 0) "Primary Architect" else "Domain Specialist $idx"
-                                executeUnaryTrace(
+                        async(Dispatchers.IO) {
+                            val role = if (idx == 0) "ARCHITECT" else "SPECIALIST"
+                            val roleLabel = if (idx == 0) "Primary Architect" else "Domain Specialist $idx"
+                            var handledTraceReason: String? = null
+                            val outcome = withTimeoutOrNull(requestTimeoutMs + 5_000L) {
+                                val res = executeUnaryTrace(
                                     model = model,
                                     stage = role,
                                     roleLabel = roleLabel,
@@ -263,7 +371,12 @@ class EnsembleCoordinator(
                                     remainingHealthyEstimate = (plan.collaborators.size - idx - 1).coerceAtLeast(0),
                                     engineOverrides = engineOverrides,
                                     onTrace = { trace ->
-                                        traces.add(trace)
+                                        if (trace.status != "SUCCESS") {
+                                            handledTraceReason = trace.status
+                                        }
+                                        traceMutex.withLock {
+                                            traces.add(trace)
+                                        }
                                         send(PipelineEvent.ProviderFinished(trace))
                                         if (trace.status != "SUCCESS") {
                                             logActivity(
@@ -277,7 +390,72 @@ class EnsembleCoordinator(
                                         send(cooldownEvent)
                                     }
                                 )
+                                res to true
                             }
+                            val candidate = if (outcome == null) {
+                                val timeoutTrace = ProviderCallTrace(
+                                    stage = role,
+                                    roleLabel = roleLabel,
+                                    providerId = model.hostingProvider.providerId ?: ProviderId.GEMINI,
+                                    originCompany = model.originCompany.displayName,
+                                    modelId = model.officialModelId,
+                                    status = "TIMEOUT",
+                                    latencyMs = requestTimeoutMs,
+                                    estimatedTokens = null,
+                                    appliedReasoningConfig = NativeThinkingAdapter.resolveForModel(model, thinkingMode, powerStop).appliedModeLabel,
+                                    errorMessage = "Timed out after ${requestTimeoutMs / 1000}s"
+                                )
+                                traceMutex.withLock {
+                                    traces.add(timeoutTrace)
+                                }
+                                send(PipelineEvent.ProviderFinished(timeoutTrace))
+                                null
+                            } else {
+                                outcome.first
+                            }
+
+                            val progressSnapshot = traceMutex.withLock {
+                                val doneNow = completedCounter.incrementAndGet()
+                                val existing = participantMap[model.internalId]
+                                if (existing != null) {
+                                    participantMap[model.internalId] = existing.copy(
+                                        status = if (candidate != null) FusedModelRunStatus.DONE else FusedModelRunStatus.SKIPPED,
+                                        latencyMs = candidate?.latencyMs,
+                                        detail = if (candidate != null) {
+                                            "Completed (${candidate.latencyMs}ms)"
+                                        } else {
+                                            val shortReason = when {
+                                                handledTraceReason?.contains("RATE_LIMITED") == true -> "429"
+                                                handledTraceReason?.contains("PAYMENT") == true -> "402"
+                                                handledTraceReason?.contains("UNAVAILABLE") == true -> "404"
+                                                handledTraceReason?.contains("QUEUE") == true -> "500 Queue"
+                                                handledTraceReason?.contains("EMPTY") == true -> "Empty"
+                                                handledTraceReason?.contains("TIMEOUT") == true -> "Timeout"
+                                                else -> handledTraceReason ?: "Unavailable"
+                                            }
+                                            "Skipped ($shortReason)"
+                                        }
+                                    )
+                                }
+                                val pct = (10 + (55 * doneNow / totalProposers)).coerceIn(10, 65)
+                                val remaining = (totalProposers - doneNow).coerceAtLeast(0)
+                                val remSummary = if (remaining > 0) {
+                                    "Waiting for $remaining/$totalProposers parallel model(s), then Deep Synthesis & Preview render"
+                                } else {
+                                    "All $totalProposers parallel models finished; starting Deep Master Synthesis"
+                                }
+                                currentSuperMixState.copy(
+                                    fusedModelNames = participantMap.values.map { it.modelName },
+                                    participants = participantMap.values.toList(),
+                                    completedProposers = doneNow,
+                                    totalProposers = totalProposers,
+                                    currentStage = SuperMixStage.PARALLEL_THINKING,
+                                    progressPercent = pct,
+                                    remainingStepsSummary = remSummary
+                                )
+                            }
+                            publishSuperMixState(progressSnapshot)
+                            candidate
                         }
                     }.awaitAll().filterNotNull()
                 }
@@ -315,7 +493,7 @@ class EnsembleCoordinator(
                     send(
                         PipelineEvent.StageStarted(
                             stage = "VERIFIER",
-                            message = "Auditing ${candidates.size} responses for contradictions & verifying logic...",
+                            message = "Auditing ${candidates.size} responses for contradictions & fusing best logic...",
                             providers = listOfNotNull(judge.hostingProvider.providerId)
                         )
                     )
@@ -340,7 +518,25 @@ class EnsembleCoordinator(
                         "judge_synthesis_verify",
                         "Final Judge Synthesis & File Verification",
                         StepStatus.RUNNING,
-                        "Synthesizing via ${judge.modelName}"
+                        "Fusing ${candidates.size} models via ${judge.modelName}"
+                    )
+
+                    traceMutex.withLock {
+                        val jEntry = participantMap[judge.internalId]
+                        if (jEntry != null) {
+                            participantMap[judge.internalId] = jEntry.copy(
+                                status = FusedModelRunStatus.SYNTHESIZING,
+                                detail = "Layer-2 Master Aggregator"
+                            )
+                        }
+                    }
+                    publishSuperMixState(
+                        currentSuperMixState.copy(
+                            participants = participantMap.values.toList(),
+                            currentStage = SuperMixStage.DEEP_SYNTHESIS,
+                            progressPercent = 66,
+                            remainingStepsSummary = "Deep Master Synthesis fusing ${candidates.size} proposer outputs, then Preview render"
+                        )
                     )
 
                     val judgeChain = (listOf(judge) + plan.fallbackChain.filter { it.internalId != judge.internalId })
@@ -350,10 +546,10 @@ class EnsembleCoordinator(
                     val judgeOk = streamChain(
                         orderedModels = judgeChain,
                         stage = "JUDGE",
-                        roleLabel = "Forensic Judge & Synthesizer",
+                        roleLabel = "Forensic Judge & Master Aggregator",
                         prompt = synthesisPrompt,
                         history = emptyList(),
-                        systemInstruction = "Produce one deeply verified, coherent final response. Never fabricate citations.",
+                        systemInstruction = "Produce one deeply verified, coherent final response fusing the strongest ideas from all proposers. Never fabricate citations.",
                         imageBitmap = null,
                         plan = plan,
                         ensembleMode = "MULTI_PROVIDER_MOA",
@@ -362,6 +558,7 @@ class EnsembleCoordinator(
                         targetFramework = targetFramework,
                         lookedThroughFiles = lookedThroughFiles,
                         selectedEngineLabel = selectedEngineLabel,
+                        selectedModelId = selectedModelId,
                         researchSummary = researchSummary,
                         priorTraces = traces,
                         startElapsedMs = startElapsedMs,
@@ -371,12 +568,60 @@ class EnsembleCoordinator(
                         onActivity = { k, t, d -> logActivity(k, t, d) },
                         onStateChange = { st, d -> transitionTask(st, d) },
                         emitEvent = { send(it) },
+                        onSynthesisStreamProgress = { charsStreamed ->
+                            val synthPct = (66 + (charsStreamed / 220)).coerceIn(66, 89)
+                            if (synthPct > currentSuperMixState.progressPercent) {
+                                publishSuperMixState(
+                                    currentSuperMixState.copy(
+                                        currentStage = SuperMixStage.DEEP_SYNTHESIS,
+                                        progressPercent = synthPct
+                                    )
+                                )
+                            }
+                        },
+                        onBeforeValidation = {
+                            participantMap.keys.toList().forEach { key ->
+                                val item = participantMap[key]
+                                if (item?.status == FusedModelRunStatus.SYNTHESIZING) {
+                                    participantMap[key] = item.copy(status = FusedModelRunStatus.DONE)
+                                }
+                            }
+                            publishSuperMixState(
+                                currentSuperMixState.copy(
+                                    participants = participantMap.values.toList(),
+                                    currentStage = SuperMixStage.EXTRACTING_PREVIEW,
+                                    progressPercent = 92,
+                                    remainingStepsSummary = "Extracting code artifacts & validating Live Preview"
+                                )
+                            )
+                        },
+                        onAfterValidation = { totalMs, resolvedName ->
+                            publishSuperMixState(
+                                currentSuperMixState.copy(
+                                    isRunning = false,
+                                    activeEngineName = resolvedName,
+                                    participants = participantMap.values.toList(),
+                                    currentStage = SuperMixStage.COMPLETED,
+                                    progressPercent = 100,
+                                    elapsedMillis = totalMs,
+                                    remainingStepsSummary = "Completed"
+                                )
+                            )
+                        },
                         engineOverrides = engineOverrides
                     )
                     if (judgeOk) return@channelFlow
 
                     val survivor = candidates.first()
                     emitStep("judge_synthesis_verify", "Final Judge Synthesis & File Verification", StepStatus.RUNNING, "Validating survivor output")
+                    publishSuperMixState(
+                        currentSuperMixState.copy(
+                            participants = participantMap.values.toList(),
+                            currentStage = SuperMixStage.EXTRACTING_PREVIEW,
+                            progressPercent = 92,
+                            remainingStepsSummary = "Extracting survivor artifacts & validating Live Preview"
+                        )
+                    )
                     emitCompletedWithValidation(
                         markdown = survivor.content,
                         plan = plan,
@@ -384,6 +629,7 @@ class EnsembleCoordinator(
                         powerStop = powerStop,
                         targetFramework = targetFramework,
                         ensembleMode = "MULTI_PROVIDER_MOA",
+                        selectedModelId = selectedModelId,
                         traces = traces,
                         researchSummary = researchSummary,
                         lookedThroughFiles = lookedThroughFiles,
@@ -393,7 +639,18 @@ class EnsembleCoordinator(
                         onStepUpdate = { id, lbl, st, det -> emitStep(id, lbl, st, det) },
                         onActivity = { k, t, d -> logActivity(k, t, d) },
                         onStateChange = { st, d -> transitionTask(st, d) },
-                        emitEvent = { send(it) }
+                        emitEvent = { send(it) },
+                        onProgressUpdate = { stage, pct, summary ->
+                            publishSuperMixState(
+                                currentSuperMixState.copy(
+                                    isRunning = stage != SuperMixStage.COMPLETED,
+                                    participants = participantMap.values.toList(),
+                                    currentStage = stage,
+                                    progressPercent = pct,
+                                    remainingStepsSummary = summary
+                                )
+                            )
+                        }
                     )
                     return@channelFlow
                 } else if (candidates.size == 1) {
@@ -409,6 +666,14 @@ class EnsembleCoordinator(
                         "Only ${candidates.first().model.modelName} succeeded; disclosing single-model result"
                     )
                     emitStep("judge_synthesis_verify", "Final Judge Synthesis & File Verification", StepStatus.RUNNING, "Validating single-model survivor")
+                    publishSuperMixState(
+                        currentSuperMixState.copy(
+                            participants = participantMap.values.toList(),
+                            currentStage = SuperMixStage.EXTRACTING_PREVIEW,
+                            progressPercent = 92,
+                            remainingStepsSummary = "Extracting code artifacts & validating Live Preview"
+                        )
+                    )
                     val survivor = candidates.first()
                     emitCompletedWithValidation(
                         markdown = survivor.content,
@@ -417,6 +682,7 @@ class EnsembleCoordinator(
                         powerStop = powerStop,
                         targetFramework = targetFramework,
                         ensembleMode = "SINGLE_FAST_ROUTE",
+                        selectedModelId = selectedModelId,
                         traces = traces,
                         researchSummary = researchSummary,
                         lookedThroughFiles = lookedThroughFiles,
@@ -427,6 +693,17 @@ class EnsembleCoordinator(
                         onActivity = { k, t, d -> logActivity(k, t, d) },
                         onStateChange = { st, d -> transitionTask(st, d) },
                         emitEvent = { send(it) },
+                        onProgressUpdate = { stage, pct, summary ->
+                            publishSuperMixState(
+                                currentSuperMixState.copy(
+                                    isRunning = stage != SuperMixStage.COMPLETED,
+                                    participants = participantMap.values.toList(),
+                                    currentStage = stage,
+                                    progressPercent = pct,
+                                    remainingStepsSummary = summary
+                                )
+                            )
+                        },
                         partialParticipationNote = "Only ${survivor.model.modelName} completed (other parallel collaborators failed or hit rate limits)."
                     )
                     return@channelFlow
@@ -529,6 +806,7 @@ class EnsembleCoordinator(
                             targetFramework = targetFramework,
                             lookedThroughFiles = lookedThroughFiles,
                             selectedEngineLabel = selectedEngineLabel,
+                            selectedModelId = selectedModelId,
                             researchSummary = researchSummary,
                             priorTraces = traces,
                             startElapsedMs = startElapsedMs,
@@ -537,7 +815,39 @@ class EnsembleCoordinator(
                             onStepUpdate = { id, lbl, st, det -> emitStep(id, lbl, st, det) },
                             onActivity = { k, t, d -> logActivity(k, t, d) },
                             onStateChange = { st, d -> transitionTask(st, d) },
-                            emitEvent = { send(it) }
+                            emitEvent = { send(it) },
+                            onSynthesisStreamProgress = { chars ->
+                                val pct = (66 + (chars / 220)).coerceIn(66, 89)
+                                if (pct > currentSuperMixState.progressPercent) {
+                                    publishSuperMixState(
+                                        currentSuperMixState.copy(
+                                            currentStage = SuperMixStage.DEEP_SYNTHESIS,
+                                            progressPercent = pct
+                                        )
+                                    )
+                                }
+                            },
+                            onBeforeValidation = {
+                                publishSuperMixState(
+                                    currentSuperMixState.copy(
+                                        currentStage = SuperMixStage.EXTRACTING_PREVIEW,
+                                        progressPercent = 92,
+                                        remainingStepsSummary = "Extracting code artifacts & validating Live Preview"
+                                    )
+                                )
+                            },
+                            onAfterValidation = { totalMs, resolvedName ->
+                                publishSuperMixState(
+                                    currentSuperMixState.copy(
+                                        isRunning = false,
+                                        activeEngineName = resolvedName,
+                                        currentStage = SuperMixStage.COMPLETED,
+                                        progressPercent = 100,
+                                        elapsedMillis = totalMs,
+                                        remainingStepsSummary = "Completed"
+                                    )
+                                )
+                            }
                         )
                         if (judgeOk) return@channelFlow
                     } else {
@@ -579,6 +889,13 @@ class EnsembleCoordinator(
                 providers = listOfNotNull(primary.hostingProvider.providerId)
             )
         )
+        publishSuperMixState(
+            currentSuperMixState.copy(
+                currentStage = SuperMixStage.DEEP_SYNTHESIS,
+                progressPercent = 25,
+                remainingStepsSummary = "Generating response via ${primary.modelName}"
+            )
+        )
         val orderedChain = (listOf(primary) + plan.fallbackChain)
             .filter { modelCooldownRegistry?.isCoolingDown(it.internalId) != true }
             .ifEmpty { listOf(primary) + plan.fallbackChain }
@@ -598,6 +915,7 @@ class EnsembleCoordinator(
             targetFramework = targetFramework,
             lookedThroughFiles = lookedThroughFiles,
             selectedEngineLabel = selectedEngineLabel,
+            selectedModelId = selectedModelId,
             researchSummary = researchSummary,
             priorTraces = traces,
             startElapsedMs = startElapsedMs,
@@ -607,6 +925,38 @@ class EnsembleCoordinator(
             onActivity = { k, t, d -> logActivity(k, t, d) },
             onStateChange = { st, d -> transitionTask(st, d) },
             emitEvent = { send(it) },
+            onSynthesisStreamProgress = { chars ->
+                val pct = (25 + (chars / 180)).coerceIn(25, 89)
+                if (pct > currentSuperMixState.progressPercent) {
+                    publishSuperMixState(
+                        currentSuperMixState.copy(
+                            currentStage = SuperMixStage.DEEP_SYNTHESIS,
+                            progressPercent = pct
+                        )
+                    )
+                }
+            },
+            onBeforeValidation = {
+                publishSuperMixState(
+                    currentSuperMixState.copy(
+                        currentStage = SuperMixStage.EXTRACTING_PREVIEW,
+                        progressPercent = 92,
+                        remainingStepsSummary = "Extracting code artifacts & validating Live Preview"
+                    )
+                )
+            },
+            onAfterValidation = { totalMs, resolvedName ->
+                publishSuperMixState(
+                    currentSuperMixState.copy(
+                        isRunning = false,
+                        activeEngineName = resolvedName,
+                        currentStage = SuperMixStage.COMPLETED,
+                        progressPercent = 100,
+                        elapsedMillis = totalMs,
+                        remainingStepsSummary = "Completed"
+                    )
+                )
+            },
             engineOverrides = engineOverrides
         )
 
@@ -616,11 +966,25 @@ class EnsembleCoordinator(
             if (earliestMs > 0L) {
                 val secs = ((earliestMs + 999L) / 1000L).coerceAtLeast(1L)
                 val msg = "All active free models hit temporary rate limits. Earliest auto-recovery in ${secs}s."
+                publishSuperMixState(
+                    currentSuperMixState.copy(
+                        isRunning = false,
+                        currentStage = SuperMixStage.FAILED,
+                        remainingStepsSummary = msg
+                    )
+                )
                 transitionTask(TaskState.WAITING_FOR_QUOTA_RESET, msg)
                 send(PipelineEvent.AllModelsExhausted(retryInMs = earliestMs, message = msg))
                 send(PipelineEvent.Error(code = "ALL_MODELS_EXHAUSTED", message = msg, recoverable = true))
             } else {
                 val msg = "All configured free-tier AI providers failed or reached their rate limits. Automatic WorkManager quota recovery has been scheduled if applicable."
+                publishSuperMixState(
+                    currentSuperMixState.copy(
+                        isRunning = false,
+                        currentStage = SuperMixStage.FAILED,
+                        remainingStepsSummary = msg
+                    )
+                )
                 transitionTask(TaskState.FAILED, msg)
                 emitStep("judge_synthesis_verify", "Final Judge Synthesis & File Verification", StepStatus.FAILED, "All free providers unavailable")
                 send(
@@ -641,6 +1005,7 @@ class EnsembleCoordinator(
         powerStop: PowerStop,
         targetFramework: TargetFramework,
         ensembleMode: String,
+        selectedModelId: String = IntelligentRouter.SUPER_MIXED_ENGINE_ID,
         traces: List<ProviderCallTrace>,
         researchSummary: ResearchSummary?,
         lookedThroughFiles: Int,
@@ -651,8 +1016,10 @@ class EnsembleCoordinator(
         onActivity: suspend (ActivityEventKind, String, String?) -> Unit,
         onStateChange: suspend (TaskState, String?) -> Unit,
         emitEvent: suspend (PipelineEvent) -> Unit,
+        onProgressUpdate: (suspend (SuperMixStage, Int, String) -> Unit)? = null,
         partialParticipationNote: String? = null
     ) {
+        onProgressUpdate?.invoke(SuperMixStage.EXTRACTING_PREVIEW, 92, "Extracting code artifacts & validating Live Preview")
         onStateChange(TaskState.VALIDATING, "Validating output against ${targetFramework.label}")
         val extracted = ArtifactExtractor.extract(markdown)
         val validation = if (plan.classification.category == TaskCategory.APP_BUILDER || extracted.artifacts.isNotEmpty() || !extracted.previewHtml.isNullOrBlank()) {
@@ -696,8 +1063,9 @@ class EnsembleCoordinator(
             validation.summary
         )
         onStateChange(finalTaskState, partialParticipationNote ?: validation.summary)
+        onProgressUpdate?.invoke(SuperMixStage.EXTRACTING_PREVIEW, 96, "Preparing preview bundle & conversation history")
 
-        val resolvedModelName = resolveDisplayName(ensembleMode, traces, plan.primaryModel)
+        val resolvedModelName = resolveDisplayName(ensembleMode, traces, plan, selectedModelId)
         val notes = mutableListOf<String>()
         if (partialParticipationNote != null && !markdown.contains(partialParticipationNote)) {
             notes.add("> **Partial Participation Disclosure:** $partialParticipationNote")
@@ -735,14 +1103,27 @@ class EnsembleCoordinator(
                 activityEvents = activitySnapshot()
             )
         )
+        onProgressUpdate?.invoke(SuperMixStage.COMPLETED, 100, "Completed")
     }
 
     private fun resolveDisplayName(
         ensembleMode: String,
         traces: List<ProviderCallTrace>,
-        primaryModel: ModelMetadata?
+        plan: RoutingPlan,
+        selectedModelId: String
     ): String {
         val succeededModels = traces.filter { it.status == "SUCCESS" }.map { it.modelId }.distinct()
+        val isCompoundMoA = FrontierEngineCatalog.isCompoundEngineId(selectedModelId) &&
+            (ensembleMode == "MULTI_PROVIDER_MOA" || ensembleMode == "INTERNAL_3PASS_MOA" || plan.collaborators.size >= 2)
+        if (isCompoundMoA) {
+            return if (FrontierEngineCatalog.normalizeEngineId(selectedModelId) == FrontierEngineId.SUPER_MIXED) {
+                "SUPER MIXED MULTI MODEL"
+            } else if (succeededModels.size >= 2) {
+                "SUPER MIXED MULTI MODEL"
+            } else {
+                FrontierEngineCatalog.displayLabelFor(selectedModelId)
+            }
+        }
         if ((ensembleMode == "MULTI_PROVIDER_MOA" || ensembleMode == "INTERNAL_3PASS_MOA") && succeededModels.size >= 2) {
             return "SUPER MIXED MULTI MODEL"
         }
@@ -751,7 +1132,17 @@ class EnsembleCoordinator(
             modelRegistry.getAllModels().firstOrNull { it.officialModelId == id }
                 ?: CarbonFusionResearchRegistry.buildCommercialFrontierDescriptors().firstOrNull { it.officialModelId == id }
         }
-        return matched?.modelName ?: primaryModel?.modelName ?: "SUPER MIXED MULTI MODEL"
+        return matched?.modelName ?: plan.primaryModel?.modelName ?: "SUPER MIXED MULTI MODEL"
+    }
+
+    private fun shortProviderBadge(provider: HostingProvider): String = when (provider) {
+        HostingProvider.FIREBASE_AI_LOGIC -> "GEMINI"
+        HostingProvider.NVIDIA_NIM -> "NVIDIA"
+        HostingProvider.OPENROUTER_FREE -> "OPENROUTER"
+        HostingProvider.GROQ -> "GROQ"
+        HostingProvider.MISTRAL_DIRECT -> "MISTRAL"
+        HostingProvider.CEREBRAS -> "CEREBRAS"
+        else -> provider.id.uppercase()
     }
 
     private fun isModelExecutionAuthorized(
@@ -803,20 +1194,45 @@ class EnsembleCoordinator(
         }
         val providerId = model.hostingProvider.providerId ?: ProviderId.GEMINI
         val callStart = monotonicNowMs()
-        val reqCfg = NativeThinkingAdapter.resolveForModel(model, thinkingMode, powerStop)
+        val initialReqCfg = NativeThinkingAdapter.resolveForModel(model, thinkingMode, powerStop)
         return try {
             val isAstra = model.officialModelId.equals(com.example.fusion.Astra63Engine.MODEL_ID, ignoreCase = true)
-            val req = ProviderRequest(
+            val resolvedCategory = runCatching {
+                com.example.data.models.TaskCategory.valueOf(taskCategory)
+            }.getOrDefault(com.example.data.models.TaskCategory.GENERAL_CHAT)
+            val isBuildMode = FastPathIntentClassifier.classify(prompt, com.example.models.ClassificationResult(
+                category = resolvedCategory,
+                complexity = com.example.models.TaskComplexity.MODERATE,
+                requiresVision = false,
+                detectedLanguageHint = null,
+                isCasualGreeting = false,
+                confidenceReason = ""
+            )) == ExecutionMode.BUILD_MODE
+
+            var effectiveThinking = thinkingMode
+            var effectivePower = powerStop
+            var req = ProviderRequest(
                 model = model,
                 prompt = prompt,
                 history = history,
                 systemInstruction = systemInstruction,
                 timeoutMs = timeoutMs,
-                thinkingMode = thinkingMode,
-                powerStop = powerStop,
-                astraPersistentMode = isAstra && engineOverrides.astraPersistentMode
+                thinkingMode = effectiveThinking,
+                powerStop = effectivePower,
+                astraPersistentMode = isAstra && engineOverrides.astraPersistentMode,
+                isBuildMode = isBuildMode
             )
-            val result = adapter.generateChat(req)
+            val result = try {
+                adapter.generateChat(req)
+            } catch (e: ProviderException) {
+                val canRetryReduced = e.message.contains("REASONING_TRUNCATED", ignoreCase = true) &&
+                    (effectiveThinking != ThinkingMode.NORMAL || effectivePower != PowerStop.DEFAULT)
+                if (!canRetryReduced) throw e
+                effectiveThinking = ThinkingMode.NORMAL
+                effectivePower = PowerStop.DEFAULT
+                req = req.copy(thinkingMode = effectiveThinking, powerStop = effectivePower)
+                adapter.generateChat(req)
+            }
             modelCooldownRegistry?.clearModel(model.internalId)
             costGovernanceManager?.recordUsage(
                 model = model,
@@ -837,7 +1253,7 @@ class EnsembleCoordinator(
             requestInspector?.recordExecution(
                 requestId = req.requestId,
                 selectedEngine = selectedEngineLabel,
-                thinkingMode = thinkingMode,
+                thinkingMode = effectiveThinking,
                 backendModelId = result.serverReturnedModelId ?: model.officialModelId,
                 hostingProvider = model.hostingProvider.displayName,
                 requestedCapability = taskCategory,
@@ -874,7 +1290,7 @@ class EnsembleCoordinator(
                 taskCategory = taskCategory,
                 thinkingMode = thinkingMode,
                 selectedEngineLabel = selectedEngineLabel,
-                reqCfgLabel = reqCfg.appliedModeLabel,
+                reqCfgLabel = initialReqCfg.appliedModeLabel,
                 e = e,
                 elapsedMs = elapsed,
                 stage = stage,
@@ -907,7 +1323,7 @@ class EnsembleCoordinator(
                     status = "FAILED",
                     latencyMs = elapsed,
                     estimatedTokens = null,
-                    appliedReasoningConfig = reqCfg.appliedModeLabel,
+                    appliedReasoningConfig = initialReqCfg.appliedModeLabel,
                     errorMessage = msg
                 )
             )
@@ -958,9 +1374,21 @@ class EnsembleCoordinator(
         val allProviderModelsCoolingDown = providerModels.isNotEmpty() &&
             providerModels.all { m ->
                 modelCooldownRegistry?.isCoolingDown(m.internalId) == true ||
-                    m.availabilityStatus == ModelAvailabilityStatus.RATE_LIMIT_REACHED
+                    m.availabilityStatus == ModelAvailabilityStatus.RATE_LIMIT_REACHED ||
+                    m.availabilityStatus == ModelAvailabilityStatus.TEMPORARILY_UNAVAILABLE ||
+                    m.availabilityStatus == ModelAvailabilityStatus.FREE_API_UNAVAILABLE
             }
-        if (!e.isRateLimit || allProviderModelsCoolingDown) {
+        val isSingleModelIssue =
+            e.httpCode == 402 ||
+            e.httpCode == 404 ||
+            e.message.contains("REASONING_TRUNCATED", ignoreCase = true) ||
+            e.message.contains("EMPTY_RESPONSE", ignoreCase = true)
+        val shouldTriggerProviderRecovery = when {
+            e.isAuthFailure || e.httpCode == 401 -> true
+            isSingleModelIssue -> allProviderModelsCoolingDown
+            else -> !e.isRateLimit || allProviderModelsCoolingDown
+        }
+        if (shouldTriggerProviderRecovery) {
             quotaRecoveryManager?.handleRateLimitOrFailure(
                 provider = model.hostingProvider,
                 httpStatus = e.httpCode,
@@ -988,8 +1416,34 @@ class EnsembleCoordinator(
             synthesisUsed = false,
             errorSummary = e.message
         )
+        if (e.httpCode == 404 || e.httpCode == 403) {
+            modelRegistry.updateAvailability(model.internalId, ModelAvailabilityStatus.TEMPORARILY_UNAVAILABLE)
+            modelCooldownRegistry?.recordModelCooldown(
+                internalModelId = model.internalId,
+                retryAfterSeconds = 1800L,
+                errorMessage = e.message
+            )
+        } else if (e.httpCode == 402) {
+            modelRegistry.updateAvailability(model.internalId, ModelAvailabilityStatus.FREE_API_UNAVAILABLE)
+            modelCooldownRegistry?.recordModelCooldown(
+                internalModelId = model.internalId,
+                retryAfterSeconds = 1800L,
+                errorMessage = e.message
+            )
+        } else if (e.httpCode == 500 && (e.message.contains("max_wait_ms", ignoreCase = true) || e.message.contains("queue", ignoreCase = true))) {
+            modelCooldownRegistry?.recordModelCooldown(
+                internalModelId = model.internalId,
+                retryAfterSeconds = 60L,
+                errorMessage = e.message
+            )
+        }
         val traceStatus = when {
-            e.isRateLimit -> "RATE_LIMITED_FAILOVER"
+            e.isRateLimit || e.httpCode == 429 -> "RATE_LIMITED_FAILOVER"
+            e.httpCode == 402 -> "PAYMENT_REQUIRED_SKIPPED"
+            e.httpCode == 404 || e.httpCode == 403 -> "MODEL_UNAVAILABLE_SKIPPED"
+            e.httpCode == 500 && (e.message.contains("max_wait_ms", ignoreCase = true) || e.message.contains("queue", ignoreCase = true)) -> "QUEUE_FULL_SKIPPED"
+            e.message.contains("REASONING_TRUNCATED", ignoreCase = true) -> "REASONING_TRUNCATED"
+            e.message.contains("EMPTY_RESPONSE", ignoreCase = true) -> "EMPTY_RESPONSE_SKIPPED"
             e.httpCode == 504 -> "TIMEOUT"
             else -> "FAILED"
         }
@@ -1024,6 +1478,7 @@ class EnsembleCoordinator(
         targetFramework: TargetFramework,
         lookedThroughFiles: Int,
         selectedEngineLabel: String,
+        selectedModelId: String = IntelligentRouter.SUPER_MIXED_ENGINE_ID,
         researchSummary: ResearchSummary?,
         priorTraces: MutableList<ProviderCallTrace>,
         startElapsedMs: Long,
@@ -1033,6 +1488,9 @@ class EnsembleCoordinator(
         onActivity: suspend (ActivityEventKind, String, String?) -> Unit,
         onStateChange: suspend (TaskState, String?) -> Unit,
         emitEvent: suspend (PipelineEvent) -> Unit,
+        onSynthesisStreamProgress: (suspend (Int) -> Unit)? = null,
+        onBeforeValidation: (suspend () -> Unit)? = null,
+        onAfterValidation: (suspend (Long, String) -> Unit)? = null,
         engineOverrides: com.example.fusion.EngineControlOverrides = com.example.fusion.EngineControlOverrides()
     ): Boolean {
         val attemptedIds = mutableSetOf<String>()
@@ -1081,23 +1539,64 @@ class EnsembleCoordinator(
 
             try {
                 var completionResult: com.example.providers.ProviderCompletionResult? = null
+                var charsStreamed = 0
                 val isAstra = model.officialModelId.equals(com.example.fusion.Astra63Engine.MODEL_ID, ignoreCase = true)
-                val req = ProviderRequest(
+                val isBuildMode = FastPathIntentClassifier.classify(prompt, plan.classification) == ExecutionMode.BUILD_MODE
+                var effectiveThinking = thinkingMode
+                var effectivePower = powerStop
+                var req = ProviderRequest(
                     model = model,
                     prompt = prompt,
                     history = history,
                     systemInstruction = systemInstruction,
                     imageBitmap = imageBitmap,
                     timeoutMs = timeoutMs,
-                    thinkingMode = thinkingMode,
-                    powerStop = powerStop,
-                    astraPersistentMode = isAstra && engineOverrides.astraPersistentMode
+                    thinkingMode = effectiveThinking,
+                    powerStop = effectivePower,
+                    astraPersistentMode = isAstra && engineOverrides.astraPersistentMode,
+                    isBuildMode = isBuildMode
                 )
                 onStateChange(TaskState.STREAMING, "Streaming ${model.modelName}...")
-                adapter.streamChat(req).collect { event ->
-                    when (event) {
-                        is ProviderStreamEvent.TextDelta -> emitEvent(PipelineEvent.TokenChunk(event.delta))
-                        is ProviderStreamEvent.Completed -> completionResult = event.result
+                try {
+                    adapter.streamChat(req).collect { event ->
+                        when (event) {
+                            is ProviderStreamEvent.ThinkingDelta -> {
+                                emitEvent(PipelineEvent.ThinkingChunk(event.delta))
+                            }
+                            is ProviderStreamEvent.TextDelta -> {
+                                charsStreamed += event.delta.length
+                                emitEvent(PipelineEvent.TokenChunk(event.delta))
+                                onSynthesisStreamProgress?.invoke(charsStreamed)
+                            }
+                            is ProviderStreamEvent.Completed -> completionResult = event.result
+                        }
+                    }
+                } catch (e: ProviderException) {
+                    val canRetryReduced = charsStreamed == 0 &&
+                        e.message.contains("REASONING_TRUNCATED", ignoreCase = true) &&
+                        (effectiveThinking != ThinkingMode.NORMAL || effectivePower != PowerStop.DEFAULT)
+                    if (!canRetryReduced) throw e
+                    effectiveThinking = ThinkingMode.NORMAL
+                    effectivePower = PowerStop.DEFAULT
+                    req = req.copy(thinkingMode = effectiveThinking, powerStop = effectivePower)
+                    completionResult = null
+                    onActivity(
+                        ActivityEventKind.RETRY,
+                        "Retrying ${model.modelName} at reduced reasoning",
+                        "Reasoning consumed completion budget; retrying cleanly"
+                    )
+                    adapter.streamChat(req).collect { event ->
+                        when (event) {
+                            is ProviderStreamEvent.ThinkingDelta -> {
+                                emitEvent(PipelineEvent.ThinkingChunk(event.delta))
+                            }
+                            is ProviderStreamEvent.TextDelta -> {
+                                charsStreamed += event.delta.length
+                                emitEvent(PipelineEvent.TokenChunk(event.delta))
+                                onSynthesisStreamProgress?.invoke(charsStreamed)
+                            }
+                            is ProviderStreamEvent.Completed -> completionResult = event.result
+                        }
                     }
                 }
 
@@ -1150,6 +1649,7 @@ class EnsembleCoordinator(
                     )
                     priorTraces.add(trace)
                     emitEvent(PipelineEvent.ProviderFinished(trace))
+                    onBeforeValidation?.invoke()
 
                     emitCompletedWithValidation(
                         markdown = finalResult.text,
@@ -1158,6 +1658,7 @@ class EnsembleCoordinator(
                         powerStop = powerStop,
                         targetFramework = targetFramework,
                         ensembleMode = ensembleMode,
+                        selectedModelId = selectedModelId,
                         traces = priorTraces,
                         researchSummary = researchSummary,
                         lookedThroughFiles = lookedThroughFiles,
@@ -1169,6 +1670,8 @@ class EnsembleCoordinator(
                         onStateChange = onStateChange,
                         emitEvent = emitEvent
                     )
+                    val resolvedName = resolveDisplayName(ensembleMode, priorTraces, plan, selectedModelId)
+                    onAfterValidation?.invoke((monotonicNowMs() - startElapsedMs).coerceAtLeast(1L), resolvedName)
                     return true
                 }
             } catch (e: CancellationException) {
@@ -1197,7 +1700,9 @@ class EnsembleCoordinator(
                     onSilentCooldown = { emitEvent(it) }
                 )
 
-                failedOrLimitedProviders.add(model.hostingProvider)
+                if (e.isRateLimit || e.isAuthFailure || e.httpCode in setOf(401, 403, 503, 504)) {
+                    failedOrLimitedProviders.add(model.hostingProvider)
+                }
                 if (e.isAuthFailure) {
                     skippedProviders.add(model.hostingProvider)
                 }
@@ -1258,9 +1763,9 @@ class EnsembleCoordinator(
     private fun monotonicNowMs(): Long = runCatching { SystemClock.elapsedRealtime() }.getOrElse { System.nanoTime() / 1_000_000L }
 
     private fun timeoutForPowerStop(powerStop: PowerStop): Long = when (powerStop) {
-        PowerStop.MAXIMUM_POWER -> ULTIMATE_POWER_TIMEOUT_MS
-        PowerStop.ULTIMATE_MAX_POWER -> MAX_POWER_TIMEOUT_MS
         PowerStop.DEFAULT -> PRIMARY_STREAM_TIMEOUT_MS
+        PowerStop.MAXIMUM_POWER -> MAX_POWER_TIMEOUT_MS
+        PowerStop.ULTIMATE_MAX_POWER -> ULTIMATE_POWER_TIMEOUT_MS
     }
 
     private fun buildBaseSystemInstruction(
@@ -1268,17 +1773,36 @@ class EnsembleCoordinator(
         thinkingMode: ThinkingMode,
         powerStop: PowerStop,
         targetFramework: TargetFramework,
-        extraSystemDirective: String? = null
+        extraSystemDirective: String? = null,
+        isCasualGreeting: Boolean = false,
+        isGeneralFastChat: Boolean = false
     ): String = buildString {
-        val blueprint = FrameworkTemplateRegistry.getBlueprint(targetFramework)
+        if (isCasualGreeting) {
+            append("You are SUPER MIXED MULTI MODEL, an accurate, friendly, and helpful unified AI assistant. ")
+            append("The user is engaging in casual conversation or greeting. Respond warmly, helpfully, and concisely in clean plain text. ")
+            append("Do NOT generate HTML, CSS, JavaScript, canvas games, or an app mockup unless the user specifically asks for it. ")
+            if (!languageInstruction.isNullOrBlank()) {
+                append("Language preference: $languageInstruction. ")
+            }
+            if (!extraSystemDirective.isNullOrBlank()) {
+                appendLine()
+                append(extraSystemDirective.trim())
+            }
+            return@buildString
+        }
         append("You are SUPER MIXED MULTI MODEL, an accurate, helpful unified AI intelligence and app-builder platform. ")
         append("Active reasoning profile: ${thinkingMode.displayName} (${powerStop.displayName}). ")
-        append("Target build framework: ${blueprint.title} (${blueprint.description}). ")
-        when (targetFramework) {
-            TargetFramework.ANDROID ->
-                append("When generating mobile app code, output clean idiomatic Kotlin, Material 3 Jetpack Compose, AndroidManifest.xml, and explicit file paths as top comments. ")
-            TargetFramework.WEB_APP_GAME ->
-                append("When generating web apps or interactive games, output a complete self-contained runnable HTML5/CSS/Canvas/JS preview block (or complete project files) with zero stubs. ")
+        if (!isGeneralFastChat) {
+            val blueprint = FrameworkTemplateRegistry.getBlueprint(targetFramework)
+            append("Target build framework: ${blueprint.title} (${blueprint.description}). ")
+            when (targetFramework) {
+                TargetFramework.ANDROID ->
+                    append("When generating mobile app code, output clean idiomatic Kotlin, Material 3 Jetpack Compose, AndroidManifest.xml, and explicit file paths as top comments. ")
+                TargetFramework.WEB_APP_GAME ->
+                    append("When generating web apps or interactive games, output a complete self-contained runnable HTML5/CSS/Canvas/JS preview block (or complete project files) with zero stubs. ")
+            }
+        } else {
+            append("Answer the user's question directly and clearly without unsolicited app mockups or HTML boilerplate. ")
         }
         append("Answer directly and clearly with clean Markdown formatting and fenced code blocks. ")
         if (thinkingMode == ThinkingMode.CRITICAL || thinkingMode == ThinkingMode.SUPER_EXTREME || powerStop != PowerStop.DEFAULT) {
@@ -1297,9 +1821,9 @@ class EnsembleCoordinator(
     companion object {
         const val MAX_PARALLEL_MODEL_CALLS = 5
         const val MAX_FAILOVER_ATTEMPTS = 6
-        const val PRIMARY_STREAM_TIMEOUT_MS = 30_000L
-        const val FALLBACK_STREAM_TIMEOUT_MS = 40_000L
-        const val MAX_POWER_TIMEOUT_MS = 55_000L
-        const val ULTIMATE_POWER_TIMEOUT_MS = 90_000L
+        const val PRIMARY_STREAM_TIMEOUT_MS = 60_000L
+        const val FALLBACK_STREAM_TIMEOUT_MS = 90_000L
+        const val MAX_POWER_TIMEOUT_MS = 120_000L
+        const val ULTIMATE_POWER_TIMEOUT_MS = 240_000L
     }
 }

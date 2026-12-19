@@ -86,7 +86,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36], qualifiers = "w411dp-h891dp")
+@Config(sdk = [33], qualifiers = "w411dp-h891dp")
 class CarbonFusionEngineMasterTest {
 
     @get:Rule
@@ -119,17 +119,17 @@ class CarbonFusionEngineMasterTest {
 
     @Test
     fun `research registry keeps documented vs tested vs unavailable distinct and evaluates 5-stage access matrix`() {
-        assertEquals(5, CarbonFusionResearchRegistry.primarySources.size)
+        assertEquals(4, CarbonFusionResearchRegistry.primarySources.size)
         val caps = CarbonFusionResearchRegistry.documentedCapabilities
         assertTrue(caps.any { it.verificationLevel == CapabilityVerificationLevel.DOCUMENTED })
         assertTrue(caps.any { it.verificationLevel == CapabilityVerificationLevel.TESTED })
         assertTrue(caps.any { it.verificationLevel == CapabilityVerificationLevel.ACCESS_RESTRICTED })
         assertTrue(caps.any { it.verificationLevel == CapabilityVerificationLevel.UNAVAILABLE })
         assertEquals(10, CarbonFusionResearchRegistry.buildThreeModelResearchMatrix().size)
-        assertEquals(5, CarbonFusionResearchRegistry.artificialAnalysisSnapshot2026_12_17.size)
+        assertEquals(4, CarbonFusionResearchRegistry.artificialAnalysisSnapshot2026_12_17.size)
 
         val commercialModels = CarbonFusionResearchRegistry.buildCommercialFrontierDescriptors()
-        assertEquals(5, commercialModels.size)
+        assertEquals(4, commercialModels.size)
         assertTrue(commercialModels.all { it.freeTierEligibility == FreeTierEligibility.PAID_ONLY })
         assertNotNull(CarbonFusionResearchRegistry.resolveCommercialDescriptor("openai-gpt-6-3-astra"))
         assertNotNull(CarbonFusionResearchRegistry.resolveCommercialDescriptor("google-gemini-4-neon"))
@@ -141,12 +141,10 @@ class CarbonFusionEngineMasterTest {
 
         // FreeTierGuard rejects commercial providers
         val geminiCarbon = commercialModels.first { it.officialModelId == CarbonFusionResearchRegistry.GEMINI_4_CARBON_MODEL_ID }
-        val claudeFable = commercialModels.first { it.officialModelId == CarbonFusionResearchRegistry.CLAUDE_FABLE_5_2_MODEL_ID }
         val gptAstra = commercialModels.first { it.officialModelId == CarbonFusionResearchRegistry.GPT_6_3_ASTRA_MODEL_ID }
         val geminiNeon = commercialModels.first { it.officialModelId == CarbonFusionResearchRegistry.GEMINI_4_NEON_MODEL_ID }
         val claudeOpus = commercialModels.first { it.officialModelId == CarbonFusionResearchRegistry.CLAUDE_OPUS_5_5_MODEL_ID }
         assertTrue(FreeTierGuard.validate(geminiCarbon) is GuardDecision.Rejected)
-        assertTrue(FreeTierGuard.validate(claudeFable) is GuardDecision.Rejected)
         assertTrue(FreeTierGuard.validate(gptAstra) is GuardDecision.Rejected)
         assertTrue(FreeTierGuard.validate(geminiNeon) is GuardDecision.Rejected)
         assertTrue(FreeTierGuard.validate(claudeOpus) is GuardDecision.Rejected)
@@ -178,8 +176,8 @@ class CarbonFusionEngineMasterTest {
         assertFalse(mNotConfigured.runtimeProviderConfigured)
 
         val m401 = CarbonFusionResearchRegistry.evaluateFrontierAccess(
-            modelId = "claude-fable-5-2",
-            displayName = "Anthropic Claude Fable 5.2",
+            modelId = "claude-opus-5-5",
+            displayName = "Anthropic Claude Opus 5.5",
             provider = HostingProvider.ANTHROPIC_DIRECT,
             hasKey = true,
             probeSucceeded = false,
@@ -205,8 +203,8 @@ class CarbonFusionEngineMasterTest {
         assertFalse(m403.modelAccountAuthorized)
 
         val m404 = CarbonFusionResearchRegistry.evaluateFrontierAccess(
-            modelId = "claude-fable-5-2",
-            displayName = "Anthropic Claude Fable 5.2",
+            modelId = "claude-opus-5-5",
+            displayName = "Anthropic Claude Opus 5.5",
             provider = HostingProvider.ANTHROPIC_DIRECT,
             hasKey = true,
             probeSucceeded = false,
@@ -217,8 +215,8 @@ class CarbonFusionEngineMasterTest {
         assertEquals(EngineOperationalStatus.UNAVAILABLE, m404.operationalStatus)
 
         val mReady = CarbonFusionResearchRegistry.evaluateFrontierAccess(
-            modelId = "claude-fable-5-2",
-            displayName = "Anthropic Claude Fable 5.2",
+            modelId = "claude-opus-5-5",
+            displayName = "Anthropic Claude Opus 5.5",
             provider = HostingProvider.ANTHROPIC_DIRECT,
             hasKey = true,
             probeSucceeded = true,
@@ -242,15 +240,15 @@ class CarbonFusionEngineMasterTest {
         assertEquals(0.0, snap0.policy.globalSpendLimitUsd, 0.0001)
         assertEquals(0.0, snap0.policy.sessionSpendLimitUsd, 0.0001)
 
-        val claudeFable = CarbonFusionResearchRegistry.buildCommercialFrontierDescriptors()
-            .first { it.officialModelId == CarbonFusionResearchRegistry.CLAUDE_FABLE_5_2_MODEL_ID }
+        val claudeOpus = CarbonFusionResearchRegistry.buildCommercialFrontierDescriptors()
+            .first { it.officialModelId == CarbonFusionResearchRegistry.CLAUDE_OPUS_5_5_MODEL_ID }
         val freeModel = ModelRegistry().getAllModels().first()
 
         // Free model approved at $0.00
         assertEquals(CostAuthorizationDecision.ApprovedZeroCost, gov.authorizeCall(freeModel, "Hello"))
 
         // Commercial model blocked by default
-        assertTrue(gov.authorizeCall(claudeFable, "Hello") is CostAuthorizationDecision.RequiresPaidOptIn)
+        assertTrue(gov.authorizeCall(claudeOpus, "Hello") is CostAuthorizationDecision.RequiresPaidOptIn)
 
         // Opt-in true without owner approval -> RequiresOwnerApproval
         gov.configurePolicy(
@@ -260,7 +258,7 @@ class CarbonFusionEngineMasterTest {
             sessionSpendLimitUsd = 2.0,
             perRequestLimitUsd = 1.0
         )
-        assertTrue(gov.authorizeCall(claudeFable, "Hello") is CostAuthorizationDecision.RequiresOwnerApproval)
+        assertTrue(gov.authorizeCall(claudeOpus, "Hello") is CostAuthorizationDecision.RequiresOwnerApproval)
 
         // Per-request cap breach
         gov.configurePolicy(
@@ -270,7 +268,7 @@ class CarbonFusionEngineMasterTest {
             sessionSpendLimitUsd = 2.0,
             perRequestLimitUsd = 0.01
         )
-        assertTrue(gov.authorizeCall(claudeFable, "Hello", expectedOutputTokens = 2_048) is CostAuthorizationDecision.BudgetExceeded)
+        assertTrue(gov.authorizeCall(claudeOpus, "Hello", expectedOutputTokens = 2_048) is CostAuthorizationDecision.BudgetExceeded)
 
         // Per-model cap breach
         gov.configurePolicy(
@@ -279,9 +277,9 @@ class CarbonFusionEngineMasterTest {
             globalSpendLimitUsd = 5.0,
             sessionSpendLimitUsd = 2.0,
             perRequestLimitUsd = 1.0,
-            perModelLimitsUsd = mapOf(CarbonFusionResearchRegistry.CLAUDE_FABLE_5_2_MODEL_ID to 0.01)
+            perModelLimitsUsd = mapOf(CarbonFusionResearchRegistry.CLAUDE_OPUS_5_5_MODEL_ID to 0.01)
         )
-        assertTrue(gov.authorizeCall(claudeFable, "Hello", expectedOutputTokens = 2_048) is CostAuthorizationDecision.BudgetExceeded)
+        assertTrue(gov.authorizeCall(claudeOpus, "Hello", expectedOutputTokens = 2_048) is CostAuthorizationDecision.BudgetExceeded)
 
         // Approve healthy budget and record usage
         gov.configurePolicy(
@@ -292,20 +290,19 @@ class CarbonFusionEngineMasterTest {
             perRequestLimitUsd = 0.50,
             perModelLimitsUsd = emptyMap()
         )
-        assertTrue(gov.authorizeCall(claudeFable, "Hello", expectedOutputTokens = 1_000) is CostAuthorizationDecision.ApprovedPaidBudget)
+        assertTrue(gov.authorizeCall(claudeOpus, "Hello", expectedOutputTokens = 1_000) is CostAuthorizationDecision.ApprovedPaidBudget)
 
-        // Simulate 1M tokens -> $8 + $40 would cost $48 -> exceeds $0.10 and locks out
+        // Record usage: 10,000/1M * $4 ($0.04) + 4,000/1M * $20 ($0.08) = $0.12 -> exceeds $0.10 and locks out
         val entry = gov.recordUsage(
-            model = claudeFable,
+            model = claudeOpus,
             promptText = "prompt",
             outputText = "output",
-            reportedPromptTokens = 5_000,
-            reportedCompletionTokens = 2_000
+            reportedPromptTokens = 10_000,
+            reportedCompletionTokens = 4_000
         )
-        // Cost = 5000/1M * $8 ($0.04) + 2000/1M * $40 ($0.08) = $0.12
         assertEquals(0.12, entry.costUsd, 0.0001)
         assertTrue(gov.snapshot.value.isBudgetLockedOut)
-        assertTrue(gov.authorizeCall(claudeFable, "Another call") is CostAuthorizationDecision.BudgetExceeded)
+        assertTrue(gov.authorizeCall(claudeOpus, "Another call") is CostAuthorizationDecision.BudgetExceeded)
 
         gov.resetSessionSpend()
         assertEquals(0.0, gov.snapshot.value.sessionSpentUsd, 0.0001)
@@ -360,27 +357,27 @@ class CarbonFusionEngineMasterTest {
     @Test
     fun `anthropic claude adapter sends adaptive headers omits sampling parses SSE usage probes models and cancels`() = runBlocking<Unit> {
         // 1) Probe success
-        server.enqueue(MockResponse().setResponseCode(200).setBody("{\"id\":\"claude-fable-5-2\"}"))
+        server.enqueue(MockResponse().setResponseCode(200).setBody("{\"id\":\"claude-opus-5-5\"}"))
         val adapter = AnthropicClaudeAdapter(
             apiKeyProvider = { "sk-ant-test-key-999999" },
             baseUrl = server.url("/").toString()
         )
-        val probe = adapter.probeModelAccess("claude-fable-5-2")
+        val probe = adapter.probeModelAccess("claude-opus-5-5")
         assertTrue(probe.success)
         assertEquals(200, probe.httpCode)
         val probeReq = server.takeRequest()
-        assertEquals("/models/claude-fable-5-2", probeReq.path)
+        assertEquals("/models/claude-opus-5-5", probeReq.path)
         assertEquals("sk-ant-test-key-999999", probeReq.getHeader("x-api-key"))
         assertEquals("2023-06-01", probeReq.getHeader("anthropic-version"))
 
         // 2) Streaming SSE with adaptive thinking + effort + usage capture
         val sseBody = buildString {
             append("event: message_start\n")
-            append("data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-fable-5-2\",\"usage\":{\"input_tokens\":120}}}\n\n")
+            append("data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":120}}}\n\n")
             append("event: content_block_delta\n")
             append("data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Internal\"}}\n\n")
             append("event: content_block_delta\n")
-            append("data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Verified Fable \"}}\n\n")
+            append("data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Verified Opus \"}}\n\n")
             append("event: content_block_delta\n")
             append("data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Output.\"}}\n\n")
             append("event: message_delta\n")
@@ -395,11 +392,11 @@ class CarbonFusionEngineMasterTest {
                 .setBody(sseBody)
         )
 
-        val fableMeta = CarbonFusionResearchRegistry.buildCommercialFrontierDescriptors()
-            .first { it.officialModelId == CarbonFusionResearchRegistry.CLAUDE_FABLE_5_2_MODEL_ID }
+        val opusMeta = CarbonFusionResearchRegistry.buildCommercialFrontierDescriptors()
+            .first { it.officialModelId == CarbonFusionResearchRegistry.CLAUDE_OPUS_5_5_MODEL_ID }
         val events = adapter.streamChat(
             ProviderRequest(
-                model = fableMeta,
+                model = opusMeta,
                 prompt = "Explain adaptive thinking",
                 thinkingMode = ThinkingMode.CRITICAL,
                 powerStop = PowerStop.ULTIMATE_MAX_POWER
@@ -410,7 +407,7 @@ class CarbonFusionEngineMasterTest {
         assertEquals("/messages", msgReq.path)
         assertEquals("sk-ant-test-key-999999", msgReq.getHeader("x-api-key"))
         val sentJson = JSONObject(msgReq.body.readUtf8())
-        assertEquals("claude-fable-5-2", sentJson.getString("model"))
+        assertEquals("claude-opus-5-5", sentJson.getString("model"))
         assertEquals("adaptive", sentJson.getJSONObject("thinking").getString("type"))
         assertTrue(sentJson.getJSONObject("output_config").has("effort"))
         assertFalse(sentJson.has("temperature"))
@@ -418,13 +415,13 @@ class CarbonFusionEngineMasterTest {
         assertFalse(sentJson.has("top_k"))
 
         val completed = events.filterIsInstance<ProviderStreamEvent.Completed>().single().result
-        assertEquals("Verified Fable Output.", completed.text)
+        assertEquals("Verified Opus Output.", completed.text)
         assertEquals(120, completed.promptTokens)
         assertEquals(45, completed.completionTokens)
 
         // 3) 403 error mapping
         server.enqueue(MockResponse().setResponseCode(403).setBody("{\"error\":{\"message\":\"Model access restricted\"}}"))
-        val errProbe = adapter.probeModelAccess("claude-fable-5-2")
+        val errProbe = adapter.probeModelAccess("claude-opus-5-5")
         assertFalse(errProbe.success)
         assertEquals(403, errProbe.httpCode)
         server.takeRequest()
@@ -440,7 +437,7 @@ class CarbonFusionEngineMasterTest {
         var cancelledCaught = false
         val job = launch {
             try {
-                adapter.streamChat(ProviderRequest(model = fableMeta, prompt = "Cancel me")).collect { }
+                adapter.streamChat(ProviderRequest(model = opusMeta, prompt = "Cancel me")).collect { }
             } catch (_: CancellationException) {
                 cancelledCaught = true
             }
@@ -645,18 +642,17 @@ class CarbonFusionEngineMasterTest {
         ).assertIsDisplayed()
         composeRule.onNodeWithTag("carbon_fusion_status_badge", useUnmergedTree = true).assertIsDisplayed()
 
-        // Scroll to Frontier Research Models (all 5 models)
-        composeRule.onNodeWithTag("model_option_google_gemini_4_carbon").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithTag("model_option_anthropic_claude_fable_5_2").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithTag("model_option_openai_gpt_6_3_astra").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithTag("model_option_google_gemini_4_neon").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithTag("model_option_anthropic_claude_opus_5_5").performScrollTo().assertIsDisplayed()
+        // Unconfigured Frontier Research Models are hidden from main picker by default
+        composeRule.onNodeWithTag("model_option_google_gemini_4_carbon").assertDoesNotExist()
+        composeRule.onNodeWithTag("model_option_openai_gpt_6_3_astra").assertDoesNotExist()
+        composeRule.onNodeWithTag("model_option_google_gemini_4_neon").assertDoesNotExist()
+        composeRule.onNodeWithTag("model_option_anthropic_claude_opus_5_5").assertDoesNotExist()
         composeRule.onNodeWithText("Paid API Only", substring = true).assertDoesNotExist()
         composeRule.onNodeWithText("· Paid", substring = true).assertDoesNotExist()
     }
 
     @Test
-    fun `settings UI configures paid opt-in budget caps and displays 5-stage access matrix for all 5 frontier models`() {
+    fun `settings UI hides paid frontier clutter preserves cost governance API and displays cleaned sections`() {
         val prefs = context.getSharedPreferences("cf_settings_secrets", Context.MODE_PRIVATE).apply {
             edit().clear().commit()
         }
@@ -664,6 +660,15 @@ class CarbonFusionEngineMasterTest {
             edit().clear().commit()
         }
         val gov = CostGovernanceManager(govPrefs)
+        gov.configurePolicy(
+            paidApiExecutionEnabled = true,
+            globalSpendLimitUsd = 5.0,
+            sessionSpendLimitUsd = 5.0,
+            perRequestLimitUsd = 1.0
+        )
+        assertTrue(gov.snapshot.value.policy.paidApiExecutionEnabled)
+        assertEquals(5.0, gov.snapshot.value.policy.sessionSpendLimitUsd, 0.01)
+
         val credentialStore = SecureCredentialStore(prefs, PlainCipher())
         val registry = ModelRegistry()
         val quota = QuotaManager()
@@ -688,29 +693,12 @@ class CarbonFusionEngineMasterTest {
         }
         composeRule.waitForIdle()
 
-        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("paid_api_opt_in_switch"))
-        composeRule.onNodeWithTag("paid_api_opt_in_switch").performClick()
-        composeRule.waitForIdle()
-        assertTrue(gov.snapshot.value.policy.paidApiExecutionEnabled)
-
-        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("budget_cap_5"))
-        composeRule.onNodeWithTag("budget_cap_5").performClick()
-        composeRule.waitForIdle()
-        assertEquals(5.0, gov.snapshot.value.policy.sessionSpendLimitUsd, 0.01)
-
-        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("model_access_card_gemini-4-carbon"))
-        composeRule.onNodeWithTag("model_access_card_gemini-4-carbon").assertIsDisplayed()
-        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("model_access_card_claude-fable-5-2"))
-        composeRule.onNodeWithTag("model_access_card_claude-fable-5-2").assertIsDisplayed()
-        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("model_access_card_gpt-6.3-astra"))
-        composeRule.onNodeWithTag("model_access_card_gpt-6.3-astra").assertIsDisplayed()
-        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("model_access_card_gemini-4-neon"))
-        composeRule.onNodeWithTag("model_access_card_gemini-4-neon").assertIsDisplayed()
-        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("model_access_card_claude-opus-5-5"))
-        composeRule.onNodeWithTag("model_access_card_claude-opus-5-5").assertIsDisplayed()
-        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("artificial_analysis_snapshot_card"))
-        composeRule.onNodeWithTag("artificial_analysis_snapshot_card").assertIsDisplayed()
-
+        composeRule.onNodeWithText("Refresh Free Models").assertIsDisplayed()
+        composeRule.onNodeWithText("1. AI Provider Connections ($0.00 Free-Only)").assertIsDisplayed()
+        composeRule.onNodeWithTag("paid_api_opt_in_switch").assertDoesNotExist()
+        composeRule.onNodeWithTag("model_access_card_gemini-4-carbon").assertDoesNotExist()
+        composeRule.onNodeWithTag("artificial_analysis_snapshot_card").assertDoesNotExist()
+        composeRule.onNodeWithTag("run_benchmarks_button").assertDoesNotExist()
         composeRule.onNodeWithText("Paid API Only", substring = true).assertDoesNotExist()
         composeRule.onNodeWithText("· Paid", substring = true).assertDoesNotExist()
     }

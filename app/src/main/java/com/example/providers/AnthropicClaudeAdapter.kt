@@ -2,7 +2,7 @@ package com.example.providers
 
 import android.graphics.Bitmap
 import android.util.Base64
-import com.example.fusion.Fable52EffortMapper
+import com.example.fusion.AdaptiveEffortMapper
 import com.example.models.HostingProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -25,8 +25,8 @@ import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
 
 /**
- * Production Anthropic Messages API (/v1/messages) adapter supporting Claude Fable 5.2
- * and Claude Opus 5.5 over official commercial API credentials.
+ * Production Anthropic Messages API (/v1/messages) adapter supporting Claude Opus 5.5
+ * over official commercial API credentials.
  *
  * Enforces Anthropic adaptive thinking constraints:
  * - Authenticates strictly via `x-api-key` + `anthropic-version: 2023-06-01` headers.
@@ -177,7 +177,7 @@ class AnthropicClaudeAdapter(
             )
         }
         val start = System.currentTimeMillis()
-        val effort = Fable52EffortMapper.mapPowerStop(request.powerStop, request.thinkingMode)
+        val effort = AdaptiveEffortMapper.mapPowerStop(request.powerStop, request.thinkingMode)
         val appliedCfg = "Anthropic adaptive thinking (effort=$effort)"
         val payload = buildMessagesPayload(request = request, stream = true, effort = effort)
 
@@ -239,11 +239,19 @@ class AnthropicClaudeAdapter(
                             }
                             "content_block_delta" -> {
                                 val deltaObj = eventJson.optJSONObject("delta") ?: continue
-                                if (deltaObj.optString("type") == "text_delta") {
-                                    val deltaText = deltaObj.optString("text", "")
-                                    if (deltaText.isNotEmpty()) {
-                                        textBuffer.append(deltaText)
-                                        emit(ProviderStreamEvent.TextDelta(deltaText))
+                                when (deltaObj.optString("type")) {
+                                    "thinking_delta" -> {
+                                        val deltaThinking = deltaObj.optString("thinking", "")
+                                        if (deltaThinking.isNotEmpty()) {
+                                            emit(ProviderStreamEvent.ThinkingDelta(deltaThinking))
+                                        }
+                                    }
+                                    "text_delta" -> {
+                                        val deltaText = deltaObj.optString("text", "")
+                                        if (deltaText.isNotEmpty()) {
+                                            textBuffer.append(deltaText)
+                                            emit(ProviderStreamEvent.TextDelta(deltaText))
+                                        }
                                     }
                                 }
                             }
@@ -296,7 +304,8 @@ class AnthropicClaudeAdapter(
                             quotaNote = quotaNote,
                             latencyMs = System.currentTimeMillis() - start,
                             appliedReasoningConfig = appliedCfg,
-                            serverReturnedModelId = returnedModelId ?: request.model.officialModelId
+                            serverReturnedModelId = returnedModelId ?: request.model.officialModelId,
+                            rawServerModelId = returnedModelId
                         )
                     )
                 )
@@ -336,7 +345,7 @@ class AnthropicClaudeAdapter(
                 )
             }
             val start = System.currentTimeMillis()
-            val effort = Fable52EffortMapper.mapPowerStop(request.powerStop, request.thinkingMode)
+            val effort = AdaptiveEffortMapper.mapPowerStop(request.powerStop, request.thinkingMode)
             val appliedCfg = "Anthropic adaptive thinking (effort=$effort)"
             val payload = buildMessagesPayload(request = request, stream = false, effort = effort)
 
@@ -371,7 +380,8 @@ class AnthropicClaudeAdapter(
                         quotaNote = quotaNote,
                         latencyMs = System.currentTimeMillis() - start,
                         appliedReasoningConfig = appliedCfg,
-                        serverReturnedModelId = parsed.modelId ?: request.model.officialModelId
+                        serverReturnedModelId = parsed.modelId ?: request.model.officialModelId,
+                        rawServerModelId = parsed.modelId
                     )
                 }
             } catch (e: CancellationException) {
@@ -447,7 +457,7 @@ class AnthropicClaudeAdapter(
     fun buildMessagesPayload(
         request: ProviderRequest,
         stream: Boolean,
-        effort: String = Fable52EffortMapper.mapPowerStop(request.powerStop, request.thinkingMode),
+        effort: String = AdaptiveEffortMapper.mapPowerStop(request.powerStop, request.thinkingMode),
         tools: List<JSONObject> = emptyList()
     ): JSONObject {
         val normalizedEffort = effort.lowercase().takeIf {

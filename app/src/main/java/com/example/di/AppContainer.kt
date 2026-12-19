@@ -4,8 +4,10 @@ import android.content.Context
 import com.example.R
 import com.example.audit.APIRequestInspector
 import com.example.audit.CapabilityExecutionVerifier
+import com.example.audit.GeminiTestRunner
 import com.example.audit.ModelCapabilityManager
 import com.example.audit.ModelPowerAuditEngine
+import com.example.audit.ModelVerificationRunner
 import com.example.benchmark.ModelBenchmarkEngine
 import com.example.benchmark.ModelPerformanceEvaluator
 import com.example.database.SuperMixedDatabase
@@ -15,6 +17,7 @@ import com.example.fusion.ContextManagementEngine
 import com.example.fusion.CostGovernanceManager
 import com.example.fusion.ToolExecutionEngine
 import com.example.models.HostingProvider
+import com.example.orchestration.BackgroundGenerationRegistry
 import com.example.orchestration.EnsembleCoordinator
 import com.example.orchestration.IntelligentRouter
 import com.example.orchestration.ModelRegistry
@@ -58,6 +61,11 @@ import kotlinx.coroutines.launch
 class AppContainer(context: Context) {
     private val appContext = context.applicationContext
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    val applicationScope: CoroutineScope
+        get() = ioScope
+    val backgroundGenerationRegistry: BackgroundGenerationRegistry by lazy {
+        BackgroundGenerationRegistry()
+    }
 
     val database: SuperMixedDatabase by lazy { SuperMixedDatabase.getInstance(appContext) }
     val preferencesRepository: AppPreferencesRepository by lazy {
@@ -145,10 +153,6 @@ class AppContainer(context: Context) {
             HostingProvider.CEREBRAS to OpenAiCompatibleAdapter(
                 hostingProvider = HostingProvider.CEREBRAS,
                 apiKeyProvider = { credentialStore.getApiKey(HostingProvider.CEREBRAS) }
-            ),
-            HostingProvider.GITHUB_MODELS to OpenAiCompatibleAdapter(
-                hostingProvider = HostingProvider.GITHUB_MODELS,
-                apiKeyProvider = { credentialStore.getApiKey(HostingProvider.GITHUB_MODELS) }
             ),
             HostingProvider.OPENAI_DIRECT to OpenAiResponsesAdapter(
                 apiKeyProvider = { credentialStore.getApiKey(HostingProvider.OPENAI_DIRECT) }
@@ -263,6 +267,23 @@ class AppContainer(context: Context) {
         )
     }
 
+    val geminiTestRunner: GeminiTestRunner by lazy {
+        GeminiTestRunner(
+            dao = database.geminiTestReportDao(),
+            credentialStore = credentialStore,
+            modelRegistry = modelRegistry,
+            providerManager = providerManager
+        )
+    }
+
+    val modelVerificationRunner: ModelVerificationRunner by lazy {
+        ModelVerificationRunner(
+            modelRegistry = modelRegistry,
+            providerManager = providerManager,
+            prefs = appContext.getSharedPreferences(ModelVerificationRunner.PREFS_NAME, Context.MODE_PRIVATE)
+        )
+    }
+
     init {
         providerManager.refreshConfigurationStates()
         QuotaRecoveryRuntimeBridge.providerManager = providerManager
@@ -282,6 +303,17 @@ class AppContainer(context: Context) {
                     avgLatencyMs = row.avgLatencyMs.toLong(),
                     totalTokens = row.totalTokens
                 )
+            }
+        }
+    }
+
+    companion object {
+        @Volatile
+        private var instance: AppContainer? = null
+
+        fun getInstance(context: Context): AppContainer {
+            return instance ?: synchronized(this) {
+                instance ?: AppContainer(context.applicationContext).also { instance = it }
             }
         }
     }

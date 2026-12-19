@@ -97,3 +97,25 @@ data class ProjectVersionEntity(
     val previewHtml: String? = null,
     val createdAtEpochMs: Long
 )
+
+@Entity(
+    tableName = "gemini_test_reports",
+    indices = [Index(value = ["conversationId", "createdAtEpochMs"])]
+)
+data class GeminiTestReportEntity(
+    @PrimaryKey val id: String,
+    val conversationId: String,
+    val projectTitle: String,
+    val createdAtEpochMs: Long,
+    val overallPassed: Boolean,
+    val staticIssuesCount: Int,
+    val runtimeErrorsCount: Int,
+    val averageFps: Double,
+    val minFps: Double,
+    val maxFps: Double,
+    val reportMarkdown: String,
+    val zipBundlePath: String? = null,
+    val videoPath: String? = null,
+    val videoStatusNote: String,
+    val liveLinkUrl: String? = null
+)

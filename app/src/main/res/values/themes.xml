@@ -1,8 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.SuperMixedMultiModel" parent="android:Theme.DeviceDefault.NoActionBar">
-        <item name="android:windowBackground">#080E1A</item>
+        <item name="android:windowBackground">#070D14</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowSplashScreenBackground">#070D14</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/splash_transparent_icon</item>
     </style>
 </resources>

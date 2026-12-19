@@ -47,7 +47,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36], qualifiers = "w411dp-h891dp")
+@Config(sdk = [33], qualifiers = "w411dp-h891dp")
 class PreviewAuthAndProvidersTest {
 
     @get:Rule
@@ -163,7 +163,7 @@ class PreviewAuthAndProvidersTest {
         assertEquals("https://integrate.api.nvidia.com/v1/", HostingProvider.NVIDIA_NIM.defaultBaseUrl)
         val nimModels = registry.getModelsByProvider(HostingProvider.NVIDIA_NIM)
         assertTrue(nimModels.any { it.officialModelId == "moonshotai/kimi-k3.1-pro" })
-        assertTrue(nimModels.any { it.officialModelId == "Qwen4-35B-A3B" })
+        assertTrue(nimModels.any { it.officialModelId == "qwen/qwen4-35b-a3b" })
         val kimiModel = registry.getModelById("nvidia_nim_kimi_k3_1_pro")
         assertNotNull(kimiModel)
 

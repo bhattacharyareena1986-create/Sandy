@@ -4,6 +4,7 @@ import androidx.room.Dao
 import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
+import androidx.room.Transaction
 import androidx.room.Update
 import kotlinx.coroutines.flow.Flow
 
@@ -45,6 +46,21 @@ interface ConversationDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertMessage(message: MessageEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertMessages(messages: List<MessageEntity>)
+
+    @Transaction
+    suspend fun restoreConversationSnapshot(
+        conversation: ConversationEntity,
+        messages: List<MessageEntity>
+    ) {
+        insertConversation(conversation)
+        updateConversation(conversation)
+        if (messages.isNotEmpty()) {
+            insertMessages(messages)
+        }
+    }
 
     @Query("DELETE FROM messages WHERE id = :messageId")
     suspend fun deleteMessageById(messageId: String)
@@ -131,4 +147,23 @@ interface ProjectVersionDao {
 
     @Query("DELETE FROM project_versions WHERE conversationId = :conversationId")
     suspend fun deleteVersionsForConversation(conversationId: String)
+}
+
+@Dao
+interface GeminiTestReportDao {
+
+    @Query("SELECT * FROM gemini_test_reports ORDER BY createdAtEpochMs DESC")
+    fun observeAllReports(): Flow<List<GeminiTestReportEntity>>
+
+    @Query("SELECT * FROM gemini_test_reports WHERE conversationId = :conversationId ORDER BY createdAtEpochMs DESC")
+    fun observeReportsForConversation(conversationId: String): Flow<List<GeminiTestReportEntity>>
+
+    @Query("SELECT * FROM gemini_test_reports WHERE id = :reportId LIMIT 1")
+    suspend fun getReportById(reportId: String): GeminiTestReportEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertReport(report: GeminiTestReportEntity)
+
+    @Query("DELETE FROM gemini_test_reports WHERE id = :reportId")
+    suspend fun deleteReportById(reportId: String)
 }

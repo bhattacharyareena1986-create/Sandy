@@ -3,6 +3,7 @@ package com.example.providers
 import com.example.models.HostingProvider
 import com.example.thinking.NativeThinkingAdapter
 import com.example.thinking.ProviderReasoningConfiguration
+import com.example.thinking.RequestParameterSanitizer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -151,6 +152,7 @@ class OpenAiCompatibleAdapter(
 
                 val contentType = response.header("Content-Type").orEmpty().lowercase()
                 val textBuffer = StringBuilder()
+                val reasoningBuffer = StringBuilder()
                 var promptTokens: Int? = null
                 var completionTokens: Int? = null
                 var returnedModelId: String? = null
@@ -178,10 +180,16 @@ class OpenAiCompatibleAdapter(
                         if (choices.length() == 0) continue
                         val firstChoice = choices.optJSONObject(0) ?: continue
                         val deltaObj = firstChoice.optJSONObject("delta")
-                        val deltaText = deltaObj?.optString("content", "").orEmpty()
-                        if (deltaText.isNotEmpty()) {
-                            textBuffer.append(deltaText)
-                            emit(ProviderStreamEvent.TextDelta(deltaText))
+                        val contentDelta = deltaObj?.optString("content", "").orEmpty()
+                        val reasoningDelta = deltaObj?.optString("reasoning_content", "").orEmpty()
+                            .ifBlank { deltaObj?.optString("reasoning", "").orEmpty() }
+                        if (reasoningDelta.isNotEmpty()) {
+                            reasoningBuffer.append(reasoningDelta)
+                            emit(ProviderStreamEvent.ThinkingDelta(reasoningDelta))
+                        }
+                        if (contentDelta.isNotEmpty()) {
+                            textBuffer.append(contentDelta)
+                            emit(ProviderStreamEvent.TextDelta(contentDelta))
                         }
                     }
                 } else {
@@ -191,6 +199,10 @@ class OpenAiCompatibleAdapter(
                     promptTokens = parsed.promptTokens
                     completionTokens = parsed.completionTokens
                     returnedModelId = parsed.modelId
+                    if (parsed.reasoningText.isNotEmpty()) {
+                        reasoningBuffer.append(parsed.reasoningText)
+                        emit(ProviderStreamEvent.ThinkingDelta(parsed.reasoningText))
+                    }
                     if (parsed.text.isNotEmpty()) {
                         textBuffer.append(parsed.text)
                         emit(ProviderStreamEvent.TextDelta(parsed.text))
@@ -199,10 +211,17 @@ class OpenAiCompatibleAdapter(
 
                 val finalText = textBuffer.toString()
                 if (finalText.isBlank()) {
+                    if (reasoningBuffer.isNotBlank()) {
+                        throw ProviderException(
+                            httpCode = 200,
+                            isTransient = true,
+                            message = "REASONING_TRUNCATED: ${hostingProvider.displayName} returned reasoning tokens without final content."
+                        )
+                    }
                     throw ProviderException(
-                        httpCode = 500,
+                        httpCode = 200,
                         isTransient = true,
-                        message = "${hostingProvider.displayName} completed without generating text."
+                        message = "EMPTY_RESPONSE: ${hostingProvider.displayName} completed without generating text."
                     )
                 }
 
@@ -215,7 +234,8 @@ class OpenAiCompatibleAdapter(
                             quotaNote = quotaNote,
                             latencyMs = System.currentTimeMillis() - start,
                             appliedReasoningConfig = reasoningCfg.appliedModeLabel,
-                            serverReturnedModelId = returnedModelId ?: request.model.officialModelId
+                            serverReturnedModelId = returnedModelId ?: request.model.officialModelId,
+                            rawServerModelId = returnedModelId
                         )
                     )
                 )
@@ -283,10 +303,17 @@ class OpenAiCompatibleAdapter(
                     }
                     val parsed = parseUnaryJson(bodyStr)
                     if (parsed.text.isBlank()) {
+                        if (parsed.reasoningText.isNotBlank()) {
+                            throw ProviderException(
+                                httpCode = 200,
+                                isTransient = true,
+                                message = "REASONING_TRUNCATED: ${hostingProvider.displayName} exhausted tokens in reasoning without emitting content."
+                            )
+                        }
                         throw ProviderException(
-                            httpCode = 500,
+                            httpCode = 200,
                             isTransient = true,
-                            message = "${hostingProvider.displayName} returned an empty response."
+                            message = "EMPTY_RESPONSE: ${hostingProvider.displayName} returned an empty response."
                         )
                     }
                     ProviderCompletionResult(
@@ -296,7 +323,8 @@ class OpenAiCompatibleAdapter(
                         quotaNote = quotaNote,
                         latencyMs = System.currentTimeMillis() - start,
                         appliedReasoningConfig = reasoningCfg.appliedModeLabel,
-                        serverReturnedModelId = parsed.modelId ?: request.model.officialModelId
+                        serverReturnedModelId = parsed.modelId ?: request.model.officialModelId,
+                        rawServerModelId = parsed.modelId
                     )
                 }
             } catch (e: CancellationException) {
@@ -366,8 +394,32 @@ class OpenAiCompatibleAdapter(
             }
         }
 
+    suspend fun fetchOpenRouterKeyQuota(): OpenRouterKeyQuota? = withContext(Dispatchers.IO) {
+        if (hostingProvider != HostingProvider.OPENROUTER_FREE) return@withContext null
+        val key = apiKeyProvider()?.trim().orEmpty()
+        if (key.isEmpty()) return@withContext null
+        val request = Request.Builder()
+            .url("${normalizedBaseUrl()}/key")
+            .get()
+            .header("Authorization", "Bearer $key")
+            .applyOpenRouterHeadersIfNeeded()
+            .build()
+        runCatching {
+            buildClient(10_000L).newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return@use null
+                val raw = response.body?.string().orEmpty()
+                val data = JSONObject(raw).optJSONObject("data") ?: return@use null
+                val freeObj = data.optJSONObject("free_model_daily_requests")
+                val rem = freeObj?.takeIf { it.has("remaining") }?.optInt("remaining")
+                val lim = freeObj?.takeIf { it.has("limit") }?.optInt("limit")
+                if (rem != null || lim != null) OpenRouterKeyQuota(rem, lim) else null
+            }
+        }.getOrNull()
+    }
+
     private data class ParsedUnaryResponse(
         val text: String,
+        val reasoningText: String,
         val promptTokens: Int?,
         val completionTokens: Int?,
         val modelId: String?
@@ -391,23 +443,23 @@ class OpenAiCompatibleAdapter(
         }
         messages.put(JSONObject().put("role", "user").put("content", request.prompt))
 
+        val requestedEffort = reasoningConfig?.openAiReasoningEffort
+            ?: if (reasoningConfig?.openRouterReasoningEnabled == true) "medium" else null
+        val sanitized = RequestParameterSanitizer.sanitize(
+            provider = hostingProvider,
+            officialModelId = request.model.officialModelId,
+            requestedEffort = requestedEffort,
+            isBuildMode = request.isBuildMode,
+            jsonModeOrToolsEnabled = false
+        )
+
         return JSONObject()
             .put("model", request.model.officialModelId)
             .put("messages", messages)
             .put("stream", stream)
             .put("temperature", 0.4)
             .apply {
-                val effort = reasoningConfig?.openAiReasoningEffort
-                if (!effort.isNullOrBlank()) {
-                    put("reasoning_effort", effort)
-                }
-                val groqFormat = reasoningConfig?.groqReasoningFormat
-                if (!groqFormat.isNullOrBlank()) {
-                    put("reasoning_format", groqFormat)
-                }
-                if (reasoningConfig?.openRouterReasoningEnabled == true) {
-                    put("reasoning", JSONObject().put("enabled", true))
-                }
+                RequestParameterSanitizer.applyToOpenAiPayload(this, sanitized)
             }
     }
 
@@ -415,15 +467,18 @@ class OpenAiCompatibleAdapter(
         val root = JSONObject(rawJson)
         val modelId = root.optString("model", "").takeIf { it.isNotBlank() }
         val choices = root.optJSONArray("choices") ?: JSONArray()
-        val text = if (choices.length() > 0) {
-            choices.optJSONObject(0)?.optJSONObject("message")?.optString("content", "").orEmpty()
-        } else {
-            ""
+        var contentText = ""
+        var reasoningText = ""
+        if (choices.length() > 0) {
+            val msgObj = choices.optJSONObject(0)?.optJSONObject("message")
+            contentText = msgObj?.optString("content", "").orEmpty()
+            reasoningText = msgObj?.optString("reasoning_content", "").orEmpty()
+                .ifBlank { msgObj?.optString("reasoning", "").orEmpty() }
         }
         val usage = root.optJSONObject("usage")
         val promptTokens = usage?.takeIf { it.has("prompt_tokens") }?.optInt("prompt_tokens")
         val completionTokens = usage?.takeIf { it.has("completion_tokens") }?.optInt("completion_tokens")
-        return ParsedUnaryResponse(text, promptTokens, completionTokens, modelId)
+        return ParsedUnaryResponse(contentText, reasoningText, promptTokens, completionTokens, modelId)
     }
 
     private fun extractQuotaNote(headers: okhttp3.Headers): String {

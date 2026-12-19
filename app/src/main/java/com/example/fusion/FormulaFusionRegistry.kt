@@ -70,30 +70,8 @@ object FormulaFusionRegistry {
             )
         ),
         FormulaFusionProfile(
-            formulaId = FrontierEngineId.FABLE_5_2,
-            rank = 2,
-            displayName = "Fable 5.2",
-            badgeLabel = "FORMULA + ALL APIs",
-            roleSummary = "Adaptive Interleaved Narrative, Instruction & Structured XML Execution",
-            engineSummary = "Fable 5.2 XML formula + OpenRouter Muse Ember 1.1 + NVIDIA Kimi K3.1 Pro + Groq GPT-OSS 120B + Gemini 4 Hydrogen",
-            preferredSubModelIds = listOf(
-                "openrouter_muse_ember_1_1_free",
-                "nvidia_nim_kimi_k3_1_pro",
-                "groq_openai_gpt_oss_120b",
-                "firebase_gemini_4_hydrogen"
-            ),
-            failoverModelIds = listOf(
-                "openrouter_flint_v1_1_free",
-                "openrouter_nemotron_3_ultra_free",
-                "nvidia_nim_qwen4_35b_a3b",
-                "firebase_gemini_3_8_flash",
-                "groq_openai_gpt_oss_20b",
-                "openrouter_free_auto"
-            )
-        ),
-        FormulaFusionProfile(
             formulaId = FrontierEngineId.NEON_4,
-            rank = 3,
+            rank = 2,
             displayName = "Gemini 4 Neon",
             badgeLabel = "FORMULA + ALL APIs",
             roleSummary = "Ultra-Fast Unified-Context Multimodal & High-Throughput Systems",
@@ -115,7 +93,7 @@ object FormulaFusionRegistry {
         ),
         FormulaFusionProfile(
             formulaId = FrontierEngineId.ASTRA_6_3,
-            rank = 4,
+            rank = 3,
             displayName = "GPT-6.3 Astra",
             badgeLabel = "FORMULA + ALL APIs",
             roleSummary = "Independent Judgment & Persistent Verification Loop",
@@ -136,7 +114,7 @@ object FormulaFusionRegistry {
         ),
         FormulaFusionProfile(
             formulaId = FrontierEngineId.OPUS_5_5,
-            rank = 5,
+            rank = 4,
             displayName = "Claude Opus 5.5",
             badgeLabel = "FORMULA + ALL APIs",
             roleSummary = "Architecture Refactor Lead, Injection Shield & Vision Reasoning",
@@ -158,11 +136,11 @@ object FormulaFusionRegistry {
         ),
         FormulaFusionProfile(
             formulaId = IntelligentRouter.SUPER_MIXED_ENGINE_ID,
-            rank = 6,
+            rank = 5,
             displayName = "SUPER MIXED MULTI MODEL",
             badgeLabel = "SUPER FUSION",
-            roleSummary = "Master Super-Fusion uniting Carbon 4 + Fable 5.2 + Gemini 4 Neon + Astra + Opus across ALL 4 APIs",
-            engineSummary = "Unites Carbon + Fable 5.2 + Neon + Astra + Opus across NVIDIA (Kimi K3.1 Pro) + OpenRouter (Muse Ember 1.1, GLM 5.3, Nemotron 3 Ultra) + Groq (GPT-OSS 120B) + Gemini 4 Hydrogen",
+            roleSummary = "Master Super-Fusion uniting Carbon 4 + Gemini 4 Neon + Astra + Opus across ALL 4 APIs",
+            engineSummary = "Unites Carbon + Neon + Astra + Opus across NVIDIA (Kimi K3.1 Pro) + OpenRouter (Muse Ember 1.1, GLM 5.3, Nemotron 3 Ultra) + Groq (GPT-OSS 120B) + Gemini 4 Hydrogen",
             preferredSubModelIds = listOf(
                 "nvidia_nim_kimi_k3_1_pro",
                 "openrouter_muse_ember_1_1_free",

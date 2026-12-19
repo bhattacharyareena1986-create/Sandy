@@ -33,8 +33,8 @@ enum class ThinkingMode(val displayName: String, val subtitle: String) {
 
 enum class PowerStop(val displayName: String, val subtitle: String, val sliderIndex: Int) {
     DEFAULT("DEFAULT", "Balanced token budget & speed", 0),
-    ULTIMATE_MAX_POWER("ULTIMATE MAX POWER", "Extended deep reasoning, critique & file checks", 1),
-    MAXIMUM_POWER("MAXIMUM POWER", "Work longer for better results", 2);
+    MAXIMUM_POWER("MAXIMUM POWER", "Work longer for better results", 1),
+    ULTIMATE_MAX_POWER("ULTIMATE MAX POWER", "Extended deep reasoning, critique & file checks", 2);
 
     companion object {
         fun fromSliderIndex(index: Int): PowerStop =
@@ -415,10 +415,63 @@ data class RequestAuditRecord(
     val errorSummary: String? = null
 )
 
+enum class SuperMixStage(val label: String) {
+    INITIALIZING("Initializing"),
+    PARALLEL_THINKING("Parallel Multi-Model Thinking"),
+    DEEP_SYNTHESIS("Deep Master Synthesis"),
+    EXTRACTING_PREVIEW("Extracting Code & Preview"),
+    COMPLETED("Completed"),
+    FAILED("Failed")
+}
+
+enum class FusedModelRunStatus(val label: String) {
+    ACTIVE("Active"),
+    SYNTHESIZING("Synthesizing"),
+    DONE("Done"),
+    SKIPPED("Skipped")
+}
+
+data class FusedModelParticipant(
+    val internalId: String,
+    val modelName: String,
+    val officialModelId: String,
+    val providerDisplayName: String,
+    val providerShortBadge: String,
+    val status: FusedModelRunStatus = FusedModelRunStatus.ACTIVE,
+    val latencyMs: Long? = null,
+    val detail: String? = null
+)
+
+data class SuperMixExecutionState(
+    val isRunning: Boolean = false,
+    val activeEngineName: String = "SUPER MIXED MULTI MODEL",
+    val fusedModelNames: List<String> = emptyList(),
+    val participants: List<FusedModelParticipant> = emptyList(),
+    val completedProposers: Int = 0,
+    val totalProposers: Int = 0,
+    val currentStage: SuperMixStage = SuperMixStage.INITIALIZING,
+    val progressPercent: Int = 0,
+    val elapsedMillis: Long = 0L,
+    val remainingStepsSummary: String = ""
+) {
+    val engineName: String get() = activeEngineName
+    val remainingWork: String get() = remainingStepsSummary
+    val respondedCount: Int get() = participants.count { it.status == FusedModelRunStatus.DONE }
+    val activeCount: Int get() = participants.count {
+        it.status == FusedModelRunStatus.ACTIVE ||
+            it.status == FusedModelRunStatus.SYNTHESIZING
+    }
+    val skippedCount: Int get() = participants.count { it.status == FusedModelRunStatus.SKIPPED }
+}
+
 sealed class PipelineEvent {
     data class TaskStateChanged(
         val state: TaskState,
         val detail: String? = null
+    ) : PipelineEvent()
+
+    data class SuperMixProgress(
+        val state: SuperMixExecutionState
     ) : PipelineEvent()
 
     data class ActivityLogged(
@@ -453,6 +506,8 @@ sealed class PipelineEvent {
         val retryInMs: Long,
         val message: String
     ) : PipelineEvent()
+
+    data class ThinkingChunk(val text: String) : PipelineEvent()
 
     data class TokenChunk(val text: String) : PipelineEvent()
 

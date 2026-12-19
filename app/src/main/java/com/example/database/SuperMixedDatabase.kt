@@ -13,9 +13,10 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         MessageEntity::class,
         UsageRecordEntity::class,
         DeferredTaskEntity::class,
-        ProjectVersionEntity::class
+        ProjectVersionEntity::class,
+        GeminiTestReportEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class SuperMixedDatabase : RoomDatabase() {
@@ -23,6 +24,7 @@ abstract class SuperMixedDatabase : RoomDatabase() {
     abstract fun usageDao(): UsageDao
     abstract fun deferredTaskDao(): DeferredTaskDao
     abstract fun projectVersionDao(): ProjectVersionDao
+    abstract fun geminiTestReportDao(): GeminiTestReportDao
 
     companion object {
         val MIGRATION_1_2: Migration = object : Migration(1, 2) {
@@ -87,6 +89,36 @@ abstract class SuperMixedDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_3_4: Migration = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS gemini_test_reports (
+                        id TEXT NOT NULL PRIMARY KEY,
+                        conversationId TEXT NOT NULL,
+                        projectTitle TEXT NOT NULL,
+                        createdAtEpochMs INTEGER NOT NULL,
+                        overallPassed INTEGER NOT NULL,
+                        staticIssuesCount INTEGER NOT NULL,
+                        runtimeErrorsCount INTEGER NOT NULL,
+                        averageFps REAL NOT NULL,
+                        minFps REAL NOT NULL,
+                        maxFps REAL NOT NULL,
+                        reportMarkdown TEXT NOT NULL,
+                        zipBundlePath TEXT,
+                        videoPath TEXT,
+                        videoStatusNote TEXT NOT NULL,
+                        liveLinkUrl TEXT
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_gemini_test_reports_conversationId_createdAtEpochMs " +
+                        "ON gemini_test_reports (conversationId, createdAtEpochMs)"
+                )
+            }
+        }
+
         @Volatile
         private var INSTANCE: SuperMixedDatabase? = null
 
@@ -97,7 +129,7 @@ abstract class SuperMixedDatabase : RoomDatabase() {
                     SuperMixedDatabase::class.java,
                     "super_mixed_multi_model.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                     .build()
                     .also { INSTANCE = it }
             }

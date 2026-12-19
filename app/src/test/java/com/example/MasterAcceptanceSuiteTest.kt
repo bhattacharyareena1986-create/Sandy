@@ -270,11 +270,11 @@ class MasterAcceptanceSuiteTest {
     }
 
     @Test
-    fun `registry includes cerebras and github models strictly at zero cost`() {
+    fun `registry includes cerebras and excludes retired github models strictly at zero cost`() {
         val registry = ModelRegistry()
         val all = registry.getAllModels()
         assertTrue(all.any { it.hostingProvider == HostingProvider.CEREBRAS })
-        assertTrue(all.any { it.hostingProvider == HostingProvider.GITHUB_MODELS })
+        assertFalse(all.any { it.hostingProvider == HostingProvider.GITHUB_MODELS })
         assertTrue(all.all { it.isStrictlyZeroCost && it.inputPricePer1M == 0.0 && it.outputPricePer1M == 0.0 })
         assertEquals(0.0, FreeTierGuard.MAX_ALLOWED_API_COST, 0.0)
     }

@@ -73,7 +73,7 @@ fun OwnerSettingsCard(
                     tint = MaterialTheme.colorScheme.primary
                 )
                 Text(
-                    text = "11. Owner Settings & Access Protection",
+                    text = "18. Owner Settings & Access Protection",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold
                 )

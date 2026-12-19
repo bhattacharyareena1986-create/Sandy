@@ -41,8 +41,7 @@ object ReasoningCapabilityRegistry {
 
     private val GROQ_REASONING_MODELS = setOf(
         "openai/gpt-oss-120b",
-        "openai/gpt-oss-20b",
-        "qwen/qwen3.8-27b"
+        "openai/gpt-oss-20b"
     )
 
     private val OPENAI_REASONING_EFFORT_MODELS = setOf(
@@ -52,7 +51,6 @@ object ReasoningCapabilityRegistry {
         "gemini-3.5-flash-lite",
         "openai/gpt-oss-120b",
         "openai/gpt-oss-20b",
-        "qwen/qwen3.8-27b",
         "nvidia/nemotron-3-ultra-550b-a55b:free",
         "meta/muse-ember-1.1:free",
         "z-ai/glm-5.3:free"
@@ -110,6 +108,28 @@ object NativeThinkingAdapter {
         val compoundedEffort = resolveReasoningEffort(thinkingMode, powerStop)
 
         if (model.hostingProvider == HostingProvider.FIREBASE_AI_LOGIC) {
+            val isGemma = model.officialModelId.contains("gemma", ignoreCase = true)
+            if (isGemma) {
+                val gemmaSanitized = RequestParameterSanitizer.sanitize(
+                    provider = model.hostingProvider,
+                    officialModelId = model.officialModelId,
+                    requestedEffort = if (thinkingMode == ThinkingMode.NORMAL && powerStop == PowerStop.DEFAULT) "minimal" else compoundedEffort
+                )
+                val gemmaLevel = if (gemmaSanitized.thinkingLevel == "minimal") ThinkingLevel.MINIMAL else ThinkingLevel.HIGH
+                val gemmaLabel = if (gemmaLevel == ThinkingLevel.MINIMAL) "MINIMAL" else "HIGH"
+                return ProviderReasoningConfiguration(
+                    requestedThinkingMode = thinkingMode,
+                    requestedPowerStop = powerStop,
+                    nativeThinkingSupported = true,
+                    firebaseThinkingLevel = gemmaLevel,
+                    openAiReasoningEffort = null,
+                    groqReasoningFormat = null,
+                    openRouterReasoningEnabled = false,
+                    appliedModeLabel = "Gemma4.ThinkingLevel.$gemmaLabel (${powerStop.displayName})",
+                    validationNotes = "Gemma 4 official spec allows only HIGH (on) or MINIMAL (off) -> $gemmaLabel",
+                    usesStructuredPromptVerification = thinkingMode != ThinkingMode.NORMAL || powerStop != PowerStop.DEFAULT
+                )
+            }
             val targetLevel = when (compoundedEffort) {
                 "minimal", "low" -> {
                     if (thinkingMode == ThinkingMode.NORMAL &&
@@ -170,13 +190,19 @@ object NativeThinkingAdapter {
             )
         }
 
-        val supportsEffort = ReasoningCapabilityRegistry.supportsOpenAiReasoningEffort(model)
+        val isGroq = model.hostingProvider == HostingProvider.GROQ
+        val isGroqGptOss = isGroq && model.officialModelId.contains("gpt-oss", ignoreCase = true)
+        val isGroqQwen = isGroq && model.officialModelId.contains("qwen", ignoreCase = true)
+
+        val supportsEffort = isGroqGptOss || isGroqQwen || ReasoningCapabilityRegistry.supportsOpenAiReasoningEffort(model)
         if (supportsEffort) {
-            val clampedEffort = when {
-                compoundedEffort == "xhigh" && !model.supportsXhighEffort -> "high"
-                else -> compoundedEffort
-            }
-            val groqFormat = if (ReasoningCapabilityRegistry.requiresGroqParsedFormat(model)) "parsed" else null
+            val sanitized = RequestParameterSanitizer.sanitize(
+                provider = model.hostingProvider,
+                officialModelId = model.officialModelId,
+                requestedEffort = compoundedEffort
+            )
+            val clampedEffort = sanitized.reasoningEffort ?: compoundedEffort
+            val groqFormat = sanitized.groqReasoningFormat
             val formatSuffix = groqFormat?.let { " + reasoning_format=$it" }.orEmpty()
             return ProviderReasoningConfiguration(
                 requestedThinkingMode = thinkingMode,

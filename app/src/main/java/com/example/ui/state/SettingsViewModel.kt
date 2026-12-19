@@ -5,8 +5,14 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.audit.APIRequestInspector
+import com.example.audit.GeminiQaRunState
+import com.example.audit.GeminiTestRunner
 import com.example.audit.ModelPowerAuditEngine
 import com.example.audit.ModelPowerAuditReport
+import com.example.audit.ModelVerificationEntry
+import com.example.audit.ModelVerificationRunner
+import com.example.audit.ModelVerificationSummary
+import com.example.database.GeminiTestReportEntity
 import com.example.benchmark.ModelBenchmarkEngine
 import com.example.benchmark.ModelBenchmarkSummary
 import com.example.benchmark.ModelPerformanceEvaluator
@@ -95,6 +101,14 @@ data class FreeModelDirectoryUiItem(
     val isActive: Boolean
 )
 
+data class SuperMixedProviderGroupUi(
+    val provider: HostingProvider,
+    val providerLabel: String,
+    val providerShortBadge: String,
+    val isConfigured: Boolean,
+    val activeModelNames: List<String>
+)
+
 data class SettingsUiState(
     val providers: List<ProviderUiItem> = emptyList(),
     val officialFrontierProviders: List<ProviderUiItem> = emptyList(),
@@ -123,7 +137,17 @@ data class SettingsUiState(
     val primarySources: List<ResearchProvenanceRecord> = CarbonFusionResearchRegistry.primarySources,
     val capabilityEntries: List<VerifiedCapabilityEntry> = CarbonFusionResearchRegistry.documentedCapabilities,
     val toolAuditRecords: List<ToolAuditRecord> = emptyList(),
-    val probingModelIds: Set<String> = emptySet()
+    val probingModelIds: Set<String> = emptySet(),
+    val activeFusedProviderGroups: List<SuperMixedProviderGroupUi> = emptyList(),
+    val activeFusedModelsCount: Int = 0,
+    val isRefreshingFusedModels: Boolean = false,
+    val qaState: GeminiQaRunState = GeminiQaRunState(),
+    val savedQaReports: List<GeminiTestReportEntity> = emptyList(),
+    val isVerifyingAllModels: Boolean = false,
+    val verificationProgressText: String? = null,
+    val modelVerificationSummary: ModelVerificationSummary = ModelVerificationSummary(),
+    val isGitHubTokenSaved: Boolean = false,
+    val apkBuildState: com.example.workspace.ApkBuildState = com.example.workspace.ApkBuildState()
 )
 
 class SettingsViewModel(
@@ -144,7 +168,10 @@ class SettingsViewModel(
     private val googleAuthManager: GoogleAuthManager? = null,
     private val workspaceManager: ProjectWorkspaceManager? = null,
     private val costGovernanceManager: CostGovernanceManager? = null,
-    private val toolExecutionEngine: ToolExecutionEngine? = null
+    private val toolExecutionEngine: ToolExecutionEngine? = null,
+    private val geminiTestRunner: GeminiTestRunner? = null,
+    private val modelVerificationRunner: ModelVerificationRunner? = null,
+    private val gitHubApkBuilderService: com.example.workspace.GitHubApkBuilderService = com.example.workspace.GitHubApkBuilderService()
 ) : ViewModel() {
 
     private val probeResultsByModel = mutableMapOf<String, ModelProbeResult>()
@@ -203,6 +230,31 @@ class SettingsViewModel(
                 }
             }
         }
+        geminiTestRunner?.let { runner ->
+            viewModelScope.launch {
+                runner.runState.collect { state ->
+                    _uiState.update { it.copy(qaState = state) }
+                }
+            }
+            viewModelScope.launch {
+                runner.observeAllReports().collect { reports ->
+                    _uiState.update { it.copy(savedQaReports = reports) }
+                }
+            }
+        }
+        modelVerificationRunner?.let { verifier ->
+            viewModelScope.launch {
+                verifier.summary.collect { sum ->
+                    _uiState.update { it.copy(modelVerificationSummary = sum) }
+                }
+            }
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isGitHubTokenSaved = !credentialStore.getGitHubToken().isNullOrBlank()) }
+            gitHubApkBuilderService.state.collect { st ->
+                _uiState.update { it.copy(apkBuildState = st) }
+            }
+        }
     }
 
     fun refreshAll() {
@@ -215,8 +267,7 @@ class SettingsViewModel(
             HostingProvider.OPENROUTER_FREE,
             HostingProvider.NVIDIA_NIM,
             HostingProvider.MISTRAL_DIRECT,
-            HostingProvider.CEREBRAS,
-            HostingProvider.GITHUB_MODELS
+            HostingProvider.CEREBRAS
         ).map { provider ->
             val rawKey = if (provider.requiresUserApiKey) credentialStore.getApiKey(provider) else null
             val isConf = if (provider.requiresUserApiKey) !rawKey.isNullOrBlank() else true
@@ -312,8 +363,7 @@ class SettingsViewModel(
             HostingProvider.OPENROUTER_FREE,
             HostingProvider.GROQ,
             HostingProvider.MISTRAL_DIRECT,
-            HostingProvider.CEREBRAS,
-            HostingProvider.GITHUB_MODELS
+            HostingProvider.CEREBRAS
         )
         val directoryItems = allModels
             .filter { it.isStrictlyZeroCost && !it.isRetired }
@@ -342,6 +392,51 @@ class SettingsViewModel(
                     isActive = isAvail
                 )
             }
+        val nowMs = System.currentTimeMillis()
+        val healthMap = quotaManager.healthSnapshots.value
+        val orderedFreeProviders = listOf(
+            HostingProvider.FIREBASE_AI_LOGIC,
+            HostingProvider.GROQ,
+            HostingProvider.OPENROUTER_FREE,
+            HostingProvider.NVIDIA_NIM,
+            HostingProvider.MISTRAL_DIRECT,
+            HostingProvider.CEREBRAS
+        )
+        val fusedGroups = orderedFreeProviders.map { provider ->
+            val isConf = provider in configured
+            val providerHealth = healthMap[provider]
+            val providerCooling = providerHealth != null && providerHealth.cooldownUntilEpochMs > nowMs
+            val activeModelsForProvider = if (!isConf || providerCooling) {
+                emptyList()
+            } else {
+                allModels
+                    .filter { m ->
+                        m.hostingProvider == provider &&
+                            m.isStrictlyZeroCost &&
+                            m.isPromotedStable &&
+                            !m.isRetired &&
+                            m.availabilityStatus == com.example.models.ModelAvailabilityStatus.FREE_API_AVAILABLE
+                    }
+                    .sortedByDescending { it.capabilityProfile.weightedRankingScore }
+                    .map { it.modelName }
+            }
+            SuperMixedProviderGroupUi(
+                provider = provider,
+                providerLabel = when (provider) {
+                    HostingProvider.FIREBASE_AI_LOGIC -> "Gemini"
+                    HostingProvider.GROQ -> "Groq"
+                    HostingProvider.OPENROUTER_FREE -> "OpenRouter"
+                    HostingProvider.NVIDIA_NIM -> "NVIDIA"
+                    HostingProvider.MISTRAL_DIRECT -> "Mistral"
+                    HostingProvider.CEREBRAS -> "Cerebras"
+                    else -> provider.displayName
+                },
+                providerShortBadge = providerShortBadge(provider),
+                isConfigured = isConf,
+                activeModelNames = activeModelsForProvider
+            )
+        }
+        val activeFusedTotal = fusedGroups.sumOf { it.activeModelNames.size }
         _uiState.update {
             it.copy(
                 providers = providerItems,
@@ -352,6 +447,8 @@ class SettingsViewModel(
                 topRankedModels = ranked,
                 fusionReportProfiles = fusionProfiles,
                 freeModelDirectory = directoryItems,
+                activeFusedProviderGroups = fusedGroups,
+                activeFusedModelsCount = activeFusedTotal,
                 isOwnerPasscodeConfigured = ownerAuthManager.isPasscodeConfigured(),
                 hasActiveWorkspaceFiles = hasWsFiles,
                 costGovernanceSnapshot = govSnap,
@@ -359,6 +456,18 @@ class SettingsViewModel(
             )
         }
         refreshFrontierAccessMatrices(govSnap)
+    }
+
+    fun refreshActiveFusedModels() {
+        _uiState.update { it.copy(isRefreshingFusedModels = true) }
+        refreshAll()
+        val count = _uiState.value.activeFusedModelsCount
+        _uiState.update {
+            it.copy(
+                isRefreshingFusedModels = false,
+                feedbackBanner = "Refreshed SUPER MIXED active pool: $count active \$0.00 free model(s) ready."
+            )
+        }
     }
 
     private fun refreshFrontierAccessMatrices(govSnap: CostGovernanceSnapshot) {
@@ -376,7 +485,6 @@ class SettingsViewModel(
             providerManager.getAdapter(HostingProvider.ANTHROPIC_DIRECT)?.isConfigured() == true
 
         val geminiCarbonProbe = probeResultsByModel[CarbonFusionResearchRegistry.GEMINI_4_CARBON_MODEL_ID]
-        val claudeFableProbe = probeResultsByModel[CarbonFusionResearchRegistry.CLAUDE_FABLE_5_2_MODEL_ID]
         val astraProbe = probeResultsByModel[CarbonFusionResearchRegistry.GPT_6_3_ASTRA_MODEL_ID]
         val neonProbe = probeResultsByModel[CarbonFusionResearchRegistry.GEMINI_4_NEON_MODEL_ID]
         val opusProbe = probeResultsByModel[CarbonFusionResearchRegistry.CLAUDE_OPUS_5_5_MODEL_ID]
@@ -392,17 +500,6 @@ class SettingsViewModel(
                 lastInferenceOk = geminiCarbonProbe?.success == true,
                 paidExecutionAllowed = paidAllowed,
                 detailOverride = geminiCarbonProbe?.message
-            ),
-            CarbonFusionResearchRegistry.evaluateFrontierAccess(
-                modelId = CarbonFusionResearchRegistry.CLAUDE_FABLE_5_2_MODEL_ID,
-                displayName = "Anthropic Claude Fable 5.2",
-                provider = HostingProvider.ANTHROPIC_DIRECT,
-                hasKey = hasAnthropicKey,
-                probeSucceeded = claudeFableProbe?.success,
-                probeHttpCode = claudeFableProbe?.httpCode,
-                lastInferenceOk = claudeFableProbe?.success == true,
-                paidExecutionAllowed = paidAllowed,
-                detailOverride = claudeFableProbe?.message
             ),
             CarbonFusionResearchRegistry.evaluateFrontierAccess(
                 modelId = CarbonFusionResearchRegistry.GPT_6_3_ASTRA_MODEL_ID,
@@ -730,7 +827,6 @@ class SettingsViewModel(
         HostingProvider.GROQ -> "GROQ"
         HostingProvider.MISTRAL_DIRECT -> "MISTRAL"
         HostingProvider.CEREBRAS -> "CEREBRAS"
-        HostingProvider.GITHUB_MODELS -> "GITHUB"
         else -> provider.id.uppercase()
     }
 
@@ -740,7 +836,6 @@ class SettingsViewModel(
         val provider = descriptor?.hostingProvider ?: when (canonicalModelId) {
             CarbonFusionResearchRegistry.GEMINI_4_CARBON_MODEL_ID,
             CarbonFusionResearchRegistry.GEMINI_4_NEON_MODEL_ID -> HostingProvider.GEMINI_PLATFORM_DIRECT
-            CarbonFusionResearchRegistry.CLAUDE_FABLE_5_2_MODEL_ID,
             CarbonFusionResearchRegistry.CLAUDE_OPUS_5_5_MODEL_ID -> HostingProvider.ANTHROPIC_DIRECT
             CarbonFusionResearchRegistry.GPT_6_3_ASTRA_MODEL_ID -> HostingProvider.OPENAI_DIRECT
             else -> return
@@ -981,6 +1076,196 @@ class SettingsViewModel(
         _uiState.update { it.copy(feedbackBanner = null) }
     }
 
+    fun runGeminiTest(context: Context) {
+        val runner = geminiTestRunner ?: return
+        val appContext = context.applicationContext
+        viewModelScope.launch {
+            runner.runQaPipeline(
+                context = appContext,
+                conversationId = "settings_qa",
+                projectTitle = "Super Mixed Multi Model QA Audit",
+                previewHtml = null,
+                files = emptyList()
+            )
+        }
+    }
+
+    fun downloadQaReport(context: Context, report: GeminiTestReportEntity) {
+        val runner = geminiTestRunner ?: return
+        val appContext = context.applicationContext
+        viewModelScope.launch {
+            runner.downloadReport(appContext, report)
+        }
+    }
+
+    fun downloadQaProjectZip(context: Context, report: GeminiTestReportEntity) {
+        val runner = geminiTestRunner ?: return
+        val appContext = context.applicationContext
+        viewModelScope.launch {
+            runner.downloadProjectZip(appContext, report)
+        }
+    }
+
+    fun shareQaFiles(context: Context, report: GeminiTestReportEntity) {
+        val runner = geminiTestRunner ?: return
+        val appContext = context.applicationContext
+        viewModelScope.launch {
+            runner.shareReportFiles(appContext, report)
+        }
+    }
+
+    fun copyQaLiveLink(context: Context, report: GeminiTestReportEntity) {
+        val runner = geminiTestRunner ?: return
+        val appContext = context.applicationContext
+        viewModelScope.launch {
+            runner.createOrCopyLiveLink(appContext, report, null, emptyList())
+        }
+    }
+
+    fun deleteQaReport(report: GeminiTestReportEntity) {
+        val runner = geminiTestRunner ?: return
+        viewModelScope.launch {
+            runner.deleteReport(report)
+        }
+    }
+
+    fun clearQaFeedback() {
+        geminiTestRunner?.clearActionFeedback()
+    }
+
+    fun verifyAllModels() {
+        val verifier = modelVerificationRunner ?: return
+        if (_uiState.value.isVerifyingAllModels) return
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isVerifyingAllModels = true,
+                    verificationProgressText = "Starting live verification..."
+                )
+            }
+            try {
+                val summary = verifier.runFullVerification { done, total, latest ->
+                    val statusTag = if (latest.responseReceived) "${latest.httpStatus} (${latest.latencyMillis}ms)" else latest.httpStatus
+                    _uiState.update {
+                        it.copy(verificationProgressText = "Checked $done/$total • ${latest.displayName}: $statusTag")
+                    }
+                }
+                _uiState.update {
+                    it.copy(
+                        isVerifyingAllModels = false,
+                        verificationProgressText = null,
+                        modelVerificationSummary = summary,
+                        feedbackBanner = "Verified ${summary.total} models: ${summary.responded} responded, ${summary.noApiKey} no key, ${summary.failedOrSkipped} failed/skipped" +
+                            if (summary.mismatches > 0) ", ${summary.mismatches} model mismatch(es)!" else "."
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isVerifyingAllModels = false,
+                        verificationProgressText = null,
+                        feedbackBanner = "Model verification error: ${e.localizedMessage ?: e::class.java.simpleName}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun saveGitHubTokenForApk(token: String) {
+        val clean = token.trim()
+        if (clean.isEmpty()) return
+        credentialStore.saveGitHubToken(clean)
+        _uiState.update {
+            it.copy(
+                isGitHubTokenSaved = true,
+                feedbackBanner = "GitHub token encrypted and stored in Android Keystore."
+            )
+        }
+    }
+
+    fun clearGitHubTokenForApk() {
+        credentialStore.clearGitHubToken()
+        _uiState.update {
+            it.copy(
+                isGitHubTokenSaved = false,
+                feedbackBanner = "Cleared stored GitHub token."
+            )
+        }
+    }
+
+    fun exportPwaZip(context: android.content.Context) {
+        val ws = workspaceManager?.state?.value
+        if (ws == null) {
+            _uiState.update { it.copy(feedbackBanner = "No workspace available to export.") }
+            return
+        }
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            com.example.workspace.PwaBundleExporter.exportToDownloads(
+                context = context,
+                appTitle = ws.selectedFilePath?.substringBeforeLast('.') ?: "Super Mixed Web App",
+                previewHtml = ws.previewHtml,
+                files = ws.files
+            ).onSuccess { res ->
+                _uiState.update {
+                    it.copy(
+                        feedbackBanner = if (res.savedToDownloads) {
+                            "Saved installable PWA ZIP to Downloads/SuperMixedMultiModel/${res.savedDisplayName}."
+                        } else {
+                            "Built PWA ZIP (${res.savedDisplayName}) in app cache."
+                        }
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(feedbackBanner = err.localizedMessage ?: "PWA export failed.")
+                }
+            }
+        }
+    }
+
+    fun pushAndBuildApk(context: android.content.Context, repoSlug: String) {
+        val token = credentialStore.getGitHubToken()?.trim().orEmpty()
+        val ws = workspaceManager?.state?.value
+        if (token.isEmpty()) {
+            _uiState.update { it.copy(feedbackBanner = "Save a GitHub token first (repo + workflow scopes).") }
+            return
+        }
+        if (ws == null) {
+            _uiState.update { it.copy(feedbackBanner = "Generate an HTML web app first before building an APK.") }
+            return
+        }
+        viewModelScope.launch {
+            gitHubApkBuilderService.pushAndBuildApk(
+                context = context,
+                token = token,
+                repoSlug = repoSlug,
+                appTitle = ws.selectedFilePath?.substringBeforeLast('.') ?: "Super Mixed App",
+                previewHtml = ws.previewHtml,
+                files = ws.files
+            ).onFailure { err ->
+                _uiState.update {
+                    it.copy(feedbackBanner = err.localizedMessage ?: "Direct APK build failed.")
+                }
+            }
+        }
+    }
+
+    fun installBuiltApk(context: android.content.Context, apkPath: String) {
+        val apkFile = java.io.File(apkPath)
+        if (!apkFile.exists()) {
+            _uiState.update { it.copy(feedbackBanner = "APK file not found on device.") }
+            return
+        }
+        runCatching {
+            val intent = com.example.workspace.GitHubApkBuilderService.createInstallApkIntent(context, apkFile)
+            context.startActivity(intent)
+        }.onFailure { err ->
+            _uiState.update {
+                it.copy(feedbackBanner = "Unable to launch installer: ${err.localizedMessage ?: err::class.java.simpleName}")
+            }
+        }
+    }
+
     private fun maskSecret(secret: String): String {
         if (secret.length <= 8) return "••••••••"
         return "${secret.take(4)}••••${secret.takeLast(4)}"
@@ -1004,7 +1289,9 @@ class SettingsViewModel(
         private val googleAuthManager: GoogleAuthManager? = null,
         private val workspaceManager: ProjectWorkspaceManager? = null,
         private val costGovernanceManager: CostGovernanceManager? = null,
-        private val toolExecutionEngine: ToolExecutionEngine? = null
+        private val toolExecutionEngine: ToolExecutionEngine? = null,
+        private val geminiTestRunner: GeminiTestRunner? = null,
+        private val modelVerificationRunner: ModelVerificationRunner? = null
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -1026,7 +1313,9 @@ class SettingsViewModel(
                 googleAuthManager = googleAuthManager,
                 workspaceManager = workspaceManager,
                 costGovernanceManager = costGovernanceManager,
-                toolExecutionEngine = toolExecutionEngine
+                toolExecutionEngine = toolExecutionEngine,
+                geminiTestRunner = geminiTestRunner,
+                modelVerificationRunner = modelVerificationRunner
             ) as T
         }
     }

@@ -74,3 +74,14 @@ val LightTextPrimary = Color(0xFF0F172A)
 val LightTextSecondary = Color(0xFF475569)
 val LightTextMuted = Color(0xFF64748B)
 val LightDisabled = Color(0xFF94A3B8)
+
+// Semantic Spectrum Palette for Gemini Test Control
+val SpectrumRose = Color(0xFFFF0055)
+val SpectrumAmber = Color(0xFFFF7A00)
+val SpectrumGold = Color(0xFFFFE600)
+val SpectrumMint = Color(0xFF00E676)
+val SpectrumAzure = Color(0xFF00C8FF)
+val SpectrumViolet = Color(0xFF7C4DFF)
+val SpectrumMagenta = Color(0xFFFF00D4)
+val SpectrumOnFill = Color(0xFF07101F)
+

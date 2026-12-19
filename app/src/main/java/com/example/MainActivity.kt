@@ -59,7 +59,7 @@ class MainActivity : ComponentActivity() {
             // Initialize local DI container off the blocking critical draw path; never wait on network providers.
             val appContainer by produceState<AppContainer?>(initialValue = null) {
                 value = withContext(Dispatchers.Default) {
-                    AppContainer(appContext)
+                    AppContainer.getInstance(appContext)
                 }
             }
 
@@ -184,7 +184,10 @@ fun SuperMixedAppRoot(
                 gitHubImportService = appContainer.gitHubImportService,
                 googleDriveImportService = appContainer.googleDriveImportService,
                 credentialStore = appContainer.credentialStore,
-                costGovernanceManager = appContainer.costGovernanceManager
+                costGovernanceManager = appContainer.costGovernanceManager,
+                appScope = appContainer.applicationScope,
+                generationRegistry = appContainer.backgroundGenerationRegistry,
+                geminiTestRunner = appContainer.geminiTestRunner
             )
         }
     )
@@ -210,7 +213,9 @@ fun SuperMixedAppRoot(
                 googleAuthManager = appContainer.googleAuthManager,
                 workspaceManager = appContainer.workspaceManager,
                 costGovernanceManager = appContainer.costGovernanceManager,
-                toolExecutionEngine = appContainer.toolExecutionEngine
+                toolExecutionEngine = appContainer.toolExecutionEngine,
+                geminiTestRunner = appContainer.geminiTestRunner,
+                modelVerificationRunner = appContainer.modelVerificationRunner
             )
         }
     )

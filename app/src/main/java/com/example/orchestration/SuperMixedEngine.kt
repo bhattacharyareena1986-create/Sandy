@@ -6,6 +6,10 @@ import com.example.data.models.PipelineEvent
 import com.example.data.models.PowerStop
 import com.example.data.models.TargetFramework
 import com.example.data.models.ThinkingMode
+import com.example.fusion.AdaptiveBlueprintRegistry
+import com.example.fusion.AdaptiveEffort
+import com.example.fusion.AdaptiveEffortMapper
+import com.example.fusion.AdaptivePromptParams
 import com.example.fusion.ApiKeyVaultRouter
 import com.example.fusion.Astra63Engine
 import com.example.fusion.Carbon4Blueprints
@@ -15,16 +19,14 @@ import com.example.fusion.CostAuthorizationDecision
 import com.example.fusion.CostGovernanceManager
 import com.example.fusion.EngineControlOverrides
 import com.example.fusion.EngineRuntimeStatus
-import com.example.fusion.Fable52EffortMapper
-import com.example.fusion.FableBlueprintRegistry
-import com.example.fusion.FablePromptParams
 import com.example.fusion.FormulaFusionRegistry
 import com.example.fusion.FrontierEngineCatalog
 import com.example.fusion.FrontierEngineId
 import com.example.fusion.Neon4Engine
 import com.example.fusion.Opus55Engine
-import com.example.fusion.compileFableXmlPrompt
+import com.example.fusion.compileAdaptiveXmlPrompt
 import com.example.models.RoutingPlan
+import com.example.models.TaskComplexity
 import com.example.providers.ChatTurn
 import com.example.providers.ProviderManager
 import kotlinx.coroutines.flow.Flow
@@ -206,7 +208,8 @@ class SuperMixedEngine(
                 depth = depth,
                 thinkingMode = thinkingMode,
                 powerStop = powerStop,
-                selectedModelId = selectedModelId
+                selectedModelId = selectedModelId,
+                rawPrompt = safePrompt
             )
             // Optionally enrich MULTI_PROVIDER_MOA with authorized commercial frontier collaborators ONLY when justified (Critical / Super Extreme) + owner-approved + within budget
             val highRigour = thinkingMode == ThinkingMode.CRITICAL ||
@@ -222,10 +225,14 @@ class SuperMixedEngine(
                     }
                     .take(maxFrontierCollabs)
                 if (authorizedCommercial.isNotEmpty()) {
+                    val merged = (authorizedCommercial + basePlan.collaborators)
+                        .distinctBy { it.internalId }
                     basePlan.copy(
-                        collaborators = (authorizedCommercial + basePlan.collaborators)
-                            .distinctBy { it.internalId }
-                            .take(5)
+                        collaborators = if (normalizedCompoundId == FrontierEngineId.SUPER_MIXED) {
+                            merged
+                        } else {
+                            merged.take(5)
+                        }
                     )
                 } else {
                     basePlan
@@ -253,16 +260,20 @@ class SuperMixedEngine(
             null
         }
 
-        val effectivePrompt = if (isCompound && normalizedCompoundId == FrontierEngineId.FABLE_5_2) {
-            val effort = Fable52EffortMapper.mapPowerStop(powerStop, thinkingMode).let { mapped ->
+        val effectivePrompt = if (
+            isCompound &&
+            normalizedCompoundId == FrontierEngineId.OPUS_5_5 &&
+            classification.complexity != TaskComplexity.SIMPLE
+        ) {
+            val effort = AdaptiveEffortMapper.mapPowerStop(powerStop, thinkingMode).let { mapped ->
                 if (engineOverrides.useMaxEffortCeiling && powerStop == PowerStop.MAXIMUM_POWER) {
-                    com.example.fusion.FableEffort.MAX
+                    AdaptiveEffort.MAX
                 } else {
                     mapped
                 }
             }
-            compileFableXmlPrompt(
-                FablePromptParams(
+            compileAdaptiveXmlPrompt(
+                AdaptivePromptParams(
                     userTask = safePrompt,
                     effort = effort,
                     ownershipMode = "full-owner",
@@ -287,7 +298,8 @@ class SuperMixedEngine(
                 selectedEngineLabel = engineLabel,
                 extraSystemDirective = engineDirective,
                 redactionsApplied = preparedContext.redactionsApplied,
-                engineOverrides = engineOverrides
+                engineOverrides = engineOverrides,
+                selectedModelId = selectedModelId
             )
         )
     }
@@ -309,24 +321,24 @@ class SuperMixedEngine(
             FrontierEngineId.SUPER_MIXED -> {
                 val carbonDir = Carbon4Blueprints.buildCognitiveDirective(powerStop, tier, overrides)
                 val neonDir = Neon4Engine.buildCognitiveDirective(powerStop, tier, overrides)
-                val effort = Fable52EffortMapper.mapPowerStop(powerStop, thinkingMode)
-                val fableModules = FableBlueprintRegistry.getBlueprints()
+                val effort = AdaptiveEffortMapper.mapPowerStop(powerStop, thinkingMode)
+                val adaptiveModules = AdaptiveBlueprintRegistry.getBlueprints()
                     .filterNot { it.id in overrides.disabledModuleIds }
                 buildString {
-                    appendLine("ENGINE IDENTITY: SUPER MIXED MULTI MODEL — Master Super-Fusion uniting Carbon 4 + Fable 5.2 + Gemini 4 Neon + GPT-6.3 Astra + Claude Opus 5.5 across all active APIs (effort=$effort, tier=${tier.label}).")
+                    appendLine("ENGINE IDENTITY: SUPER MIXED MULTI MODEL — Parallel Mixture-of-Agents fusing all healthy active $0.00 free-tier models across configured providers (effort=$effort, tier=${tier.label}).")
                     appendLine(carbonDir)
                     appendLine(neonDir)
-                    fableModules.forEach { mod ->
-                        appendLine("- [Fable ${mod.displayName}]: ${mod.systemDirective}")
+                    adaptiveModules.forEach { mod ->
+                        appendLine("- [${mod.displayName}]: ${mod.systemDirective}")
                     }
                 }
             }
             else -> {
-                val effort = Fable52EffortMapper.mapPowerStop(powerStop, thinkingMode)
-                val activeModules = FableBlueprintRegistry.getBlueprints()
+                val effort = AdaptiveEffortMapper.mapPowerStop(powerStop, thinkingMode)
+                val activeModules = AdaptiveBlueprintRegistry.getBlueprints()
                     .filterNot { it.id in overrides.disabledModuleIds }
                 buildString {
-                    appendLine("ENGINE IDENTITY: Fable 5.2 Adaptive Interleaved Architecture (effort=$effort, tier=${tier.label}).")
+                    appendLine("ENGINE IDENTITY: Adaptive Interleaved Compound Architecture (effort=$effort, tier=${tier.label}).")
                     activeModules.forEach { mod ->
                         appendLine("- [${mod.displayName}]: ${mod.systemDirective}")
                     }

@@ -22,7 +22,8 @@ object TaskClassifier {
     private val APP_BUILDER_KEYWORDS = listOf(
         "build an app", "build a web app", "create an app", "create a webpage", "build a website",
         "landing page", "dashboard ui", "calculator app", "todo app", "html page", "interactive ui",
-        "single-file html", "jetpack compose screen", "scaffold", "app builder", "full app"
+        "single-file html", "jetpack compose screen", "scaffold", "app builder", "full app",
+        "html5", "canvas game", "arcade", "puzzle game", "space shooter", "retro arcade", "widget"
     )
     private val DEBUG_KEYWORDS = listOf(
         "bug", "error", "exception", "stacktrace", "crash", "nullpointer",
@@ -61,6 +62,29 @@ object TaskClassifier {
         "deeply", "multi-step", "strategy", "complex"
     )
 
+    private val CASUAL_GREETINGS = setOf(
+        "hi", "hello", "hey", "hola", "namaste", "thanks", "thank you", "thx", "good morning",
+        "good afternoon", "good evening", "how are you", "who are you", "what's up", "whats up",
+        "sup", "yo", "kemon acho", "kemono acho", "bhalo achi", "dhonnobad", "hi there", "hello there"
+    )
+
+    fun isTrivialCasualGreeting(prompt: String): Boolean {
+        val clean = prompt.trim().lowercase().replace(Regex("[!?,.]"), "")
+        if (clean in CASUAL_GREETINGS) return true
+        val words = clean.split(Regex("\\s+")).filter { it.isNotBlank() }
+        if (words.size <= 4) {
+            val hasCodeOrTech = APP_BUILDER_KEYWORDS.any { it in clean } ||
+                DEBUG_KEYWORDS.any { it in clean } ||
+                PROGRAMMING_KEYWORDS.any { it in clean } ||
+                MATH_EXPRESSION_REGEX.containsMatchIn(clean) ||
+                CODE_BLOCK_OR_SYNTAX_REGEX.containsMatchIn(clean)
+            if (!hasCodeOrTech && words.any { it in CASUAL_GREETINGS || it in listOf("hi", "hello", "hey", "thanks", "help", "greet", "test") }) {
+                return true
+            }
+        }
+        return false
+    }
+
     fun classify(prompt: String, hasImageAttachment: Boolean = false): ClassificationResult {
         val trimmed = prompt.trim()
         val lower = trimmed.lowercase()
@@ -72,6 +96,17 @@ object TaskClassifier {
                 requiresVision = true,
                 detectedLanguageHint = detectLanguageHint(trimmed),
                 confidenceReason = "Image attachment detected"
+            )
+        }
+
+        if (isTrivialCasualGreeting(trimmed)) {
+            return ClassificationResult(
+                category = TaskCategory.GENERAL_CHAT,
+                complexity = TaskComplexity.SIMPLE,
+                requiresVision = false,
+                detectedLanguageHint = detectLanguageHint(trimmed),
+                confidenceReason = "Trivial greeting / casual conversational query",
+                isCasualGreeting = true
             )
         }
 

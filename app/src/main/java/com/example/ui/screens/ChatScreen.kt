@@ -55,6 +55,8 @@ import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Description
+import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.Search
@@ -87,6 +89,10 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -99,6 +105,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -122,15 +129,18 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.data.models.AttachmentImportState
 import com.example.data.models.AttachmentSource
+import com.example.data.models.FusedModelRunStatus
 import com.example.data.models.PowerStop
 import com.example.data.models.ProjectCreationType
+import com.example.data.models.SuperMixStage
 import com.example.data.models.TaskState
 import com.example.data.models.TaskStateMachine
 import com.example.data.models.ThinkingMode
+import com.example.ui.components.formatClockDuration
 import com.example.database.ConversationEntity
 import com.example.database.MessageEntity
+import com.example.fusion.AdaptiveEffortMapper
 import com.example.fusion.Astra63Engine
-import com.example.fusion.Fable52EffortMapper
 import com.example.fusion.FrontierEngineCatalog
 import com.example.fusion.FrontierEngineId
 import com.example.fusion.Neon4Engine
@@ -156,6 +166,7 @@ import com.example.ui.theme.SuperMixedMotion
 import com.example.ui.theme.rememberReducedMotion
 import com.example.ui.theme.tactilePressScale
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -169,10 +180,14 @@ fun ChatScreen(
     val conversations by viewModel.conversations.collectAsStateWithLifecycle()
     val preferences by viewModel.preferences.collectAsStateWithLifecycle()
     val workspaceState by viewModel.workspaceState.collectAsStateWithLifecycle()
+    val qaRunState by viewModel.qaRunState.collectAsStateWithLifecycle()
+    val savedQaReports by viewModel.savedQaReports.collectAsStateWithLifecycle()
 
     val context = LocalContext.current
     val tokens = SuperMixedDesign.tokens
     val reducedMotion = rememberReducedMotion()
+    val coroutineScope = rememberCoroutineScope()
+    val snackbarHostState = remember { SnackbarHostState() }
     var showHistorySheet by remember { mutableStateOf(false) }
     var showClearConfirm by remember { mutableStateOf(false) }
     var showGitHubDialog by remember { mutableStateOf(false) }
@@ -261,9 +276,29 @@ fun ChatScreen(
         }
     }
 
+    val visibleMessages = remember(messages, uiState.isGenerating, uiState.activeAssistantMessageId) {
+        if (!uiState.isGenerating) {
+            messages
+        } else {
+            messages.filterNot {
+                (uiState.activeAssistantMessageId != null && it.id == uiState.activeAssistantMessageId) ||
+                    it.terminalState == "IN_PROGRESS"
+            }
+        }
+    }
+
     val listState = rememberLazyListState()
-    LaunchedEffect(messages.size, uiState.streamingText.length) {
-        val targetIndex = messages.size + (if (uiState.isGenerating) 1 else 0) - 1
+    val hasThinkingDrawerItem = uiState.executionSteps.isNotEmpty() || uiState.isGenerating || uiState.thinkingCompletedDurationMs != null
+    LaunchedEffect(
+        visibleMessages.size,
+        uiState.isGenerating,
+        uiState.streamingText.length,
+        hasThinkingDrawerItem,
+        uiState.executionSteps.size,
+        uiState.activityEvents.size
+    ) {
+        val totalItems = visibleMessages.size + (if (hasThinkingDrawerItem) 1 else 0) + (if (uiState.isGenerating) 1 else 0)
+        val targetIndex = totalItems - 1
         if (targetIndex >= 0) {
             listState.animateScrollToItem(targetIndex)
         }
@@ -273,6 +308,7 @@ fun ChatScreen(
         modifier = modifier.fillMaxSize(),
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         containerColor = MaterialTheme.colorScheme.background,
+        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         topBar = {
             ChatTopBar(
                 hasMessages = messages.isNotEmpty(),
@@ -369,7 +405,7 @@ fun ChatScreen(
                     Row(modifier = Modifier.fillMaxSize()) {
                         ChatConversationPane(
                             uiState = uiState,
-                            messages = messages,
+                            messages = visibleMessages,
                             showRoutingBadge = preferences.showRoutingMetadataBadge,
                             isExhaustedLocked = countdownSeconds > 0L,
                             listState = listState,
@@ -412,6 +448,19 @@ fun ChatScreen(
                             onAutoFixError = viewModel::autoFixPreviewError,
                             onRollbackVersion = viewModel::rollbackWorkspaceVersion,
                             activePowerStop = uiState.powerStop,
+                            superMixState = uiState.superMixExecutionState,
+                            geminiQaState = qaRunState,
+                            savedQaReports = savedQaReports,
+                            onRunGeminiTest = { viewModel.runGeminiTest(context) },
+                            onSelectQaReport = viewModel::selectQaReport,
+                            onDeleteQaReport = viewModel::deleteQaReport,
+                            onExportQaReportAndZip = { r -> viewModel.exportQaReportAndZip(context, r) },
+                            onDownloadQaReport = { r -> viewModel.downloadQaReport(context, r) },
+                            onDownloadQaProjectZip = { r -> viewModel.downloadQaProjectZip(context, r) },
+                            onShareQaFiles = { r -> viewModel.shareQaFiles(context, r) },
+                            onExportQaGameplayVideo = { r -> viewModel.exportQaGameplayVideo(context, r) },
+                            onCopyQaLiveLink = { r -> viewModel.copyQaLiveLink(context, r) },
+                            onClearQaFeedback = viewModel::clearQaFeedback,
                             modifier = Modifier
                                 .weight(0.54f)
                                 .fillMaxHeight()
@@ -434,7 +483,7 @@ fun ChatScreen(
                                 when (activeTab) {
                                     0 -> ChatConversationPane(
                                         uiState = uiState,
-                                        messages = messages,
+                                        messages = visibleMessages,
                                         showRoutingBadge = preferences.showRoutingMetadataBadge,
                                         isExhaustedLocked = countdownSeconds > 0L,
                                         listState = listState,
@@ -475,6 +524,19 @@ fun ChatScreen(
                                         onRollbackVersion = viewModel::rollbackWorkspaceVersion,
                                         onBackToChat = { selectedMobileTab = 0 },
                                         activePowerStop = uiState.powerStop,
+                                        superMixState = uiState.superMixExecutionState,
+                                        geminiQaState = qaRunState,
+                                        savedQaReports = savedQaReports,
+                                        onRunGeminiTest = { viewModel.runGeminiTest(context) },
+                                        onSelectQaReport = viewModel::selectQaReport,
+                                        onDeleteQaReport = viewModel::deleteQaReport,
+                                        onExportQaReportAndZip = { r -> viewModel.exportQaReportAndZip(context, r) },
+                                        onDownloadQaReport = { r -> viewModel.downloadQaReport(context, r) },
+                                        onDownloadQaProjectZip = { r -> viewModel.downloadQaProjectZip(context, r) },
+                                        onShareQaFiles = { r -> viewModel.shareQaFiles(context, r) },
+                                        onExportQaGameplayVideo = { r -> viewModel.exportQaGameplayVideo(context, r) },
+                                        onCopyQaLiveLink = { r -> viewModel.copyQaLiveLink(context, r) },
+                                        onClearQaFeedback = viewModel::clearQaFeedback,
                                         modifier = Modifier.fillMaxSize()
                                     )
                                 }
@@ -784,7 +846,21 @@ fun ChatScreen(
                 viewModel.selectConversation(id)
                 showHistorySheet = false
             },
-            onDeleteConversation = viewModel::deleteConversation,
+            onDeleteConversation = { convId ->
+                coroutineScope.launch {
+                    val deleted = viewModel.deleteConversationWithUndo(convId)
+                    if (deleted != null) {
+                        val snackbarResult = snackbarHostState.showSnackbar(
+                            message = "Deleted \"${deleted.title}\"",
+                            actionLabel = "Undo",
+                            duration = SnackbarDuration.Long
+                        )
+                        if (snackbarResult == SnackbarResult.ActionPerformed) {
+                            viewModel.undoLastDeletedConversation()
+                        }
+                    }
+                }
+            },
             onDismiss = { showHistorySheet = false }
         )
     }
@@ -866,9 +942,11 @@ private fun ChatConversationPane(
                 val lastAssistantId = messages.lastOrNull { it.role == "assistant" }?.id
                 LazyColumn(
                     state = listState,
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 96.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier.fillMaxSize()
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .testTag("chat_messages_list")
                 ) {
                     itemsIndexed(
                         items = messages,
@@ -883,7 +961,7 @@ private fun ChatConversationPane(
                         )
                     }
 
-                    if (uiState.executionSteps.isNotEmpty() || uiState.isGenerating || uiState.thinkingCompletedDurationMs != null) {
+                    if (uiState.executionSteps.isNotEmpty() || uiState.isGenerating || uiState.thinkingCompletedDurationMs != null || uiState.streamingThinkingText.isNotBlank()) {
                         item(key = "thinking_drawer_item") {
                             ThinkingDrawer(
                                 isGenerating = uiState.isGenerating,
@@ -894,7 +972,8 @@ private fun ChatConversationPane(
                                 steps = uiState.executionSteps,
                                 taskState = uiState.taskState,
                                 activityEvents = uiState.activityEvents,
-                                conversationKey = uiState.activeConversationId
+                                conversationKey = uiState.activeConversationId,
+                                streamingThinkingText = uiState.streamingThinkingText
                             )
                         }
                     }
@@ -1152,6 +1231,11 @@ private fun ChatTopBar(
             }
         }
 
+        val headerFusedNames = remember(uiState.superMixExecutionState.fusedModelNames, topRankedModels) {
+            uiState.superMixExecutionState.fusedModelNames.ifEmpty {
+                topRankedModels.filter { it.isSelectable }.map { it.model.modelName }
+            }
+        }
         TopIntelligenceControlBar(
             selectedModelId = uiState.selectedModelId,
             thinkingMode = uiState.thinkingMode,
@@ -1168,6 +1252,7 @@ private fun ChatTopBar(
             carbonFusionStatus = uiState.carbonFusionStatus,
             carbonFusionStatusDetail = uiState.carbonFusionStatusDetail,
             frontierAccessMatrices = uiState.frontierAccessMatrices,
+            activeFusedModelNames = headerFusedNames,
             onOpenEngineBlueprints = onOpenEngineBlueprints
         )
         HorizontalDivider(color = tokens.colors.divider)
@@ -1185,15 +1270,15 @@ private fun EngineBlueprintsDialog(
     val tokens = SuperMixedDesign.tokens
     val normalizedId = FrontierEngineCatalog.normalizeEngineId(uiState.selectedModelId)
     val descriptor = FrontierEngineCatalog.findEngine(normalizedId)
-        ?: FrontierEngineCatalog.topFiveEngines.first()
+        ?: FrontierEngineCatalog.topFrontierEngines.first()
     val tierLabel = FrontierEngineCatalog.liveTierLabelForEngine(descriptor.id, uiState.engineRuntimeStatus)
     val effortSummary = when (descriptor.id) {
         FrontierEngineId.ASTRA_6_3 -> "Effort: ${Astra63Engine.mapEffort(uiState.powerStop, uiState.engineOverrides.useMaxEffortCeiling)}"
         FrontierEngineId.NEON_4 -> "thinking_level: ${Neon4Engine.mapThinkingLevel(uiState.powerStop)}"
         FrontierEngineId.OPUS_5_5 -> "Effort: ${Opus55Engine.mapEffort(uiState.powerStop, uiState.engineOverrides.useMaxEffortCeiling)}"
         FrontierEngineId.CARBON_4 -> "RMoA: ${com.example.fusion.Carbon4Blueprints.stageSummaryForPowerStop(uiState.powerStop)}"
-        FrontierEngineId.SUPER_MIXED -> "Super Fusion: Carbon RMoA + Fable Adaptive + Neon 1M"
-        else -> "Effort: ${Fable52EffortMapper.mapPowerStop(uiState.powerStop, uiState.thinkingMode)}"
+        FrontierEngineId.SUPER_MIXED -> "Super Fusion: Carbon RMoA + Adaptive Compound + Neon 1M"
+        else -> "Effort: ${AdaptiveEffortMapper.mapPowerStop(uiState.powerStop, uiState.thinkingMode)}"
     }
 
     AlertDialog(
@@ -1274,7 +1359,7 @@ private fun EngineBlueprintsDialog(
                     }
                 }
 
-                if (descriptor.id in setOf(FrontierEngineId.FABLE_5_2, FrontierEngineId.ASTRA_6_3, FrontierEngineId.OPUS_5_5)) {
+                if (descriptor.id in setOf(FrontierEngineId.ASTRA_6_3, FrontierEngineId.OPUS_5_5)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1470,18 +1555,28 @@ private fun EmptyChatWelcomeState(
 @Composable
 private fun StreamingAssistantBubble(uiState: ChatUiState) {
     val tokens = SuperMixedDesign.tokens
-    val resolvedModelName = remember(uiState.streamingModelLabel, uiState.selectedModelId, uiState.topRankedModels) {
-        val candidate = uiState.streamingModelLabel?.takeIf { it.isNotBlank() }
-        val frontierDescriptors = com.example.fusion.CarbonFusionResearchRegistry.buildCommercialFrontierDescriptors()
-        when {
-            candidate != null -> uiState.topRankedModels.find { it.model.internalId == candidate }?.model?.modelName
-                ?: frontierDescriptors.find { it.internalId == candidate || it.officialModelId == candidate }?.modelName
-                ?: candidate
-            FrontierEngineCatalog.isCompoundEngineId(uiState.selectedModelId) ->
-                FrontierEngineCatalog.displayLabelFor(uiState.selectedModelId)
-            else -> uiState.topRankedModels.find { it.model.internalId == uiState.selectedModelId }?.model?.modelName
-                ?: frontierDescriptors.find { it.internalId == uiState.selectedModelId }?.modelName
-                ?: uiState.selectedModelId
+    val reducedMotion = rememberReducedMotion()
+    val isCompoundSelected = FrontierEngineCatalog.isCompoundEngineId(uiState.selectedModelId)
+    val mixState = uiState.superMixExecutionState
+    val participants = remember(mixState.participants, uiState.activeFusedModels) {
+        mixState.participants.ifEmpty { uiState.activeFusedModels }
+    }
+    var fusedModelsExpanded by rememberSaveable { mutableStateOf(false) }
+
+    val resolvedModelName = remember(uiState.streamingModelLabel, uiState.selectedModelId, uiState.topRankedModels, isCompoundSelected) {
+        if (isCompoundSelected) {
+            FrontierEngineCatalog.displayLabelFor(uiState.selectedModelId)
+        } else {
+            val candidate = uiState.streamingModelLabel?.takeIf { it.isNotBlank() }
+            val frontierDescriptors = com.example.fusion.CarbonFusionResearchRegistry.buildCommercialFrontierDescriptors()
+            when {
+                candidate != null -> uiState.topRankedModels.find { it.model.internalId == candidate }?.model?.modelName
+                    ?: frontierDescriptors.find { it.internalId == candidate || it.officialModelId == candidate }?.modelName
+                    ?: candidate
+                else -> uiState.topRankedModels.find { it.model.internalId == uiState.selectedModelId }?.model?.modelName
+                    ?: frontierDescriptors.find { it.internalId == uiState.selectedModelId }?.modelName
+                    ?: uiState.selectedModelId
+            }
         }
     }
 
@@ -1489,7 +1584,7 @@ private fun StreamingAssistantBubble(uiState: ChatUiState) {
     val timerRunning = uiState.isGenerating && startedAtMs != null && TaskStateMachine.isActiveTimerRunning(uiState.taskState)
     var liveNowMs by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
     LaunchedEffect(timerRunning, startedAtMs) {
-        if (timerRunning && startedAtMs != null) {
+        if (timerRunning) {
             while (true) {
                 liveNowMs = SystemClock.elapsedRealtime()
                 delay(1_000L)
@@ -1497,24 +1592,33 @@ private fun StreamingAssistantBubble(uiState: ChatUiState) {
         }
     }
 
-    val elapsedMs = if (startedAtMs == null) {
+    val rawElapsedMs = if (startedAtMs == null) {
         0L
     } else if (TaskStateMachine.isActiveTimerRunning(uiState.taskState)) {
         (liveNowMs - startedAtMs).coerceAtLeast(0L)
     } else {
         (uiState.thinkingCompletedDurationMs ?: (liveNowMs - startedAtMs)).coerceAtLeast(0L)
     }
+    val elapsedMs = maxOf(rawElapsedMs, mixState.elapsedMillis)
+    val clockLabel = formatClockDuration(elapsedMs)
 
     val elapsedLabel = when (uiState.taskState) {
-        TaskState.QUEUED -> "Queued (${formatElapsedDuration(elapsedMs)})"
-        TaskState.WAITING_FOR_QUOTA_RESET -> "Rate Limited (${formatElapsedDuration(elapsedMs)})"
-        TaskState.WAITING_FOR_USER -> "Waiting (${formatElapsedDuration(elapsedMs)})"
-        else -> "Running for ${formatElapsedDuration(elapsedMs)}"
+        TaskState.QUEUED -> "Queued • $clockLabel"
+        TaskState.WAITING_FOR_QUOTA_RESET -> "Rate Limited • $clockLabel"
+        TaskState.WAITING_FOR_USER -> "Waiting • $clockLabel"
+        else -> clockLabel
     }
 
     val dotColor = taskStateStatusColor(uiState.taskState)
     val stateLabel = accessibleTaskStateLabel(uiState.taskState)
     val isActivelyPulsing = uiState.taskState != TaskState.QUEUED && TaskStateMachine.isActiveTimerRunning(uiState.taskState)
+    val respondedFusedCount = participants.count { it.status == FusedModelRunStatus.DONE }
+    val activeFusedCount = participants.count {
+        it.status == FusedModelRunStatus.ACTIVE ||
+            it.status == FusedModelRunStatus.SYNTHESIZING
+    }
+    val skippedFusedCount = participants.count { it.status == FusedModelRunStatus.SKIPPED }
+    val fusedChipLabel = "Healthy/Responded: $respondedFusedCount | Active: $activeFusedCount | Skipped: $skippedFusedCount"
 
     Column(
         modifier = Modifier
@@ -1577,6 +1681,128 @@ private fun StreamingAssistantBubble(uiState: ChatUiState) {
             }
         }
 
+        if ((isCompoundSelected || participants.isNotEmpty()) && participants.isNotEmpty()) {
+            Surface(
+                color = tokens.colors.elevatedBackground,
+                shape = RoundedCornerShape(tokens.radii.pill),
+                modifier = Modifier
+                    .border(1.dp, tokens.colors.border, RoundedCornerShape(tokens.radii.pill))
+                    .clip(RoundedCornerShape(tokens.radii.pill))
+                    .minimumInteractiveComponentSize()
+                    .clickable { fusedModelsExpanded = !fusedModelsExpanded }
+                    .testTag("fused_models_chip")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = fusedChipLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = tokens.colors.primaryText
+                    )
+                    Icon(
+                        imageVector = if (fusedModelsExpanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                        contentDescription = if (fusedModelsExpanded) "Hide fused models" else "Show fused models",
+                        tint = tokens.colors.secondaryText,
+                        modifier = Modifier.size(15.dp)
+                    )
+                }
+            }
+
+            AnimatedVisibility(
+                visible = fusedModelsExpanded,
+                enter = SuperMixedMotion.panelEnter(tokens.motion, reducedMotion),
+                exit = SuperMixedMotion.panelExit(tokens.motion, reducedMotion)
+            ) {
+                Surface(
+                    color = tokens.colors.secondaryBackground,
+                    shape = RoundedCornerShape(tokens.radii.md),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, tokens.colors.divider, RoundedCornerShape(tokens.radii.md))
+                        .testTag("fused_models_panel")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        participants.forEach { participant ->
+                            val statusColor = when (participant.status) {
+                                FusedModelRunStatus.ACTIVE -> tokens.colors.primaryAccent
+                                FusedModelRunStatus.SYNTHESIZING -> tokens.colors.warning
+                                FusedModelRunStatus.DONE -> tokens.colors.success
+                                FusedModelRunStatus.SKIPPED -> tokens.colors.secondaryText
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    modifier = Modifier.weight(1f),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Surface(
+                                        color = tokens.colors.elevatedBackground,
+                                        shape = RoundedCornerShape(6.dp),
+                                        modifier = Modifier.border(
+                                            1.dp,
+                                            tokens.colors.border,
+                                            RoundedCornerShape(6.dp)
+                                        )
+                                    ) {
+                                        Text(
+                                            text = participant.providerShortBadge,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = tokens.colors.primaryAccent,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                    Text(
+                                        text = participant.modelName,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = tokens.colors.primaryText,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Surface(
+                                    color = statusColor.copy(alpha = 0.14f),
+                                    shape = RoundedCornerShape(tokens.radii.pill)
+                                ) {
+                                    val statusText = if (participant.status == FusedModelRunStatus.SKIPPED && !participant.detail.isNullOrBlank()) {
+                                        "Skipped (${participant.detail})"
+                                    } else {
+                                        participant.status.label
+                                    }
+                                    Text(
+                                        text = statusText,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = statusColor,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        val stageText = buildString {
+            append(mixState.currentStage.label)
+            val detail = mixState.remainingStepsSummary.takeIf { it.isNotBlank() } ?: uiState.statusBanner
+            if (!detail.isNullOrBlank()) {
+                append(" • ")
+                append(detail)
+            }
+        }
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1587,18 +1813,39 @@ private fun StreamingAssistantBubble(uiState: ChatUiState) {
                 color = tokens.colors.primaryAccent
             )
             Text(
-                text = uiState.statusBanner ?: "Generating response...",
+                text = stageText,
                 style = MaterialTheme.typography.labelMedium,
-                color = tokens.colors.secondaryText
+                color = tokens.colors.secondaryText,
+                modifier = Modifier.weight(1f)
+            )
+            if (mixState.progressPercent > 0) {
+                Text(
+                    text = "${mixState.progressPercent}%",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = tokens.colors.primaryAccent,
+                    modifier = Modifier.testTag("streaming_progress_percent")
+                )
+            }
+        }
+        if (mixState.progressPercent > 0) {
+            LinearProgressIndicator(
+                progress = { (mixState.progressPercent / 100f).coerceIn(0f, 1f) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(tokens.radii.pill)),
+                color = tokens.colors.primaryAccent,
+                trackColor = tokens.colors.elevatedBackground
+            )
+        } else {
+            LinearProgressIndicator(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(tokens.radii.pill)),
+                color = tokens.colors.primaryAccent,
+                trackColor = tokens.colors.elevatedBackground
             )
         }
-        LinearProgressIndicator(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(tokens.radii.pill)),
-            color = tokens.colors.primaryAccent,
-            trackColor = tokens.colors.elevatedBackground
-        )
         if (uiState.streamingText.isNotBlank()) {
             MarkdownMessageContent(markdown = uiState.streamingText)
         }
@@ -1914,6 +2161,8 @@ private fun ConversationHistorySheet(
     onDeleteConversation: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
+    var pendingDeleteConv by remember { mutableStateOf<ConversationEntity?>(null) }
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         containerColor = MaterialTheme.colorScheme.surface
@@ -2027,8 +2276,10 @@ private fun ConversationHistorySheet(
                                     )
                                 }
                                 IconButton(
-                                    onClick = { onDeleteConversation(conv.id) },
-                                    modifier = Modifier.minimumInteractiveComponentSize()
+                                    onClick = { pendingDeleteConv = conv },
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("delete_history_item_${conv.id}")
                                 ) {
                                     Icon(
                                         imageVector = Icons.Outlined.DeleteOutline,
@@ -2043,6 +2294,35 @@ private fun ConversationHistorySheet(
                 }
             }
         }
+    }
+
+    pendingDeleteConv?.let { targetConv ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteConv = null },
+            title = { Text("Delete Conversation?") },
+            text = {
+                Text("Delete \"${targetConv.title}\"? You can immediately restore it using Undo from the bottom bar.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onDeleteConversation(targetConv.id)
+                        pendingDeleteConv = null
+                    },
+                    modifier = Modifier.testTag("confirm_delete_conversation_button")
+                ) {
+                    Text("Delete", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { pendingDeleteConv = null },
+                    modifier = Modifier.testTag("cancel_delete_conversation_button")
+                ) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 }
 

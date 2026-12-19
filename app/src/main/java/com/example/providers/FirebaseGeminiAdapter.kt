@@ -35,8 +35,9 @@ class FirebaseGeminiAdapter : AIProviderAdapter {
 
     override fun isConfigured(): Boolean = true
 
-    private fun defaultThinkingLevelFor(modelId: String): ThinkingLevel = when (modelId) {
-        "gemini-3.5-flash-lite" -> ThinkingLevel.MINIMAL
+    private fun defaultThinkingLevelFor(modelId: String): ThinkingLevel = when {
+        modelId.contains("gemma", ignoreCase = true) -> ThinkingLevel.MINIMAL
+        modelId == "gemini-3.5-flash-lite" -> ThinkingLevel.MINIMAL
         // gemini-4-hydrogen and gemini-3.8-flash reject MINIMAL with HTTP 400; use LOW.
         else -> ThinkingLevel.LOW
     }
@@ -52,17 +53,29 @@ class FirebaseGeminiAdapter : AIProviderAdapter {
     private fun getOrCreateModel(
         modelId: String,
         systemInstruction: String?,
-        thinkingLevel: ThinkingLevel = defaultThinkingLevelFor(modelId)
+        thinkingLevel: ThinkingLevel? = defaultThinkingLevelFor(modelId)
     ): GenerativeModel {
-        val cacheKey = "$modelId::${thinkingLevelLabel(thinkingLevel)}::${systemInstruction.orEmpty().hashCode()}"
+        val isGemma = modelId.contains("gemma", ignoreCase = true)
+        val effectiveLevel = if (isGemma) {
+            if (thinkingLevel == ThinkingLevel.MINIMAL || thinkingLevel == null) ThinkingLevel.MINIMAL else ThinkingLevel.HIGH
+        } else {
+            thinkingLevel
+        }
+        val levelLabel = effectiveLevel?.let { thinkingLevelLabel(it) } ?: "NONE"
+        val cacheKey = "$modelId::$levelLabel::${systemInstruction.orEmpty().hashCode()}"
         return modelCache.getOrPut(cacheKey) {
+            val genConfig = if (effectiveLevel != null) {
+                generationConfig {
+                    thinkingConfig = thinkingConfig {
+                        this.thinkingLevel = effectiveLevel
+                    }
+                }
+            } else {
+                generationConfig {}
+            }
             Firebase.ai.generativeModel(
                 modelName = modelId,
-                generationConfig = generationConfig {
-                    thinkingConfig = thinkingConfig {
-                        this.thinkingLevel = thinkingLevel
-                    }
-                },
+                generationConfig = genConfig,
                 systemInstruction = systemInstruction?.takeIf { it.isNotBlank() }?.let { sys ->
                     content { text(sys) }
                 }
@@ -114,8 +127,16 @@ class FirebaseGeminiAdapter : AIProviderAdapter {
             thinkingMode = request.thinkingMode,
             powerStop = request.powerStop
         )
-        val resolvedThinkingLevel = reasoningCfg.firebaseThinkingLevel
-            ?: defaultThinkingLevelFor(request.model.officialModelId)
+        val isGemma = request.model.officialModelId.contains("gemma", ignoreCase = true)
+        val resolvedThinkingLevel = if (isGemma) {
+            if (reasoningCfg.firebaseThinkingLevel == ThinkingLevel.MINIMAL || reasoningCfg.firebaseThinkingLevel == null) {
+                ThinkingLevel.MINIMAL
+            } else {
+                ThinkingLevel.HIGH
+            }
+        } else {
+            reasoningCfg.firebaseThinkingLevel ?: defaultThinkingLevelFor(request.model.officialModelId)
+        }
         try {
             val result = withTimeout(request.timeoutMs) {
                 val model = getOrCreateModel(
@@ -165,7 +186,8 @@ class FirebaseGeminiAdapter : AIProviderAdapter {
                     quotaNote = QUOTA_UNAVAILABLE_MSG,
                     latencyMs = System.currentTimeMillis() - start,
                     appliedReasoningConfig = reasoningCfg.appliedModeLabel,
-                    serverReturnedModelId = request.model.officialModelId
+                    serverReturnedModelId = request.model.officialModelId,
+                    rawServerModelId = null
                 )
             }
             emit(ProviderStreamEvent.Completed(result))
@@ -250,12 +272,16 @@ class FirebaseGeminiAdapter : AIProviderAdapter {
                 message = "Invalid request sent to Gemini (HTTP 400): $msg",
                 cause = e
             )
-            else -> ProviderException(
-                httpCode = 500,
-                isTransient = true,
-                message = msg.ifBlank { "Firebase Gemini request failed." },
-                cause = e
-            )
+            else -> {
+                val exClass = e.javaClass.simpleName
+                val clean = msg.ifBlank { "Firebase Gemini service error" }
+                ProviderException(
+                    httpCode = 500,
+                    isTransient = true,
+                    message = "Firebase Gemini ($exClass): $clean",
+                    cause = e
+                )
+            }
         }
     }
 }
