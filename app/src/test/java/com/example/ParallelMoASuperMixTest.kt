@@ -6,11 +6,14 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
@@ -423,10 +426,16 @@ class ParallelMoASuperMixTest {
         }
         composeRule.waitForIdle()
 
+        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("settings_advanced_toggle"))
+        composeRule.onNodeWithTag("settings_advanced_toggle").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("super_mixed_active_fused_card"))
         composeRule.onNodeWithTag("super_mixed_active_fused_card").assertIsDisplayed()
         composeRule.onNodeWithText("SUPER MIXED MULTI MODEL — Active Fused Models (", substring = true).assertIsDisplayed()
         composeRule.onNodeWithTag("refresh_active_free_models_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasText("1. AI Provider Connections ($0.00 Free-Only)"))
         composeRule.onNodeWithText("1. AI Provider Connections ($0.00 Free-Only)").assertIsDisplayed()
+        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("refresh_active_free_models_button"))
 
         composeRule.onNodeWithTag("refresh_active_free_models_button").performClick()
         composeRule.waitForIdle()

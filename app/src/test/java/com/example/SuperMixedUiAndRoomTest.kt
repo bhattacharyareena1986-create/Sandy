@@ -149,18 +149,23 @@ class SuperMixedUiAndRoomTest {
         }
         composeRule.waitForIdle()
 
-        // Top controls + empty heading + strictly 2 quick-start chips + 3-stop power slider
+        // Top controls + clean 'Build your ideas' heading + strictly 2 quick-start chips + compact mode dropdown
         composeRule.onNodeWithTag("model_selector_pill").assertIsDisplayed()
         composeRule.onNodeWithTag("thinking_mode_selector").assertIsDisplayed()
         composeRule.onNodeWithTag("eye_preview_button").assertIsDisplayed()
-        composeRule.onNodeWithText("What do you want to build today?").assertIsDisplayed()
+        composeRule.onNodeWithText("Build your ideas").assertIsDisplayed()
         composeRule.onNodeWithTag("starter_chip_android").assertIsDisplayed()
         composeRule.onNodeWithTag("starter_chip_game").assertIsDisplayed()
-        composeRule.onNodeWithTag("thinking_power_slider").assertIsDisplayed()
-        composeRule.onNodeWithTag("power_stop_default").assertIsDisplayed()
-        composeRule.onNodeWithTag("power_stop_ultimate_max_power").assertIsDisplayed()
-        composeRule.onNodeWithTag("power_stop_maximum_power").assertIsDisplayed()
-        composeRule.onNodeWithText("Describe what you want Super Mixed to build or solve...").assertIsDisplayed()
+        composeRule.onNodeWithTag("composer_mode_selector").assertIsDisplayed()
+        composeRule.onNodeWithText("What do you want to build today?").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("composer_mode_selector").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("composer_mode_default").assertIsDisplayed()
+        composeRule.onNodeWithTag("composer_mode_plan").assertIsDisplayed()
+        composeRule.onNodeWithTag("composer_mode_max").assertIsDisplayed()
+        composeRule.onNodeWithTag("composer_mode_default").performClick()
+        composeRule.waitForIdle()
 
         // Clicking a starter chip opens the removable [X] starter prompt card
         composeRule.onNodeWithTag("starter_chip_game").performClick()
@@ -261,7 +266,11 @@ class SuperMixedUiAndRoomTest {
         composeRule.waitForIdle()
 
         composeRule.onNodeWithTag("settings_back_button").assertIsDisplayed()
-        composeRule.onNodeWithText("1. AI Provider Connections ($0.00 Free-Only)").assertIsDisplayed()
+        composeRule.onNodeWithText("Account").assertIsDisplayed()
+        composeRule.onNodeWithText("AI Providers & API Keys", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("settings_advanced_toggle"))
+        composeRule.onNodeWithTag("settings_advanced_toggle").performClick()
+        composeRule.waitForIdle()
         composeRule.onNodeWithText("Paid API Only", substring = true).assertDoesNotExist()
         composeRule.onNodeWithText("· Paid", substring = true).assertDoesNotExist()
 

@@ -90,7 +90,7 @@ class EnsembleCoordinator(
         imageBitmap: Bitmap?,
         plan: RoutingPlan,
         languageInstruction: String?,
-        thinkingMode: ThinkingMode = ThinkingMode.CRITICAL,
+        thinkingMode: ThinkingMode = ThinkingMode.NORMAL,
         powerStop: PowerStop = PowerStop.DEFAULT,
         targetFramework: TargetFramework = TargetFramework.WEB_APP_GAME,
         workspaceFileCount: Int = 0,

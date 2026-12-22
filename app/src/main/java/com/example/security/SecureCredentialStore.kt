@@ -163,6 +163,44 @@ class SecureCredentialStore(
         }
     }
 
+    /**
+     * Seeds any non-blank, non-placeholder BuildConfig API keys into encrypted local storage
+     * on first launch, strictly preserving any custom key the user has already saved.
+     * Returns the list of provider IDs newly seeded.
+     */
+    fun seedFromBuildConfigIfEmpty(): List<String> {
+        val seeded = mutableListOf<String>()
+        val providers = listOf(
+            HostingProvider.GEMINI_PLATFORM_DIRECT,
+            HostingProvider.GROQ,
+            HostingProvider.OPENROUTER_FREE,
+            HostingProvider.NVIDIA_NIM,
+            HostingProvider.MISTRAL_DIRECT,
+            HostingProvider.CEREBRAS
+        )
+        for (provider in providers) {
+            val existingStored = prefs.getString(keyPref(provider), null)
+                ?.let { cipher.decrypt(it) }
+                ?.takeIf { it.isNotBlank() }
+            if (existingStored != null) continue
+            val buildKey = buildConfigFallbackKey(provider) ?: continue
+            saveApiKey(provider, buildKey)
+            seeded.add(provider.id)
+        }
+        val existingGeminiDirect = prefs.getString(PAID_GEMINI_KEY, null)
+            ?.let { cipher.decrypt(it) }
+            ?.takeIf { it.isNotBlank() }
+        if (existingGeminiDirect == null) {
+            buildConfigFallbackKey(HostingProvider.GEMINI_PLATFORM_DIRECT)?.let { geminiKey ->
+                savePaidGeminiKey(geminiKey)
+                if (HostingProvider.GEMINI_PLATFORM_DIRECT.id !in seeded) {
+                    seeded.add(HostingProvider.GEMINI_PLATFORM_DIRECT.id)
+                }
+            }
+        }
+        return seeded
+    }
+
     fun validateKeyPrefix(provider: HostingProvider, key: String): Pair<Boolean, String> {
         val trimmed = key.trim()
         if (trimmed.isEmpty()) return true to ""

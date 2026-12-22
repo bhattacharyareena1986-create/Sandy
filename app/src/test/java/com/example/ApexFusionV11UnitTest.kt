@@ -5,13 +5,43 @@ import androidx.room.Room
 import androidx.sqlite.db.SupportSQLiteDatabase
 import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
 import androidx.test.core.app.ApplicationProvider
+import com.example.data.models.ThinkingMode
 import com.example.database.SuperMixedDatabase
 import com.example.database.VideoHistoryEntity
+import com.example.models.ClassificationResult
+import com.example.models.HostingProvider
+import com.example.models.ModelAvailabilityStatus
+import com.example.models.RoutingPlan
+import com.example.models.TaskComplexity
+import com.example.multimodal.video.CameraMotion
 import com.example.multimodal.video.ChronosAudioMixer
 import com.example.multimodal.video.ChronosGenre
 import com.example.multimodal.video.ChronosGlVfxEffect
+import com.example.multimodal.video.ChronosSuperMixedFusionDirector
 import com.example.multimodal.video.ChronosVfxShaders
+import com.example.multimodal.video.CinemaScene
+import com.example.multimodal.video.VideoRenderPipeline
+import com.example.orchestration.EnsembleCoordinator
+import com.example.orchestration.ExecutionMode
+import com.example.orchestration.FastPathIntentClassifier
+import com.example.orchestration.ModelRegistry
+import com.example.orchestration.ModelUpdateManager
+import com.example.orchestration.QuotaManager
+import com.example.orchestration.SmartGear
+import com.example.orchestration.TaskClassifier
+import com.example.providers.AIProviderAdapter
+import com.example.providers.ConnectionTestResult
+import com.example.providers.ProviderCompletionResult
+import com.example.providers.ProviderManager
+import com.example.providers.ProviderRequest
+import com.example.providers.ProviderStreamEvent
+import com.example.providers.RemoteModelDescriptor
+import com.example.providers.SmartGatewayAdapter
+import com.example.repositories.ConnectionMode
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -178,5 +208,174 @@ class ApexFusionV11UnitTest {
             migratedDb.close()
             context.deleteDatabase(dbName)
         }
+    }
+
+    @Test
+    fun `chronos fusion director computes exact durations for 5s 15s 60s 300s 600s and non-repetitive chapter arcs`() {
+        val targetsSec = listOf(5, 15, 60, 300, 600)
+        targetsSec.forEach { sec ->
+            val targetMs = sec * 1_000L
+            val durations = ChronosSuperMixedFusionDirector.computeExactSceneDurationsMs(targetMs)
+            assertEquals("Exact duration sum mismatch for ${sec}s", targetMs, durations.sum())
+            assertTrue(durations.all { it > 0L })
+        }
+
+        val target300sMs = 300_000L
+        val durations300s = ChronosSuperMixedFusionDirector.computeExactSceneDurationsMs(target300sMs)
+        val chapters300s = ChronosSuperMixedFusionDirector.buildChapters(durations300s)
+        assertEquals(5, chapters300s.size)
+
+        val baseScenes = listOf(
+            CinemaScene(1, 5, "Samurai overlooking neon shrine", CameraMotion.ZOOM_IN_SLOW, "The night awakens in silence.", "The night awakens."),
+            CinemaScene(2, 5, "Rain droplets striking katana blade", CameraMotion.PAN_LEFT_TO_RIGHT, "Steel trembles beneath the storm.", "Steel trembles.")
+        )
+        val fused = ChronosSuperMixedFusionDirector.buildFusedScenes(
+            baseScenes = baseScenes,
+            exactSceneDurationsMs = durations300s,
+            chapters = chapters300s,
+            genre = ChronosGenre.ANIME_SAKUGA,
+            storyTitle = "Neon Samurai"
+        )
+        assertEquals(durations300s.size, fused.size)
+        // Unique base visual prompts must stay <= 12 to protect Cloudflare free-tier quota
+        assertTrue(fused.map { it.visualPromptEn }.distinct().size <= ChronosSuperMixedFusionDirector.MAX_UNIQUE_KEYFRAME_SLOTS)
+        // Consecutive chapters must NEVER repeat identical spoken narration verbatim
+        val ch1Narration = fused[chapters300s[0].sceneIndices.first()].narrationText
+        val ch2Narration = fused[chapters300s[1].sceneIndices.first()].narrationText
+        val ch5Narration = fused[chapters300s[4].sceneIndices.first()].narrationText
+        assertFalse("Ch.1 and Ch.2 narration should differ", ch1Narration == ch2Narration)
+        assertFalse("Ch.1 and Ch.5 narration should differ", ch1Narration == ch5Narration)
+    }
+
+    @Test
+    fun `video render pipeline resolves strict multiple-of-16 dimensions for all aspect ratios`() {
+        val ratios = listOf("16:9", "9:16", "1:1", "4:5", "4:3", "custom")
+        ratios.forEach { ratio ->
+            val (w, h) = VideoRenderPipeline.resolveAlignedDimensions(ratio)
+            assertEquals("Width must be multiple of 16 for $ratio ($w)", 0, w % 16)
+            assertEquals("Height must be multiple of 16 for $ratio ($h)", 0, h % 16)
+        }
+    }
+
+    @Test
+    fun `ensemble coordinator defaults thinkingMode to NORMAL and fast chat stays Gear 1`() = runBlocking {
+        // Verify trivial greeting & self-intro route strictly to Gear 1 FAST_CHAT
+        listOf("hi", "hello", "my name is Sandeep", "amar nam Sandeep").forEach { prompt ->
+            val cls = TaskClassifier.classify(prompt)
+            assertEquals("Expected FAST_CHAT for '$prompt'", ExecutionMode.FAST_CHAT, FastPathIntentClassifier.classify(prompt, cls))
+            assertEquals("Expected GEAR_1_TURBO for '$prompt'", SmartGear.GEAR_1_TURBO, FastPathIntentClassifier.resolveGear(prompt, cls))
+        }
+
+        val registry = ModelRegistry()
+        val groqModel = registry.getModelsByProvider(HostingProvider.GROQ).first()
+        var capturedThinkingMode: ThinkingMode? = null
+        val stubAdapter = object : AIProviderAdapter {
+            override val hostingProvider = HostingProvider.GROQ
+            override fun isConfigured() = true
+            override suspend fun testConnection() = ConnectionTestResult(true, "ok", 10L)
+            override suspend fun fetchModelCatalog(): Result<List<RemoteModelDescriptor>> =
+                Result.success(listOf(RemoteModelDescriptor(groqModel.officialModelId, 0.0, 0.0, 128_000)))
+            override suspend fun generateChat(request: ProviderRequest): ProviderCompletionResult {
+                capturedThinkingMode = request.thinkingMode
+                return ProviderCompletionResult(text = "Hello!", latencyMs = 12L)
+            }
+            override fun streamChat(request: ProviderRequest): Flow<ProviderStreamEvent> {
+                capturedThinkingMode = request.thinkingMode
+                return flowOf(
+                    ProviderStreamEvent.TextDelta("Hello!"),
+                    ProviderStreamEvent.Completed(ProviderCompletionResult(text = "Hello!", latencyMs = 12L))
+                )
+            }
+        }
+        val quota = QuotaManager()
+        val pm = ProviderManager(
+            adapters = mapOf(HostingProvider.GROQ to stubAdapter),
+            modelRegistry = registry,
+            quotaManager = quota,
+            modelUpdateManager = ModelUpdateManager(registry)
+        )
+        pm.refreshConfigurationStates()
+        val coordinator = EnsembleCoordinator(pm, registry, quota)
+        val cls = TaskClassifier.classify("hi")
+        val plan = RoutingPlan(
+            classification = ClassificationResult(cls.category, TaskComplexity.SIMPLE, false, null, "fast", true),
+            depth = com.example.data.models.MoADepth.FAST,
+            primaryModel = groqModel,
+            collaborators = emptyList(),
+            synthesizerModel = null,
+            fallbackChain = emptyList(),
+            ensembleMode = "SINGLE_FAST_ROUTE"
+        )
+        coordinator.execute(
+            prompt = "hi",
+            history = emptyList(),
+            imageBitmap = null,
+            plan = plan,
+            languageInstruction = null
+            // Intentionally omitting thinkingMode to verify default is ThinkingMode.NORMAL
+        ).toList()
+
+        assertEquals(ThinkingMode.NORMAL, capturedThinkingMode)
+    }
+
+    @Test
+    fun `cerebras models stay locked out without explicit BYOK key even when smart gateway is active`() {
+        val registry = ModelRegistry()
+        val unconfiguredCerebras = object : AIProviderAdapter {
+            override val hostingProvider = HostingProvider.CEREBRAS
+            override fun isConfigured() = false
+            override suspend fun testConnection() = ConnectionTestResult(false, "no key", 0L)
+            override suspend fun fetchModelCatalog(): Result<List<RemoteModelDescriptor>> = Result.success(emptyList())
+            override suspend fun generateChat(request: ProviderRequest) = error("unused")
+            override fun streamChat(request: ProviderRequest) = flowOf<ProviderStreamEvent>()
+        }
+        val unconfiguredGroq = object : AIProviderAdapter {
+            override val hostingProvider = HostingProvider.GROQ
+            override fun isConfigured() = false
+            override suspend fun testConnection() = ConnectionTestResult(false, "no key", 0L)
+            override suspend fun fetchModelCatalog(): Result<List<RemoteModelDescriptor>> = Result.success(emptyList())
+            override suspend fun generateChat(request: ProviderRequest) = error("unused")
+            override fun streamChat(request: ProviderRequest) = flowOf<ProviderStreamEvent>()
+        }
+        val gateway = SmartGatewayAdapter(
+            baseUrlProvider = { "https://proxy.example.workers.dev" },
+            clientTokenProvider = { "tok_test" }
+        )
+        val pm = ProviderManager(
+            adapters = mapOf(
+                HostingProvider.CEREBRAS to unconfiguredCerebras,
+                HostingProvider.GROQ to unconfiguredGroq
+            ),
+            modelRegistry = registry,
+            quotaManager = QuotaManager(),
+            modelUpdateManager = ModelUpdateManager(registry),
+            smartGatewayAdapter = gateway,
+            connectionModeProvider = { ConnectionMode.SMART_GATEWAY }
+        )
+        pm.refreshConfigurationStates()
+
+        val configured = pm.getConfiguredProviders()
+        assertTrue("Groq should be usable through Smart Gateway", HostingProvider.GROQ in configured)
+        assertFalse("Cerebras MUST stay locked without BYOK key", HostingProvider.CEREBRAS in configured)
+        assertEquals(
+            ModelAvailabilityStatus.NOT_CONFIGURED,
+            registry.getModelById("cerebras_llama_3_3_70b")?.availabilityStatus
+        )
+        assertEquals(
+            ModelAvailabilityStatus.NOT_CONFIGURED,
+            registry.getModelById("cerebras_qwen_3_32b")?.availabilityStatus
+        )
+
+        val syncResult = registry.syncFromRemoteGateway(
+            listOf(
+                ModelRegistry.RemoteGatewayModel("cb1", "cerebras", "llama-3.3-70b", "Llama 3.3 70B", isFree = true)
+            ),
+            hasExplicitCerebrasKey = false
+        )
+        assertEquals(0, syncResult.updatedCount)
+        assertEquals(
+            ModelAvailabilityStatus.NOT_CONFIGURED,
+            registry.getModelById("cerebras_llama_3_3_70b")?.availabilityStatus
+        )
     }
 }

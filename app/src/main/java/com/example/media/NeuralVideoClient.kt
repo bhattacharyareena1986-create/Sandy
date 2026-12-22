@@ -15,7 +15,7 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 /**
- * BYOK Neural AI Video Clip client (5-10s MP4 via user-configured OpenAI-compatible/fal/Replicate endpoint).
+ * BYOK Neural AI Video Clip client (5-15s MP4 via user-configured OpenAI-compatible/HF/fal/Replicate endpoint).
  */
 class NeuralVideoClient(
     private val context: Context,
@@ -44,7 +44,7 @@ class NeuralVideoClient(
             }
 
             onProgress(15, "Submitting neural video job...")
-            val safeDuration = durationSeconds.coerceIn(5, 10)
+            val safeDuration = durationSeconds.coerceIn(5, 15)
             val body = JSONObject()
                 .put("prompt", prompt)
                 .put("aspect_ratio", aspectRatio)
@@ -90,7 +90,7 @@ class NeuralVideoClient(
                     directUrl to pollUrl
                 }
             }
-            if (directOutFile != null) return@runCatching directOutFile!!
+            directOutFile?.let { return@runCatching it }
 
             var finalVideoUrl = videoUrlOrPoll.first
             val pollUrl = videoUrlOrPoll.second

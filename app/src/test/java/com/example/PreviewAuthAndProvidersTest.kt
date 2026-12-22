@@ -142,6 +142,9 @@ class PreviewAuthAndProvidersTest {
             }
         }
         composeRule.waitForIdle()
+        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("settings_advanced_toggle"))
+        composeRule.onNodeWithTag("settings_advanced_toggle").performClick()
+        composeRule.waitForIdle()
         composeRule.onNodeWithTag("settings_tab_system").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("preview_session_notice"))

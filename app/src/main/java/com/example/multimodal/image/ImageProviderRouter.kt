@@ -149,13 +149,22 @@ class ImageProviderRouter(
                         usedSilentQuotaFallback = silentFallbackFromTier1
                     )
                 } else {
-                    proxyError = proxyRes.exceptionOrNull()?.localizedMessage
+                    val ex = proxyRes.exceptionOrNull()
+                    proxyError = ex?.localizedMessage
+                    com.example.diagnostics.ForensicErrorStore.record(
+                        screenTag = "ImageStudio",
+                        module = "ImageProviderRouter:Proxy",
+                        summary = proxyError ?: "Proxy image route failed",
+                        throwable = ex,
+                        providerOrModel = preferredModel
+                    )
                 }
             }
 
             // Tier 2B: $0.00 Free Cloud Cluster via Direct Cloudflare Workers AI REST
             val accountId = credentialStore.getCloudflareAccountId()?.trim().orEmpty()
             val cfToken = credentialStore.getCloudflareAiToken()?.trim().orEmpty()
+            var cfError: String? = null
             if (accountId.isNotEmpty() && cfToken.isNotEmpty()) {
                 val chain = preferredModelOrder?.takeIf { it.isNotEmpty() }
                     ?: listOf(
@@ -172,8 +181,10 @@ class ImageProviderRouter(
                 var lastErr = "Cloudflare Workers AI request failed."
                 var didRephraseFor3030 = false
                 var didReencodeFor5004 = false
+                var abortCfLoop = false
 
                 for ((idx, modelId) in chain.withIndex()) {
+                    if (abortCfLoop) break
                     if (modelId in permanentlySkippedModels) continue
                     onStage(
                         55 + idx * 10,
@@ -211,7 +222,8 @@ class ImageProviderRouter(
 
                     when (healAction) {
                         CloudflareHealAction.ABORT_DAILY_NEURONS_3036 -> {
-                            error("Cloudflare daily 10,000 Neurons free quota reached. Resets automatically at 00:00 UTC.")
+                            lastErr = "Cloudflare daily 10,000 Neurons free quota reached. Resets at 00:00 UTC."
+                            abortCfLoop = true
                         }
                         CloudflareHealAction.REPHRASE_MODERATED_3030 -> {
                             if (!didRephraseFor3030) {
@@ -276,16 +288,73 @@ class ImageProviderRouter(
                         CloudflareHealAction.SWITCH_NEXT_MODEL -> Unit
                     }
                 }
-                error(lastErr)
+                cfError = lastErr
+            }
+
+            // Tier 3: Zero-Key Out-of-the-Box Free Fallback (works immediately on first install with zero keys)
+            onStage(72, "Generating via Free Zero-Key Studio...")
+            val freeRes = runCatching {
+                callPollinationsZeroKeyFallback(
+                    prompt = blueprint.masterPromptEn,
+                    aspect = aspect
+                )
+            }
+            if (freeRes.isSuccess) {
+                onStage(95, "Finalizing high-res image...")
+                return@runCatching RoutedImageOutput(
+                    file = writeImageBytes(freeRes.getOrThrow(), "png"),
+                    backendModel = "Pollinations Flux (Free)",
+                    tierLabel = "Free Zero-Key Fallback",
+                    usedSilentQuotaFallback = true
+                )
             }
 
             val reason = buildString {
-                append("LUMINA APEX-X needs a cloud image route configured. ")
-                append("Add your Cloudflare Smart Proxy URL + Token OR Cloudflare Account ID + Workers AI Token in Settings (Free $0.00 tier).")
-                if (!proxyError.isNullOrBlank()) append(" Proxy: $proxyError")
-                if (!tier1Error.isNullOrBlank() && !silentFallbackFromTier1) append(" BYOK: $tier1Error")
+                append("Image generation failed across configured and zero-key free routes. ")
+                val freeErr = freeRes.exceptionOrNull()?.localizedMessage
+                if (!freeErr.isNullOrBlank()) append("Free fallback: $freeErr. ")
+                if (!cfError.isNullOrBlank()) append("Cloudflare: $cfError. ")
+                if (!proxyError.isNullOrBlank()) append("Proxy: $proxyError. ")
+                if (!tier1Error.isNullOrBlank() && !silentFallbackFromTier1) append("BYOK: $tier1Error")
             }
+            com.example.diagnostics.ForensicErrorStore.record(
+                screenTag = "ImageStudio",
+                module = "ImageProviderRouter:Exhausted",
+                summary = reason,
+                throwable = freeRes.exceptionOrNull(),
+                providerOrModel = "AllImageTiers"
+            )
             error(reason)
+        }
+    }
+
+    private fun callPollinationsZeroKeyFallback(
+        prompt: String,
+        aspect: LuminaAspectSpec
+    ): ByteArray {
+        val cleanPrompt = prompt.trim().take(700)
+        val encoded = java.net.URLEncoder.encode(cleanPrompt, "UTF-8").replace("+", "%20")
+        val w = alignMultipleOf16(aspect.width.coerceAtMost(1280))
+        val h = alignMultipleOf16(aspect.height.coerceAtMost(1280))
+        val url = "https://image.pollinations.ai/prompt/$encoded?width=$w&height=$h&nologo=true&enhance=true"
+        val zeroKeyClient = httpClient.newBuilder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(35, TimeUnit.SECONDS)
+            .callTimeout(35, TimeUnit.SECONDS)
+            .build()
+        val req = Request.Builder()
+            .url(url)
+            .get()
+            .header("Accept", "image/*")
+            .header("User-Agent", "SuperMixedMultiModel/1.0")
+            .build()
+        zeroKeyClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                error("HTTP ${resp.code}")
+            }
+            val contentType = resp.header("Content-Type").orEmpty().lowercase()
+            val bytes = resp.body?.bytes() ?: error("Empty image body.")
+            return decodeAndValidateImageResponse(contentType, bytes)
         }
     }
 

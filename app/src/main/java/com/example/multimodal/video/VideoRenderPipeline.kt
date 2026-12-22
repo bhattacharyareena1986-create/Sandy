@@ -133,6 +133,12 @@ object VideoRenderPipeline {
      * Concatenates multiple rendered chapter MP4s (for 1-10 min videos) and applies the GPU GLSL VFX
      * effect via Media3 [Transformer] + [Composition], with clean [MediaExtractor]/[MediaMuxer]
      * lossless sequential append fallback if Transformer is unavailable.
+     *
+     * For multi-chapter renders with VFX enabled:
+     * 1) Applies [ChronosGlVfxEffect] chapter-by-chapter (each <=60s) and deletes each raw chapter
+     *    immediately after success to keep disk usage minimal.
+     * 2) Runs the final Media3 [Composition] stitch with `setTransmuxVideo(true)` &
+     *    `setTransmuxAudio(true)` so 10-minute exports finish in seconds without timing out.
      */
     @OptIn(UnstableApi::class)
     suspend fun stitchChaptersWithMedia3(
@@ -140,36 +146,142 @@ object VideoRenderPipeline {
         chapterFiles: List<File>,
         outputFile: File,
         genre: ChronosGenre = ChronosGenre.AUTO,
-        applyGlEffect: Boolean = true
+        applyGlEffect: Boolean = true,
+        expectedTotalDurationMs: Long = chapterFiles.size * 60_000L
     ): File {
         require(chapterFiles.isNotEmpty()) { "No chapter MP4 files to stitch." }
         outputFile.parentFile?.mkdirs()
-        if (chapterFiles.size == 1 && !applyGlEffect) {
+
+        val shouldApplyVfx = applyGlEffect && genre != ChronosGenre.DOCUMENTARY
+        if (chapterFiles.size == 1 && !shouldApplyVfx) {
             chapterFiles.first().copyTo(outputFile, overwrite = true)
             return outputFile
         }
 
-        val transformerSucceeded = withTimeoutOrNull(180_000L) {
+        val safeExpectedMs = expectedTotalDurationMs.coerceAtLeast(10_000L)
+        val stitchTimeoutMs = maxOf(180_000L, safeExpectedMs * 3L).coerceAtMost(2_400_000L)
+
+        // Single-chapter fast path: apply GLSL VFX directly into outputFile with dynamic timeout
+        if (chapterFiles.size == 1) {
+            val single = chapterFiles.first()
+            val singleOk = runMedia3Transform(
+                context = context,
+                inputs = listOf(single),
+                outputFile = outputFile,
+                videoEffects = listOf(ChronosGlVfxEffect(genre)),
+                transmuxVideo = false,
+                transmuxAudio = true,
+                timeoutMs = stitchTimeoutMs,
+                tag = "single_chapter_vfx"
+            )
+            if (singleOk && outputFile.exists() && outputFile.length() > 0L) {
+                return outputFile
+            }
+            if (outputFile.exists()) outputFile.delete()
+            return withContext(Dispatchers.IO) {
+                single.copyTo(outputFile, overwrite = true)
+                outputFile
+            }
+        }
+
+        // Multi-chapter path: per-chapter VFX pass first, then fast lossless transmux stitch
+        val perChapterTimeoutMs = maxOf(120_000L, (safeExpectedMs / chapterFiles.size.coerceAtLeast(1)) * 4L)
+            .coerceAtMost(480_000L)
+        val preparedChapters = mutableListOf<File>()
+        val tempVfxFiles = mutableListOf<File>()
+        try {
+            if (shouldApplyVfx) {
+                val effect = listOf<Effect>(ChronosGlVfxEffect(genre))
+                for ((idx, rawChapter) in chapterFiles.withIndex()) {
+                    val vfxFile = File(rawChapter.parentFile ?: outputFile.parentFile, "chapter_${idx + 1}_vfx.mp4")
+                    val vfxOk = runMedia3Transform(
+                        context = context,
+                        inputs = listOf(rawChapter),
+                        outputFile = vfxFile,
+                        videoEffects = effect,
+                        transmuxVideo = false,
+                        transmuxAudio = true,
+                        timeoutMs = perChapterTimeoutMs,
+                        tag = "chapter_${idx + 1}_vfx"
+                    )
+                    if (vfxOk && vfxFile.exists() && vfxFile.length() > 0L) {
+                        preparedChapters.add(vfxFile)
+                        tempVfxFiles.add(vfxFile)
+                        runCatching { rawChapter.delete() }
+                    } else {
+                        android.util.Log.w(
+                            "VideoRenderPipeline",
+                            "VFX pass failed or timed out for chapter ${idx + 1}; keeping raw chapter for safe stitch."
+                        )
+                        if (vfxFile.exists()) runCatching { vfxFile.delete() }
+                        preparedChapters.add(rawChapter)
+                    }
+                }
+            } else {
+                preparedChapters.addAll(chapterFiles)
+            }
+
+            // Final fast transmux stitch across all prepared chapters
+            val transmuxOk = runMedia3Transform(
+                context = context,
+                inputs = preparedChapters,
+                outputFile = outputFile,
+                videoEffects = emptyList(),
+                transmuxVideo = true,
+                transmuxAudio = true,
+                timeoutMs = stitchTimeoutMs,
+                tag = "final_transmux_stitch"
+            )
+            if (transmuxOk && outputFile.exists() && outputFile.length() > 0L) {
+                return outputFile
+            }
+
+            // Safe fallback: lossless sequential MediaExtractor + MediaMuxer append
+            android.util.Log.w(
+                "VideoRenderPipeline",
+                "Media3 transmux stitch failed or timed out (${stitchTimeoutMs}ms); falling back to MediaMuxer sequential append."
+            )
+            if (outputFile.exists()) outputFile.delete()
+            return withContext(Dispatchers.IO) {
+                appendMp4FilesSequential(preparedChapters, outputFile)
+                outputFile
+            }
+        } finally {
+            tempVfxFiles.forEach { file ->
+                if (file.absolutePath != outputFile.absolutePath) {
+                    runCatching { file.delete() }
+                }
+            }
+        }
+    }
+
+    @OptIn(UnstableApi::class)
+    private suspend fun runMedia3Transform(
+        context: Context,
+        inputs: List<File>,
+        outputFile: File,
+        videoEffects: List<Effect>,
+        transmuxVideo: Boolean,
+        transmuxAudio: Boolean,
+        timeoutMs: Long,
+        tag: String
+    ): Boolean {
+        val result = withTimeoutOrNull(timeoutMs) {
             withContext(Dispatchers.Main) {
                 suspendCancellableCoroutine<Boolean> { cont ->
                     runCatching {
                         val transformer = buildHardenedTransformer(context, MAX_FRAMES_IN_ENCODER, Looper.getMainLooper())
-                        val videoEffects: List<Effect> = if (applyGlEffect && genre != ChronosGenre.DOCUMENTARY) {
-                            listOf(ChronosGlVfxEffect(genre))
-                        } else {
-                            emptyList()
-                        }
-                        val editedItems = chapterFiles.map { file ->
+                        val editedItems = inputs.map { file ->
                             val itemBuilder = EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(file)))
                             if (videoEffects.isNotEmpty()) {
                                 itemBuilder.setEffects(Effects(emptyList(), videoEffects))
                             }
                             itemBuilder.build()
                         }
-                        val sequence = EditedMediaItemSequence(editedItems)
+                        val sequence = EditedMediaItemSequence.Builder(editedItems).build()
                         val composition = Composition.Builder(sequence)
-                            .setTransmuxAudio(true)
-                            .setTransmuxVideo(videoEffects.isEmpty())
+                            .setTransmuxAudio(transmuxAudio)
+                            .setTransmuxVideo(transmuxVideo)
                             .build()
 
                         transformer.addListener(object : Transformer.Listener {
@@ -182,32 +294,27 @@ object VideoRenderPipeline {
                                 exportResult: ExportResult,
                                 exportException: ExportException
                             ) {
+                                android.util.Log.w(
+                                    "VideoRenderPipeline",
+                                    "Media3 [$tag] export error (${exportException.errorCodeName}): ${exportException.message}",
+                                    exportException
+                                )
                                 if (cont.isActive) cont.resume(false)
                             }
                         })
                         cont.invokeOnCancellation { runCatching { transformer.cancel() } }
                         transformer.start(composition, outputFile.absolutePath)
-                    }.onFailure {
+                    }.onFailure { err ->
+                        android.util.Log.w("VideoRenderPipeline", "Media3 [$tag] launch failed: ${err.message}", err)
                         if (cont.isActive) cont.resume(false)
                     }
                 }
             }
-        } ?: false
-
-        if (transformerSucceeded && outputFile.exists() && outputFile.length() > 0L) {
-            return outputFile
         }
-
-        // Clean fallback: lossless sequential MediaExtractor + MediaMuxer stitch (zero re-encode OOM)
-        if (outputFile.exists()) outputFile.delete()
-        return withContext(Dispatchers.IO) {
-            if (chapterFiles.size == 1) {
-                chapterFiles.first().copyTo(outputFile, overwrite = true)
-            } else {
-                appendMp4FilesSequential(chapterFiles, outputFile)
-            }
-            outputFile
+        if (result == null) {
+            android.util.Log.w("VideoRenderPipeline", "Media3 [$tag] timed out after ${timeoutMs}ms.")
         }
+        return result == true
     }
 
     /**

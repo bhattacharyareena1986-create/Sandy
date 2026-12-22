@@ -28,10 +28,19 @@ class ProviderManager(
     private val autoFallbackToDirectProvider: () -> Boolean = { true },
     private val onGatewayFallbackNotice: (String) -> Unit = {}
 ) {
+    private fun isDirectGeminiFallbackAvailable(): Boolean {
+        val firebase = adapters[HostingProvider.FIREBASE_AI_LOGIC]
+        val directGemini = adapters[HostingProvider.GEMINI_PLATFORM_DIRECT]
+        return firebase?.isConfigured() != true && directGemini?.isConfigured() == true
+    }
+
     fun refreshConfigurationStates() {
         val gatewayActive = isSmartGatewayActive()
+        val geminiDirectFallback = isDirectGeminiFallbackAvailable()
         adapters.forEach { (provider, adapter) ->
-            val configured = adapter.isConfigured() || (gatewayActive && !provider.isCommercialProvider)
+            val requiresExplicitByokKey = provider.isCommercialProvider || provider == HostingProvider.CEREBRAS
+            val fallbackOk = provider == HostingProvider.FIREBASE_AI_LOGIC && geminiDirectFallback
+            val configured = adapter.isConfigured() || fallbackOk || (gatewayActive && !requiresExplicitByokKey)
             quotaManager.setProviderConfigured(provider, configured)
             if (!provider.isCommercialProvider) {
                 val status = if (configured) {
@@ -49,14 +58,19 @@ class ProviderManager(
 
     fun getAdapter(provider: HostingProvider): AIProviderAdapter? {
         val direct = adapters[provider]
+        val effectiveDirect = if (provider == HostingProvider.FIREBASE_AI_LOGIC && isDirectGeminiFallbackAvailable()) {
+            adapters[HostingProvider.GEMINI_PLATFORM_DIRECT] ?: direct
+        } else {
+            direct
+        }
         val gateway = smartGatewayAdapter
         if (provider.isCommercialProvider || gateway == null || !isSmartGatewayActive()) {
-            return direct
+            return effectiveDirect
         }
         return GatewayRoutingAdapter(
             hostingProvider = provider,
             gateway = gateway,
-            directAdapter = direct,
+            directAdapter = effectiveDirect,
             allowFallback = autoFallbackToDirectProvider,
             onFallback = onGatewayFallbackNotice
         )
@@ -64,8 +78,12 @@ class ProviderManager(
 
     fun getConfiguredProviders(): Set<HostingProvider> {
         val gatewayActive = isSmartGatewayActive()
+        val geminiDirectFallback = isDirectGeminiFallbackAvailable()
         return adapters.filter { (provider, adapter) ->
-            !provider.isCommercialProvider && (adapter.isConfigured() || gatewayActive)
+            !provider.isCommercialProvider &&
+                (adapter.isConfigured() ||
+                    (provider == HostingProvider.FIREBASE_AI_LOGIC && geminiDirectFallback) ||
+                    (gatewayActive && provider != HostingProvider.CEREBRAS))
         }.keys
     }
 
@@ -102,7 +120,8 @@ class ProviderManager(
         val gateway = smartGatewayAdapter ?: return ModelRegistry.GatewayModelSyncResult(0, 0, emptySet())
         val fetched = gateway.fetchRemoteGatewayModels()
         val list = fetched.getOrNull() ?: return ModelRegistry.GatewayModelSyncResult(0, 0, emptySet())
-        return modelRegistry.syncFromRemoteGateway(list)
+        val hasCerebrasKey = adapters[HostingProvider.CEREBRAS]?.isConfigured() == true
+        return modelRegistry.syncFromRemoteGateway(list, hasExplicitCerebrasKey = hasCerebrasKey)
     }
 
     suspend fun testProviderConnection(provider: HostingProvider): ConnectionTestResult {

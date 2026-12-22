@@ -309,7 +309,7 @@ class SettingsViewModel(
             HostingProvider.CEREBRAS
         ).map { provider ->
             val rawKey = if (provider.requiresUserApiKey) credentialStore.getApiKey(provider) else null
-            val isConf = if (provider.requiresUserApiKey) !rawKey.isNullOrBlank() else true
+            val isConf = if (provider.requiresUserApiKey) !rawKey.isNullOrBlank() else (provider in configured)
             val existing = _uiState.value.providers.find { it.provider == provider }
             ProviderUiItem(
                 provider = provider,

@@ -68,8 +68,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.audio.PlaygroundReadAloudEngine
+import com.example.diagnostics.ForensicErrorStore
 import com.example.repositories.ThinkingLevelMode
 import com.example.repositories.ThinkingLevelPreferences
+import com.example.ui.components.CopyErrorLogButton
 import com.example.ui.components.EnhancerMode
 import com.example.ui.components.LiveVoiceModeDialog
 import com.example.ui.components.MagicEnhanceButton
@@ -422,17 +424,34 @@ fun PlaygroundScreen(
 
         // Error line if present
         uiState.errorBanner?.let { err ->
+            LaunchedEffect(err) {
+                ForensicErrorStore.record(
+                    screenTag = "Playground",
+                    module = "PlaygroundChat",
+                    summary = err
+                )
+            }
             Surface(
                 color = MaterialTheme.colorScheme.errorContainer,
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)
             ) {
-                Text(
-                    text = err,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                )
+                Column(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = err,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                    CopyErrorLogButton(
+                        screenTag = "Playground",
+                        module = "PlaygroundChat",
+                        summary = err,
+                        testTag = "playground_copy_error_log_button"
+                    )
+                }
             }
         }
 

@@ -1,12 +1,29 @@
 package com.example
 
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
@@ -15,11 +32,16 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -27,14 +49,17 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import com.example.di.AppContainer
+import com.example.diagnostics.ForensicErrorStore
 import com.example.repositories.AppPreferences
 import com.example.repositories.AppThemeMode
 import com.example.security.AuthMode
+import com.example.security.GoogleSignInOutcome
 import com.example.security.LocalUserSession
 import com.example.security.PreviewRuntimeEnvironment
 import com.example.security.PreviewUserSession
 import com.example.security.configureAppCheck
 import com.example.ui.components.BrandedStartupOverlay
+import com.example.ui.components.CopyErrorButton
 import com.example.ui.screens.AuthOnboardingGate
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.StudioNavigationShell
@@ -45,6 +70,7 @@ import com.example.ui.theme.SuperMixedMotion
 import com.example.ui.theme.SuperMixedTheme
 import com.example.ui.theme.rememberReducedMotion
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 const val ROUTE_CHAT = "chat"
@@ -53,6 +79,7 @@ const val ROUTE_SETTINGS = "settings"
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         com.example.crash.CrashGuard.install(this)
+        ForensicErrorStore.installUncaughtExceptionHandler(this)
         super.onCreate(savedInstanceState)
 
         val safeModeActive = com.example.crash.CrashGuard.isSafeModeEnabled(this)
@@ -106,6 +133,9 @@ class MainActivity : ComponentActivity() {
             }
 
             var startupSplashFinished by rememberSaveable { mutableStateOf(false) }
+            var pendingCrashReport by remember {
+                mutableStateOf(ForensicErrorStore.readPendingCrashReport(appContext))
+            }
 
             SuperMixedTheme(darkTheme = useDarkTheme) {
                 Box(modifier = Modifier.fillMaxSize()) {
@@ -198,6 +228,62 @@ class MainActivity : ComponentActivity() {
                         }
                     }
 
+                    val crashReportToShow = pendingCrashReport
+                    if (crashReportToShow != null && (startupSplashFinished || initFailure != null)) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            shape = RoundedCornerShape(14.dp),
+                            shadowElevation = 4.dp,
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .statusBarsPadding()
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp)
+                                .testTag("crash_recovery_banner")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Recovered from a previous error",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onErrorContainer
+                                    )
+                                    Text(
+                                        text = "Tap to copy the redacted crash report.",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.8f)
+                                    )
+                                }
+                                CopyErrorButton(
+                                    rawReport = crashReportToShow,
+                                    label = "Copy Crash Log",
+                                    testTag = "copy_crash_recovery_log_button"
+                                )
+                                IconButton(
+                                    onClick = {
+                                        ForensicErrorStore.clearPendingCrashReport(appContext)
+                                        pendingCrashReport = null
+                                    },
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("dismiss_crash_recovery_banner_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Close,
+                                        contentDescription = "Dismiss crash recovery notice",
+                                        tint = MaterialTheme.colorScheme.onErrorContainer,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     if (!startupSplashFinished && initFailure == null) {
                         BrandedStartupOverlay(
                             isAppInitialized = container != null,
@@ -221,8 +307,9 @@ fun SuperMixedAppRoot(
     val tokens = SuperMixedDesign.tokens
     val reducedMotion = rememberReducedMotion()
 
-    // Sync Cloud Vault automatically ONLY in real Google-authenticated sessions (never Local Mode or Safe Mode)
+    // Sync runtime forensic context + Cloud Vault automatically ONLY in real Google-authenticated sessions
     LaunchedEffect(currentUserId, authMode, isPreviewSession) {
+        ForensicErrorStore.updateRuntimeContext(authMode = authMode.name)
         if (authMode == AuthMode.GOOGLE_FIREBASE && !isPreviewSession && !appContainer.isSafeModeActive) {
             runCatching {
                 appContainer.firestoreSyncRepository.syncWithCloudVault(currentUserId)
@@ -287,6 +374,61 @@ fun SuperMixedAppRoot(
     )
 
     val navController = rememberNavController()
+    val uiScope = rememberCoroutineScope()
+    val liveFirebaseUser by appContainer.googleAuthManager.authStateFlow()
+        .collectAsStateWithLifecycle(initialValue = appContainer.googleAuthManager.currentUser)
+    val localSession by appContainer.preferencesRepository.localSessionFlow
+        .collectAsStateWithLifecycle(initialValue = LocalUserSession())
+    val isFirebaseReady = remember(context) {
+        appContainer.googleAuthManager.checkFirebaseReadiness(context).isReady
+    }
+    var isAuthBusy by remember { mutableStateOf(false) }
+
+    val accountDisplayName = if (authMode == AuthMode.GOOGLE_FIREBASE && liveFirebaseUser != null) {
+        liveFirebaseUser?.displayName?.takeIf { it.isNotBlank() } ?: localSession.displayName
+    } else {
+        localSession.displayName.ifBlank { "Local Creator" }
+    }
+    val accountEmail = if (authMode == AuthMode.GOOGLE_FIREBASE) liveFirebaseUser?.email else null
+    val accountPhotoUrl = if (authMode == AuthMode.GOOGLE_FIREBASE) liveFirebaseUser?.photoUrl?.toString() else null
+
+    val handleGoogleSignIn: () -> Unit = {
+        if (!isAuthBusy) {
+            isAuthBusy = true
+            uiScope.launch {
+                val outcome = appContainer.googleAuthManager.signInInteractive(context)
+                isAuthBusy = false
+                when (outcome) {
+                    is GoogleSignInOutcome.Success -> {
+                        val u = outcome.user
+                        appContainer.preferencesRepository.setUserProfileForUid(
+                            u.uid,
+                            u.displayName ?: "Google User",
+                            u.email.orEmpty()
+                        )
+                        Toast.makeText(context, "Signed in as ${u.displayName ?: u.email}", Toast.LENGTH_SHORT).show()
+                    }
+                    is GoogleSignInOutcome.Cancelled -> {
+                        Toast.makeText(context, GoogleSignInOutcome.Cancelled.USER_MESSAGE, Toast.LENGTH_SHORT).show()
+                    }
+                    is GoogleSignInOutcome.Error -> {
+                        Toast.makeText(context, outcome.message, Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+    }
+
+    val handleEditLocalName: (String) -> Unit = { newName ->
+        uiScope.launch {
+            appContainer.preferencesRepository.updateLocalDisplayName(newName)
+        }
+    }
+
+    val handleSignOut: () -> Unit = {
+        settingsViewModel.signOut(context)
+    }
+
     NavHost(
         navController = navController,
         startDestination = ROUTE_CHAT,
@@ -307,11 +449,21 @@ fun SuperMixedAppRoot(
             StudioNavigationShell(
                 chatViewModel = chatViewModel,
                 mediaJobDao = appContainer.database.mediaJobDao(),
+                videoHistoryDao = appContainer.database.videoHistoryDao(),
                 hasByokVideoKey = appContainer.credentialStore.hasByokVideoConfig(),
                 onOpenSettings = {
                     settingsViewModel.refreshAll()
                     navController.navigate(ROUTE_SETTINGS)
-                }
+                },
+                userDisplayName = accountDisplayName,
+                userEmail = accountEmail,
+                userPhotoUrl = accountPhotoUrl,
+                authMode = authMode,
+                isFirebaseReady = isFirebaseReady,
+                isAuthBusy = isAuthBusy,
+                onEditLocalName = handleEditLocalName,
+                onSignInWithGoogle = handleGoogleSignIn,
+                onSignOut = handleSignOut
             )
         }
         composable(ROUTE_SETTINGS) {
@@ -321,11 +473,16 @@ fun SuperMixedAppRoot(
                     chatViewModel.refreshActiveProviderCount()
                     navController.popBackStack()
                 },
-                onSignOutRequested = {
-                    settingsViewModel.signOut(context)
-                },
+                onSignOutRequested = handleSignOut,
                 authMode = authMode,
-                isPreviewSession = isPreviewSession
+                isPreviewSession = isPreviewSession,
+                userDisplayName = accountDisplayName,
+                userEmail = accountEmail,
+                userPhotoUrl = accountPhotoUrl,
+                isFirebaseReady = isFirebaseReady,
+                isAuthBusy = isAuthBusy,
+                onEditLocalName = handleEditLocalName,
+                onSignInWithGoogle = handleGoogleSignIn
             )
         }
     }

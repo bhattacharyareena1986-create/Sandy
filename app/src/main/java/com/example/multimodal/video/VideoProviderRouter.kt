@@ -56,7 +56,7 @@ class VideoProviderRouter(
             val res = client.generateClip(
                 prompt = neuralPrompt,
                 aspectRatio = aspectRatio,
-                durationSeconds = durationSeconds.coerceIn(5, 10),
+                durationSeconds = durationSeconds.coerceIn(5, 15),
                 onProgress = { pct, msg -> onStage("RENDERING_MP4", pct, msg) }
             )
             if (res.isSuccess) {

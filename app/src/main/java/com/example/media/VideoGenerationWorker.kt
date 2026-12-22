@@ -69,8 +69,25 @@ class VideoGenerationWorker(
 
             if (outcome.isSuccess) {
                 val out = outcome.getOrThrow()
-                val actualMs = com.example.multimodal.video.ChronosSuperMixedFusionDirector.verifyRenderedDurationMs(out.file)
-                val resolvedActualMs = if (actualMs > 0L) actualMs else (job.durationSeconds.coerceIn(5, 600) * 1_000L)
+                val integrity = com.example.multimodal.video.StoryboardMp4Renderer.validateMp4Integrity(out.file)
+                if (!integrity.isValid) {
+                    runCatching { out.file.delete() }
+                    val err = integrity.reason ?: "Rendered MP4 failed integrity validation."
+                    com.example.diagnostics.ForensicErrorStore.record(
+                        screenTag = "VideoStudio",
+                        module = "VideoGenerationWorker:Integrity",
+                        summary = "$err (durationTarget=${job.durationSeconds}s, aspect=${job.aspectRatio})",
+                        providerOrModel = out.provenanceChip
+                    )
+                    dao.markFailed(jobId, "Failed", err)
+                    postDoneNotification(jobId, "Video Failed", err.take(120))
+                    return Result.failure(Data.Builder().putString(KEY_ERROR, err).build())
+                }
+                val resolvedActualMs = if (integrity.durationMs > 0L) {
+                    integrity.durationMs
+                } else {
+                    job.durationSeconds.coerceIn(5, 600) * 1_000L
+                }
                 val durationSuffix = " (${(resolvedActualMs / 1_000L).coerceAtLeast(1)}s)"
                 runCatching {
                     container.database.videoHistoryDao().upsert(
@@ -102,13 +119,33 @@ class VideoGenerationWorker(
                 postDoneNotification(jobId, "Video Ready", "${out.plan.title}$durationSuffix — tap to watch.")
                 Result.success(Data.Builder().putString(KEY_JOB_ID, jobId).build())
             } else {
-                val err = outcome.exceptionOrNull()?.localizedMessage ?: "CHRONOS APEX-V generation failed."
+                val ex = outcome.exceptionOrNull()
+                val err = ex?.localizedMessage ?: "CHRONOS APEX-V generation failed."
+                com.example.diagnostics.ForensicErrorStore.record(
+                    screenTag = "VideoStudio",
+                    module = "VideoGenerationWorker",
+                    summary = "$err (durationTarget=${job.durationSeconds}s, aspect=${job.aspectRatio})",
+                    throwable = ex,
+                    providerOrModel = ChronosApexVEngine.DISPLAY_NAME
+                )
                 dao.markFailed(jobId, "Failed", err)
                 postDoneNotification(jobId, "Video Failed", err.take(120))
                 Result.failure(Data.Builder().putString(KEY_ERROR, err).build())
             }
         } catch (ce: CancellationException) {
             throw ce
+        } catch (t: Throwable) {
+            val err = t.localizedMessage ?: "Unexpected video worker failure (${t.javaClass.simpleName})."
+            com.example.diagnostics.ForensicErrorStore.record(
+                screenTag = "VideoStudio",
+                module = "VideoGenerationWorker:Uncaught",
+                summary = err,
+                throwable = t,
+                providerOrModel = ChronosApexVEngine.DISPLAY_NAME
+            )
+            dao.markFailed(jobId, "Failed", err)
+            postDoneNotification(jobId, "Video Failed", err.take(120))
+            Result.failure(Data.Builder().putString(KEY_ERROR, err).build())
         }
     }
 

@@ -388,7 +388,10 @@ class Part1VisualMotionSplashTest {
         }
         composeRule.waitForIdle()
 
-        // Switch to Power Audit & Ranking tab and inspect the top ranked model card
+        // Expand Advanced & Diagnostics, then switch to Power Audit & Ranking tab
+        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("settings_advanced_toggle"))
+        composeRule.onNodeWithTag("settings_advanced_toggle").performClick()
+        composeRule.waitForIdle()
         composeRule.onNodeWithTag("settings_tab_audit").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("settings_list").performScrollToNode(

@@ -3,6 +3,7 @@ package com.example
 import android.content.Context
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
@@ -303,11 +304,16 @@ class SuperMixPriorityFusionTest {
         }
         composeRule.waitForIdle()
 
-        // Navigate directly to Models & Fusion Report tab
+        // Expand Advanced & Diagnostics, then navigate to Models & Fusion Report tab
+        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("settings_advanced_toggle"))
+        composeRule.onNodeWithTag("settings_advanced_toggle").performClick()
+        composeRule.waitForIdle()
         composeRule.onNodeWithTag("settings_tab_fusion_report").performClick()
         composeRule.waitForIdle()
 
+        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasText("2. Models & Fusion Report"))
         composeRule.onNodeWithText("2. Models & Fusion Report").assertIsDisplayed()
+        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("fusion_report_provider_health_card"))
         composeRule.onNodeWithTag("fusion_report_provider_health_card").assertIsDisplayed()
         composeRule.onNodeWithTag("fusion_provider_health_firebase_ai_logic").assertIsDisplayed()
         composeRule.onNodeWithTag("fusion_provider_health_openrouter_free").assertIsDisplayed()

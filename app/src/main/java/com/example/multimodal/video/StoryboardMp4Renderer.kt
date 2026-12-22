@@ -13,7 +13,9 @@ import android.graphics.Shader
 import android.graphics.Typeface
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
+import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.media.MediaMetadataRetriever
 import android.media.MediaMuxer
 import android.os.Build
 import android.os.Bundle
@@ -109,9 +111,10 @@ class StoryboardMp4Renderer(
                 val tempDir = File(context.cacheDir, "video_scenes/chronos_${UUID.randomUUID()}").apply { mkdirs() }
 
                 try {
-                    // Step 1: Generate cohesive HD scene frames (deduplicating identical visual prompts for >16-scene long runs)
+                    // Step 1: Generate cohesive HD scene frames (capped at MAX_UNIQUE_KEYFRAMES to protect free daily quota)
                     val totalScenes = plan.scenes.size
                     val generatedByPrompt = linkedMapOf<String, File>()
+                    val generatedSlotFiles = ArrayList<File>(MAX_UNIQUE_KEYFRAMES)
                     val frameFiles = ArrayList<File>(totalScenes)
                     for ((idx, scene) in plan.scenes.withIndex()) {
                         val promptKey = if (idx == 0 && !referenceImagePath.isNullOrBlank()) {
@@ -124,9 +127,14 @@ class StoryboardMp4Renderer(
                             frameFiles.add(cached)
                             continue
                         }
+                        if (generatedSlotFiles.size >= MAX_UNIQUE_KEYFRAMES) {
+                            val reuseFile = generatedSlotFiles[idx % generatedSlotFiles.size]
+                            frameFiles.add(reuseFile)
+                            continue
+                        }
 
-                        val pct = 14 + (((idx + 1).toFloat() / totalScenes.coerceAtLeast(1)) * 44f).toInt()
-                        onStage("GENERATING_FRAMES", pct, "Generating visuals (${idx + 1}/$totalScenes)...")
+                        val pct = 14 + (((generatedSlotFiles.size + 1).toFloat() / minOf(totalScenes, MAX_UNIQUE_KEYFRAMES).coerceAtLeast(1)) * 44f).toInt()
+                        onStage("GENERATING_FRAMES", pct.coerceIn(14, 58), "Generating visuals (${idx + 1}/$totalScenes)...")
                         val blueprint = VisualBlueprint(
                             detectedLanguage = "English",
                             intentMode = if (idx == 0 && !referenceImagePath.isNullOrBlank()) {
@@ -147,6 +155,13 @@ class StoryboardMp4Renderer(
                         val resolvedFile = if (res.isSuccess) {
                             res.getOrThrow().file
                         } else {
+                            com.example.diagnostics.ForensicErrorStore.record(
+                                screenTag = "VideoStudio",
+                                module = "KEYFRAME",
+                                summary = "Keyframe ${idx + 1}/$totalScenes fell back to cinematic slide: ${res.exceptionOrNull()?.localizedMessage ?: "unknown"}",
+                                throwable = res.exceptionOrNull(),
+                                providerOrModel = "ImageProviderRouter"
+                            )
                             File(tempDir, "scene_fallback_${idx + 1}.png").also { fallback ->
                                 createCinematicSlide(videoW, videoH, plan.title, scene, totalScenes).let { bmp ->
                                     fallback.outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 95, it) }
@@ -155,17 +170,27 @@ class StoryboardMp4Renderer(
                             }
                         }
                         generatedByPrompt[promptKey] = resolvedFile
+                        generatedSlotFiles.add(resolvedFile)
                         frameFiles.add(resolvedFile)
-                        if (idx < totalScenes - 1 && generatedByPrompt.size >= 6) {
+                        if (idx < totalScenes - 1 && generatedSlotFiles.size >= 6) {
                             delay(320L)
                         }
                     }
 
-                    // Step 2: Synthesize voiceover audio (Android TTS supporting EN/BN/HI, optional MeloTTS)
-                    onStage("SYNTHESIZING_AUDIO", 62, "Synthesizing 44.1kHz stereo narration & ambient mix...")
-                    val audioFiles = withTimeoutOrNull(95_000L) {
-                        synthesizeSceneVoiceovers(plan.scenes, sceneDurationsMs, plan.detectedLanguage, tempDir)
-                    } ?: List(plan.scenes.size) { null }
+                    // Step 2: Synthesize voiceover audio with per-scene 14s timeout & proportional budget (never discards completed lines)
+                    val expectedTotalDurationMs = sceneDurationsMs.sum().coerceAtLeast(5_000L)
+                    onStage("SYNTHESIZING_AUDIO", 60, "Synthesizing 44.1kHz stereo narration & ambient mix...")
+                    val audioFiles = synthesizeSceneVoiceovers(
+                        scenes = plan.scenes,
+                        sceneDurationsMs = sceneDurationsMs,
+                        totalDurationMs = expectedTotalDurationMs,
+                        languageTag = plan.detectedLanguage,
+                        tempDir = tempDir,
+                        onProgress = { idx, total ->
+                            val pct = 60 + (((idx + 1).toFloat() / total.coerceAtLeast(1)) * 7f).toInt()
+                            onStage("SYNTHESIZING_AUDIO", pct.coerceIn(60, 67), "Voiceover ${idx + 1}/$total...")
+                        }
+                    )
 
                     // Step 3: Chunked <=60s chapter H.264/AAC encoding with streaming 2-bitmap memory safety
                     val chapterMp4Files = ArrayList<File>(resolvedChapters.size)
@@ -182,35 +207,67 @@ class StoryboardMp4Renderer(
                         val chapterLabel = if (totalChapters > 1) "Chapter ${chapter.chapterIndex}/$totalChapters" else "H.264 MP4"
                         onStage("RENDERING_MP4", basePct, "Rendering $chapterLabel...")
 
-                        encodeChapterMp4(
-                            outputFile = chapterOut,
-                            scenes = chapterScenes,
-                            sceneDurationsMs = chapterDurationsMs,
-                            frameFiles = chapterFrames,
-                            sceneAudios = chapterAudios,
-                            genre = resolvedGenre,
-                            width = videoW,
-                            height = videoH,
-                            onProgress = { ratio ->
-                                val p = (basePct + (ratio * spanPct)).toInt().coerceIn(68, 92)
-                                onStage("RENDERING_MP4", p, "Rendering $chapterLabel (${(ratio * 100).toInt()}%)...")
-                            }
-                        )
+                        try {
+                            encodeChapterMp4(
+                                outputFile = chapterOut,
+                                scenes = chapterScenes,
+                                sceneDurationsMs = chapterDurationsMs,
+                                frameFiles = chapterFrames,
+                                sceneAudios = chapterAudios,
+                                genre = resolvedGenre,
+                                width = videoW,
+                                height = videoH,
+                                onProgress = { ratio ->
+                                    val p = (basePct + (ratio * spanPct)).toInt().coerceIn(68, 92)
+                                    onStage("RENDERING_MP4", p, "Rendering $chapterLabel (${(ratio * 100).toInt()}%)...")
+                                }
+                            )
+                        } catch (t: Throwable) {
+                            com.example.diagnostics.ForensicErrorStore.record(
+                                screenTag = "VideoStudio",
+                                module = "CHAPTER_ENCODE",
+                                summary = "Chapter ${chapter.chapterIndex}/$totalChapters encode failed: ${t.localizedMessage ?: t.javaClass.simpleName}",
+                                throwable = t,
+                                providerOrModel = "MediaCodec_H264"
+                            )
+                            throw t
+                        }
                         chapterMp4Files.add(chapterOut)
                     }
 
-                    // Step 4: Media3 Composition stitch + OpenGL ES VFX shader polish into persistent filesDir
+                    // Step 4: Per-chapter GLSL VFX + fast Media3 Composition transmux stitch into persistent filesDir
                     onStage("RENDERING_MP4", 94, "Applying VFX shaders & stitching MP4...")
                     val outMp4 = File(MediaExportHelper.videosDir(context), "chronos_${UUID.randomUUID()}.mp4")
-                    VideoRenderPipeline.stitchChaptersWithMedia3(
-                        context = context,
-                        chapterFiles = chapterMp4Files,
-                        outputFile = outMp4,
-                        genre = resolvedGenre,
-                        applyGlEffect = true
-                    )
-                    if (!outMp4.exists() || outMp4.length() == 0L) {
-                        error("Final MP4 export produced an empty file.")
+                    try {
+                        VideoRenderPipeline.stitchChaptersWithMedia3(
+                            context = context,
+                            chapterFiles = chapterMp4Files,
+                            outputFile = outMp4,
+                            genre = resolvedGenre,
+                            applyGlEffect = true,
+                            expectedTotalDurationMs = expectedTotalDurationMs
+                        )
+                    } catch (t: Throwable) {
+                        com.example.diagnostics.ForensicErrorStore.record(
+                            screenTag = "VideoStudio",
+                            module = "MEDIA3_STITCH",
+                            summary = "Media3 stitch failed (${chapterMp4Files.size} chapters, target=${expectedTotalDurationMs}ms): ${t.localizedMessage ?: t.javaClass.simpleName}",
+                            throwable = t,
+                            providerOrModel = "Media3Transformer"
+                        )
+                        throw t
+                    }
+                    val validation = validateMp4Integrity(outMp4)
+                    if (!validation.isValid) {
+                        val reason = validation.reason ?: "Final MP4 integrity verification failed."
+                        com.example.diagnostics.ForensicErrorStore.record(
+                            screenTag = "VideoStudio",
+                            module = "MEDIA3_STITCH",
+                            summary = "MP4 integrity check failed: $reason (bytes=${outMp4.length()})",
+                            providerOrModel = "MediaMetadataRetriever"
+                        )
+                        runCatching { outMp4.delete() }
+                        error(reason)
                     }
                     onStage("COMPLETED", 100, "Cinema MP4 ready")
                     outMp4
@@ -224,8 +281,10 @@ class StoryboardMp4Renderer(
     private suspend fun synthesizeSceneVoiceovers(
         scenes: List<CinemaScene>,
         sceneDurationsMs: List<Long>,
+        totalDurationMs: Long,
         languageTag: String,
-        tempDir: File
+        tempDir: File,
+        onProgress: suspend (idx: Int, total: Int) -> Unit
     ): List<File?> {
         val gatewayUrl = gatewayBaseUrlProvider().trim().trimEnd('/')
         val gatewayToken = credentialStore.getGatewayClientToken()?.trim().orEmpty()
@@ -233,15 +292,19 @@ class StoryboardMp4Renderer(
             gatewayUrl.startsWith("https://", ignoreCase = true) &&
             gatewayToken.isNotEmpty()
 
+        val totalAudioBudgetMs = maxOf(120_000L, totalDurationMs * 2L)
+        val startMs = android.os.SystemClock.elapsedRealtime()
+
         var ttsRef: TextToSpeech? = null
         val locale = when {
-            languageTag.startsWith("bn", ignoreCase = true) -> Locale("bn", "IN")
-            languageTag.startsWith("hi", ignoreCase = true) -> Locale("hi", "IN")
+            languageTag.startsWith("bn", ignoreCase = true) -> Locale.forLanguageTag("bn-IN")
+            languageTag.startsWith("hi", ignoreCase = true) -> Locale.forLanguageTag("hi-IN")
             else -> Locale.US
         }
 
-        // Deduplicate identical narration text in repeated long-form beats so we don't synthesize 120 identical lines
+        // Deduplicate identical narration text so repeated beats reuse already-synthesized audio immediately
         val narrationCache = linkedMapOf<String, File>()
+        val results = ArrayList<File?>(scenes.size)
 
         return try {
             val ttsReady = withTimeoutOrNull(10_000L) {
@@ -279,15 +342,31 @@ class StoryboardMp4Renderer(
                 }
             } else false
 
-            scenes.mapIndexed { idx, scene ->
+            for ((idx, scene) in scenes.withIndex()) {
+                val elapsedMs = android.os.SystemClock.elapsedRealtime() - startMs
+                val budgetExceeded = elapsedMs >= totalAudioBudgetMs
                 val cleanLine = scene.narrationText.trim().take(260)
                 val cached = narrationCache[cleanLine]
                 if (cached != null && cached.exists() && cached.length() > 44L) {
-                    return@mapIndexed cached
+                    results.add(cached)
+                    onProgress(idx, scenes.size)
+                    continue
                 }
+
                 val wavFile = File(tempDir, "vo_${idx + 1}.wav")
+                if (budgetExceeded) {
+                    android.util.Log.w(
+                        "StoryboardMp4Renderer",
+                        "Proportional audio budget (${totalAudioBudgetMs}ms) reached at scene ${idx + 1}/${scenes.size}; keeping synthesized audio and filling remainder."
+                    )
+                    val sec = ((sceneDurationsMs.getOrElse(idx) { 5_000L } + 500L) / 1_000L).toInt().coerceIn(1, 30)
+                    results.add(runCatching { writeSilentWav(wavFile, sec) }.getOrNull())
+                    onProgress(idx, scenes.size)
+                    continue
+                }
+
                 val wavOk = if (usableTts && tts != null && cleanLine.isNotEmpty()) {
-                    withTimeoutOrNull(10_000L) {
+                    withTimeoutOrNull(14_000L) {
                         suspendCancellableCoroutine<Boolean> { cont ->
                             val uttId = "chronos_vo_${idx + 1}_${System.nanoTime()}"
                             tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
@@ -311,35 +390,63 @@ class StoryboardMp4Renderer(
 
                 if (wavOk && wavFile.exists() && wavFile.length() > 44L) {
                     if (cleanLine.isNotEmpty()) narrationCache[cleanLine] = wavFile
-                    wavFile
+                    results.add(wavFile)
                 } else {
+                    if (cleanLine.isNotEmpty()) {
+                        com.example.diagnostics.ForensicErrorStore.record(
+                            screenTag = "VideoStudio",
+                            module = "TTS_AUDIO",
+                            summary = "Scene ${idx + 1} voiceover synthesis failed or timed out (usableTts=$usableTts, lang=$languageTag)",
+                            providerOrModel = "AndroidTTS"
+                        )
+                    }
                     if (canTryMelo && cleanLine.isNotEmpty()) {
-                        runCatching {
-                            val payload = JSONObject()
-                                .put("input", cleanLine)
-                                .put("lang", "EN")
-                            val req = Request.Builder()
-                                .url("$gatewayUrl/v1/audio/speech")
-                                .header("Authorization", "Bearer $gatewayToken")
-                                .header("Content-Type", "application/json")
-                                .post(payload.toString().toRequestBody(jsonMedia))
-                                .build()
-                            httpClient.newCall(req).execute().use { resp ->
-                                if (resp.isSuccessful) {
-                                    val b64 = JSONObject(resp.body?.string().orEmpty()).optString("audio_b64")
-                                    if (b64.isNotBlank()) {
-                                        FileOutputStream(File(tempDir, "melo_${idx + 1}.mp3")).use {
-                                            it.write(Base64.decode(b64, Base64.DEFAULT))
+                        withTimeoutOrNull(14_000L) {
+                            runCatching {
+                                val payload = JSONObject()
+                                    .put("input", cleanLine)
+                                    .put("lang", "EN")
+                                val req = Request.Builder()
+                                    .url("$gatewayUrl/v1/audio/speech")
+                                    .header("Authorization", "Bearer $gatewayToken")
+                                    .header("Content-Type", "application/json")
+                                    .post(payload.toString().toRequestBody(jsonMedia))
+                                    .build()
+                                httpClient.newCall(req).execute().use { resp ->
+                                    if (resp.isSuccessful) {
+                                        val b64 = JSONObject(resp.body?.string().orEmpty()).optString("audio_b64")
+                                        if (b64.isNotBlank()) {
+                                            FileOutputStream(File(tempDir, "melo_${idx + 1}.mp3")).use {
+                                                it.write(Base64.decode(b64, Base64.DEFAULT))
+                                            }
                                         }
+                                    } else {
+                                        com.example.diagnostics.ForensicErrorStore.record(
+                                            screenTag = "VideoStudio",
+                                            module = "TTS_AUDIO",
+                                            summary = "MeloTTS fallback HTTP ${resp.code} for scene ${idx + 1}",
+                                            httpCode = resp.code,
+                                            providerOrModel = "MeloTTS_Proxy"
+                                        )
                                     }
                                 }
+                            }.onFailure { err ->
+                                com.example.diagnostics.ForensicErrorStore.record(
+                                    screenTag = "VideoStudio",
+                                    module = "TTS_AUDIO",
+                                    summary = "MeloTTS fallback error for scene ${idx + 1}: ${err.localizedMessage ?: err.javaClass.simpleName}",
+                                    throwable = err,
+                                    providerOrModel = "MeloTTS_Proxy"
+                                )
                             }
                         }
                     }
                     val sec = ((sceneDurationsMs.getOrElse(idx) { 5_000L } + 500L) / 1_000L).toInt().coerceIn(1, 30)
-                    runCatching { writeSilentWav(wavFile, sec) }.getOrNull()
+                    results.add(runCatching { writeSilentWav(wavFile, sec) }.getOrNull())
                 }
+                onProgress(idx, scenes.size)
             }
+            results
         } finally {
             runCatching { ttsRef?.stop() }
             runCatching { ttsRef?.shutdown() }
@@ -408,6 +515,70 @@ class StoryboardMp4Renderer(
         height: Int,
         onProgress: suspend (Float) -> Unit
     ) {
+        val parentDir = outputFile.parentFile ?: context.cacheDir
+        val rawVideoFile = File(parentDir, "${outputFile.nameWithoutExtension}_v.mp4")
+        val rawAudioFile = File(parentDir, "${outputFile.nameWithoutExtension}_a.m4a")
+        try {
+            val framesWritten = encodeVideoOnlyTrack(
+                videoOutFile = rawVideoFile,
+                scenes = scenes,
+                sceneDurationsMs = sceneDurationsMs,
+                frameFiles = frameFiles,
+                width = width,
+                height = height,
+                onProgress = onProgress
+            )
+            if (framesWritten <= 0 || !rawVideoFile.exists() || rawVideoFile.length() <= 1_000L) {
+                error("H.264 encoder wrote $framesWritten valid video frames for chapter ${outputFile.name}.")
+            }
+
+            // Standardize narration + subtle genre ambient bed to 44,100 Hz stereo PCM ONLY when valid audio samples exist
+            val decodedScenePcms = sceneAudios.map { f ->
+                f?.takeIf { it.exists() && it.length() > 44L }
+                    ?.let { runCatching { ChronosAudioMixer.decodeWavPcm16(it.readBytes()) }.getOrNull() }
+            }
+            val standardizedStereoPcm = runCatching {
+                ChronosAudioMixer.buildStandardizedStereoTrack(
+                    scenePcmList = decodedScenePcms,
+                    sceneDurationsMs = sceneDurationsMs,
+                    genre = genre
+                )
+            }.getOrDefault(ByteArray(0))
+
+            val hasAudioTrack = standardizedStereoPcm.isNotEmpty() && runCatching {
+                encodeAudioOnlyTrack(rawAudioFile, standardizedStereoPcm)
+            }.getOrDefault(false) && rawAudioFile.exists() && rawAudioFile.length() > 256L
+
+            if (hasAudioTrack) {
+                val muxOk = runCatching {
+                    muxVideoAndAudioLossless(rawVideoFile, rawAudioFile, outputFile)
+                }.isSuccess
+                if (!muxOk || !outputFile.exists() || outputFile.length() <= 1_000L) {
+                    android.util.Log.w("StoryboardMp4Renderer", "Audio+Video mux failed for ${outputFile.name}; keeping valid video-only MP4.")
+                    rawVideoFile.copyTo(outputFile, overwrite = true)
+                }
+            } else {
+                rawVideoFile.copyTo(outputFile, overwrite = true)
+            }
+        } finally {
+            runCatching { if (rawVideoFile.exists()) rawVideoFile.delete() }
+            runCatching { if (rawAudioFile.exists()) rawAudioFile.delete() }
+        }
+    }
+
+    /**
+     * Encodes ONLY the H.264 video track into [videoOutFile]. Because no audio track delays
+     * `muxer.start()`, zero frames are dropped between `INFO_OUTPUT_FORMAT_CHANGED` and EOS.
+     */
+    private suspend fun encodeVideoOnlyTrack(
+        videoOutFile: File,
+        scenes: List<CinemaScene>,
+        sceneDurationsMs: List<Long>,
+        frameFiles: List<File>,
+        width: Int,
+        height: Int,
+        onProgress: suspend (Float) -> Unit
+    ): Int {
         val fps = 15
         val bitRate = if (width >= 1280) 3_000_000 else 2_200_000
         val videoFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
@@ -425,41 +596,11 @@ class StoryboardMp4Renderer(
         val inputSurface = encoder.createInputSurface()
         encoder.start()
 
-        val muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        val muxer = MediaMuxer(videoOutFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
         var videoTrackIndex = -1
-        var audioTrackIndex = -1
         var muxerStarted = false
         val bufferInfo = MediaCodec.BufferInfo()
         val videoFrameCounter = intArrayOf(0)
-
-        // Standardize narration + subtle genre ambient bed to 44,100 Hz stereo PCM matching exact duration
-        val decodedScenePcms = sceneAudios.map { f ->
-            f?.takeIf { it.exists() && it.length() > 44L }
-                ?.let { runCatching { ChronosAudioMixer.decodeWavPcm16(it.readBytes()) }.getOrNull() }
-        }
-        val standardizedStereoPcm = ChronosAudioMixer.buildStandardizedStereoTrack(
-            scenePcmList = decodedScenePcms,
-            sceneDurationsMs = sceneDurationsMs,
-            genre = genre
-        )
-
-        val audioEncoder: MediaCodec? = if (standardizedStereoPcm.isNotEmpty()) {
-            runCatching {
-                val aFmt = MediaFormat.createAudioFormat(
-                    MediaFormat.MIMETYPE_AUDIO_AAC,
-                    ChronosAudioMixer.STANDARD_SAMPLE_RATE,
-                    ChronosAudioMixer.STANDARD_CHANNELS
-                ).apply {
-                    setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-                    setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
-                    setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16_384)
-                }
-                MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC).also {
-                    it.configure(aFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                    it.start()
-                }
-            }.getOrNull()
-        } else null
 
         val subPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
@@ -476,7 +617,6 @@ class StoryboardMp4Renderer(
         val totalFrames = sceneFrameCounts.sum().coerceAtLeast(1)
         val fadeFrames = (fps * 0.45f).toInt().coerceAtLeast(4)
 
-        // Streaming 2-bitmap sliding window: max 2 bitmaps resident in heap at any moment!
         var currentBmp: Bitmap? = null
         var nextBmp: Bitmap? = null
 
@@ -523,10 +663,8 @@ class StoryboardMp4Renderer(
                         onFormat = { fmt ->
                             if (videoTrackIndex < 0) {
                                 videoTrackIndex = muxer.addTrack(fmt)
-                                if (audioEncoder == null) {
-                                    muxer.start()
-                                    muxerStarted = true
-                                }
+                                muxer.start()
+                                muxerStarted = true
                             }
                         },
                         trackIndex = { videoTrackIndex },
@@ -550,41 +688,130 @@ class StoryboardMp4Renderer(
                 frameCounter = videoFrameCounter,
                 endOfStream = true,
                 onFormat = { fmt ->
-                    if (videoTrackIndex < 0) videoTrackIndex = muxer.addTrack(fmt)
-                    if (!muxerStarted && (audioEncoder == null || audioTrackIndex >= 0)) {
-                        muxer.start()
-                        muxerStarted = true
+                    if (videoTrackIndex < 0) {
+                        videoTrackIndex = muxer.addTrack(fmt)
+                        if (!muxerStarted) {
+                            muxer.start()
+                            muxerStarted = true
+                        }
                     }
                 },
                 trackIndex = { videoTrackIndex },
                 isMuxerStarted = { muxerStarted }
             )
-
-            if (audioEncoder != null) {
-                encodeStandardizedAudioTrack(
-                    audioEncoder = audioEncoder,
-                    muxer = muxer,
-                    allPcm = standardizedStereoPcm,
-                    onAudioFormat = { fmt ->
-                        if (audioTrackIndex < 0) audioTrackIndex = muxer.addTrack(fmt)
-                        if (!muxerStarted && videoTrackIndex >= 0) {
-                            muxer.start()
-                            muxerStarted = true
-                        }
-                    },
-                    audioTrackIndex = { audioTrackIndex },
-                    isMuxerStarted = { muxerStarted }
-                )
-            }
+            return videoFrameCounter[0]
         } finally {
             currentBmp?.let { if (!it.isRecycled) it.recycle() }
             nextBmp?.let { if (!it.isRecycled) it.recycle() }
             runCatching { encoder.stop() }
             runCatching { encoder.release() }
-            runCatching { audioEncoder?.stop() }
-            runCatching { audioEncoder?.release() }
             runCatching { inputSurface.release() }
-            if (muxerStarted) runCatching { muxer.stop() }
+            if (muxerStarted && videoFrameCounter[0] > 0) {
+                runCatching { muxer.stop() }
+            }
+            runCatching { muxer.release() }
+        }
+    }
+
+    private fun encodeAudioOnlyTrack(audioOutFile: File, allPcm: ByteArray): Boolean {
+        val aFmt = MediaFormat.createAudioFormat(
+            MediaFormat.MIMETYPE_AUDIO_AAC,
+            ChronosAudioMixer.STANDARD_SAMPLE_RATE,
+            ChronosAudioMixer.STANDARD_CHANNELS
+        ).apply {
+            setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+            setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
+            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16_384)
+        }
+        val audioEncoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+        audioEncoder.configure(aFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        audioEncoder.start()
+
+        val muxer = MediaMuxer(audioOutFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        var audioTrackIndex = -1
+        var muxerStarted = false
+        var samplesWritten = 0
+        try {
+            encodeStandardizedAudioTrack(
+                audioEncoder = audioEncoder,
+                muxer = muxer,
+                allPcm = allPcm,
+                onAudioFormat = { fmt ->
+                    if (audioTrackIndex < 0) {
+                        audioTrackIndex = muxer.addTrack(fmt)
+                        muxer.start()
+                        muxerStarted = true
+                    }
+                },
+                audioTrackIndex = { audioTrackIndex },
+                isMuxerStarted = { muxerStarted },
+                onSampleWritten = { samplesWritten++ }
+            )
+            return muxerStarted && samplesWritten > 0
+        } finally {
+            runCatching { audioEncoder.stop() }
+            runCatching { audioEncoder.release() }
+            if (muxerStarted && samplesWritten > 0) runCatching { muxer.stop() }
+            runCatching { muxer.release() }
+        }
+    }
+
+    private fun muxVideoAndAudioLossless(videoFile: File, audioFile: File, outputFile: File) {
+        val vExtractor = MediaExtractor()
+        val aExtractor = MediaExtractor()
+        val muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        var muxerStarted = false
+        var videoSamples = 0
+        val buf = java.nio.ByteBuffer.allocateDirect(512 * 1024)
+        val info = MediaCodec.BufferInfo()
+        try {
+            vExtractor.setDataSource(videoFile.absolutePath)
+            val vSrc = (0 until vExtractor.trackCount).firstOrNull {
+                vExtractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME).orEmpty().startsWith("video/")
+            } ?: error("No video track found in chapter video.")
+            val vOut = muxer.addTrack(vExtractor.getTrackFormat(vSrc))
+
+            aExtractor.setDataSource(audioFile.absolutePath)
+            val aSrc = (0 until aExtractor.trackCount).firstOrNull {
+                aExtractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME).orEmpty().startsWith("audio/")
+            }
+            val aOut = if (aSrc != null) muxer.addTrack(aExtractor.getTrackFormat(aSrc)) else -1
+
+            muxer.start()
+            muxerStarted = true
+
+            vExtractor.selectTrack(vSrc)
+            while (true) {
+                buf.clear()
+                val size = vExtractor.readSampleData(buf, 0)
+                if (size < 0) break
+                info.offset = 0
+                info.size = size
+                info.presentationTimeUs = vExtractor.sampleTime.coerceAtLeast(0L)
+                info.flags = vExtractor.sampleFlags
+                muxer.writeSampleData(vOut, buf, info)
+                videoSamples++
+                vExtractor.advance()
+            }
+
+            if (aSrc != null && aOut >= 0) {
+                aExtractor.selectTrack(aSrc)
+                while (true) {
+                    buf.clear()
+                    val size = aExtractor.readSampleData(buf, 0)
+                    if (size < 0) break
+                    info.offset = 0
+                    info.size = size
+                    info.presentationTimeUs = aExtractor.sampleTime.coerceAtLeast(0L)
+                    info.flags = aExtractor.sampleFlags
+                    muxer.writeSampleData(aOut, buf, info)
+                    aExtractor.advance()
+                }
+            }
+        } finally {
+            runCatching { vExtractor.release() }
+            runCatching { aExtractor.release() }
+            if (muxerStarted && videoSamples > 0) runCatching { muxer.stop() }
             runCatching { muxer.release() }
         }
     }
@@ -699,7 +926,8 @@ class StoryboardMp4Renderer(
         allPcm: ByteArray,
         onAudioFormat: (MediaFormat) -> Unit,
         audioTrackIndex: () -> Int,
-        isMuxerStarted: () -> Boolean
+        isMuxerStarted: () -> Boolean,
+        onSampleWritten: () -> Unit = {}
     ) {
         val bytesPerSec = ChronosAudioMixer.BYTES_PER_SECOND
         val bufInfo = MediaCodec.BufferInfo()
@@ -740,6 +968,7 @@ class StoryboardMp4Renderer(
                         outBuf.position(bufInfo.offset)
                         outBuf.limit(bufInfo.offset + bufInfo.size)
                         muxer.writeSampleData(audioTrackIndex(), outBuf, bufInfo)
+                        onSampleWritten()
                     }
                     audioEncoder.releaseOutputBuffer(outIdx, false)
                     if ((bufInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) outputDone = true
@@ -763,7 +992,51 @@ class StoryboardMp4Renderer(
         BitmapFactory.decodeFile(file.absolutePath, opts)
     }.getOrNull()
 
+    data class Mp4ValidationResult(
+        val isValid: Boolean,
+        val durationMs: Long = 0L,
+        val hasVideo: Boolean = false,
+        val hasAudio: Boolean = false,
+        val reason: String? = null
+    )
+
     companion object {
+        /** Caps unique AI keyframe generations per long video to protect Cloudflare 10k neurons/day free quota. */
+        const val MAX_UNIQUE_KEYFRAMES: Int = 12
+        const val MIN_VALID_MP4_BYTES: Long = 10_000L
+
+        /**
+         * Strict MP4 integrity gate verifying size > 10 KB, playable video track, and duration > 0ms
+         * so corrupted/unplayable files NEVER become "Source error" cards in the UI.
+         */
+        fun validateMp4Integrity(file: File): Mp4ValidationResult {
+            if (!file.exists()) {
+                return Mp4ValidationResult(false, reason = "Output MP4 file does not exist.")
+            }
+            if (file.length() <= MIN_VALID_MP4_BYTES) {
+                return Mp4ValidationResult(false, reason = "Output MP4 is too small (${file.length()} bytes) or corrupted.")
+            }
+            val retriever = MediaMetadataRetriever()
+            return try {
+                retriever.setDataSource(file.absolutePath)
+                val hasVideo = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_VIDEO)
+                    ?.equals("yes", ignoreCase = true) == true
+                val hasAudio = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO)
+                    ?.equals("yes", ignoreCase = true) == true
+                val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                    ?.toLongOrNull() ?: 0L
+                when {
+                    !hasVideo -> Mp4ValidationResult(false, durationMs, false, hasAudio, "Output MP4 contains no valid video track.")
+                    durationMs <= 0L -> Mp4ValidationResult(false, 0L, true, hasAudio, "Output MP4 reports 0ms duration (invalid moov atom).")
+                    else -> Mp4ValidationResult(true, durationMs, true, hasAudio, null)
+                }
+            } catch (e: Exception) {
+                Mp4ValidationResult(false, reason = "MP4 metadata read failed: ${e.localizedMessage ?: e.javaClass.simpleName}")
+            } finally {
+                runCatching { retriever.release() }
+            }
+        }
+
         /**
          * Generates a valid RIFF/WAVE 16-bit mono PCM silent audio file matching exact scene duration
          * so AAC muxing never hangs or drifts when on-device TTS is unavailable or times out.

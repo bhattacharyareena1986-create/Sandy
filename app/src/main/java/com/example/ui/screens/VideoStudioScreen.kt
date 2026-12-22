@@ -12,34 +12,46 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.Movie
+import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material3.Button
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -64,6 +76,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.database.MediaJobDao
 import com.example.database.MediaJobEntity
+import com.example.database.VideoHistoryDao
 import com.example.media.ChronosVideoWorker
 import com.example.media.MediaExportHelper
 import com.example.multimodal.video.ChronosApexVEngine
@@ -71,6 +84,7 @@ import com.example.multimodal.video.ChronosGenre
 import com.example.data.models.ThinkingLevelOption
 import com.example.repositories.ThinkingLevelMode
 import com.example.repositories.ThinkingLevelPreferences
+import com.example.ui.components.CinematicGenerationLoaderCard
 import com.example.ui.components.EnhancerMode
 import com.example.ui.components.MagicEnhanceButton
 import com.example.ui.components.StarterTemplateGrid
@@ -107,15 +121,20 @@ private val VIDEO_DURATIONS = listOf(
  *  - <= 15s + BYOK Video key -> True Neural Video Clip (Path A)
  *  - $0.00 Free Mode & 1–10 min -> Storyboard-to-Cinema MP4 (Path B)
  */
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun VideoStudioScreen(
     mediaJobDao: MediaJobDao,
     hasByokVideoKey: Boolean,
+    videoHistoryDao: VideoHistoryDao? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val jobs by mediaJobDao.observeJobsByType("VIDEO").collectAsStateWithLifecycle(initialValue = emptyList())
+    val savedHistory by (videoHistoryDao?.observeAllVideos() ?: kotlinx.coroutines.flow.flowOf(emptyList()))
+        .collectAsStateWithLifecycle(initialValue = emptyList())
+    var showSavedLibrary by remember { mutableStateOf(false) }
 
     var prompt by remember { mutableStateOf("") }
     var aspectRatio by remember { mutableStateOf("16:9") }
@@ -125,6 +144,7 @@ fun VideoStudioScreen(
         mutableStateOf(ThinkingLevelPreferences.load(context, ThinkingLevelMode.VIDEO))
     }
     var referencePath by remember { mutableStateOf<String?>(null) }
+    var showVideoSettingsSheet by remember { mutableStateOf(false) }
 
     val refPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -208,7 +228,101 @@ fun VideoStudioScreen(
             )
         }
 
-        if (jobs.isEmpty()) {
+        if (videoHistoryDao != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                FilterChip(
+                    selected = !showSavedLibrary,
+                    onClick = { showSavedLibrary = false },
+                    label = { Text("Jobs (${jobs.size})", style = MaterialTheme.typography.labelSmall) },
+                    modifier = Modifier.minimumInteractiveComponentSize().testTag("video_tab_jobs")
+                )
+                FilterChip(
+                    selected = showSavedLibrary,
+                    onClick = { showSavedLibrary = true },
+                    label = { Text("Saved Library (${savedHistory.size})", style = MaterialTheme.typography.labelSmall) },
+                    modifier = Modifier.minimumInteractiveComponentSize().testTag("video_tab_library")
+                )
+            }
+        }
+
+        if (showSavedLibrary && videoHistoryDao != null) {
+            if (savedHistory.isEmpty()) {
+                Box(
+                    modifier = Modifier.weight(1f).fillMaxWidth().padding(24.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "No saved videos yet. Completed MP4 renders appear here automatically.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.weight(1f).fillMaxWidth().testTag("video_saved_library_list"),
+                    contentPadding = PaddingValues(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    items(savedHistory, key = { it.id }) { item ->
+                        val mp4 = File(item.filePath)
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            if (mp4.exists() && mp4.length() > 10_000L) {
+                                VideoPlayerCard(
+                                    videoFile = mp4,
+                                    title = item.title.ifBlank { item.prompt },
+                                    modelBadge = "${item.genre} • ${item.modelBadge}",
+                                    aspectRatio = item.aspectRatio
+                                )
+                            } else {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.errorContainer,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = "Video file unavailable or incomplete. Delete and regenerate.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.padding(12.dp)
+                                    )
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                val durSec = (item.actualDurationMs / 1_000L).coerceAtLeast(1L)
+                                val chapterTag = if (item.chaptersCount > 1) " • ${item.chaptersCount} chapters" else ""
+                                Text(
+                                    text = "${durSec}s$chapterTag",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                TextButton(
+                                    onClick = {
+                                        scope.launch(Dispatchers.IO) {
+                                            videoHistoryDao.deleteById(item.id)
+                                            runCatching { if (mp4.exists()) mp4.delete() }
+                                        }
+                                    },
+                                    modifier = Modifier.minimumInteractiveComponentSize()
+                                ) {
+                                    Text("Delete", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (jobs.isEmpty()) {
             Box(
                 modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 20.dp),
                 contentAlignment = Alignment.Center
@@ -252,62 +366,53 @@ fun VideoStudioScreen(
             ) {
                 items(jobs, key = { it.id }) { job ->
                     if (job.isActive) {
-                        Surface(
-                            color = MaterialTheme.colorScheme.surface,
-                            shape = RoundedCornerShape(18.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(18.dp))
-                                .testTag("video_job_progress_card")
-                        ) {
-                            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = job.statusMessage.ifBlank { job.status },
-                                        style = MaterialTheme.typography.titleSmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.weight(1f),
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = "${job.progressPercent}%",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                                Text(
-                                    text = job.prompt,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                LinearProgressIndicator(
-                                    progress = { (job.progressPercent.coerceIn(0, 100)) / 100f },
-                                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(999.dp))
-                                )
-                                Text(
-                                    text = "Running in background • Safe to minimize app or switch tabs",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
+                        val ratioFloat = when (job.aspectRatio) {
+                            "9:16" -> 9f / 16f
+                            "1:1" -> 1f
+                            else -> 16f / 9f
                         }
+                        CinematicGenerationLoaderCard(
+                            title = job.statusMessage.ifBlank { job.status },
+                            prompt = job.prompt,
+                            progressPercent = job.progressPercent,
+                            aspectRatioFloat = ratioFloat,
+                            subtitle = "Rendering in background • Safe to switch tabs",
+                            testTag = "video_job_progress_card"
+                        )
                     } else if (job.status == "COMPLETED" && !job.outputFilePath.isNullOrBlank()) {
                         val mp4 = File(job.outputFilePath)
-                        if (mp4.exists()) {
+                        if (mp4.exists() && mp4.length() > 10_000L) {
                             VideoPlayerCard(
                                 videoFile = mp4,
                                 title = job.prompt,
                                 modelBadge = job.modelUsed.ifBlank { ChronosApexVEngine.DISPLAY_NAME },
                                 aspectRatio = job.aspectRatio
                             )
+                        } else {
+                            Surface(
+                                color = MaterialTheme.colorScheme.errorContainer,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    val missingMsg = "Rendered MP4 was missing or corrupt. Please retry."
+                                    Text(
+                                        text = missingMsg,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                    com.example.ui.components.CopyErrorLogButton(
+                                        screenTag = "VideoStudio",
+                                        module = "MP4_INTEGRITY",
+                                        summary = "$missingMsg (path=${job.outputFilePath}, bytes=${mp4.length()})",
+                                        providerOrModel = job.modelUsed.ifBlank { null },
+                                        testTag = "video_missing_mp4_copy_error_log_button"
+                                    )
+                                }
+                            }
                         }
                     } else {
                         Surface(
@@ -315,12 +420,20 @@ fun VideoStudioScreen(
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text(job.prompt, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                val vidErr = job.errorMessage ?: "Video generation failed."
                                 Text(
-                                    text = job.errorMessage ?: "Video generation failed.",
+                                    text = vidErr,
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.error
+                                )
+                                com.example.ui.components.CopyErrorLogButton(
+                                    screenTag = "VideoStudio",
+                                    module = "CHRONOS_APEX_V",
+                                    summary = "$vidErr (duration=${job.durationSeconds}s, aspect=${job.aspectRatio})",
+                                    providerOrModel = job.modelUsed.ifBlank { null },
+                                    testTag = "video_copy_error_log_button"
                                 )
                             }
                         }
@@ -329,97 +442,68 @@ fun VideoStudioScreen(
             }
         }
 
-        // Honest automatic routing indicator
-        val routeHint = if (durationSec <= 15 && hasByokVideoKey) {
-            "Auto-route: BYOK Neural Video Clip (with Free Cinema MP4 fallback)"
-        } else {
-            "Auto-route: $0.00 Free AI Storyboard-to-Cinema MP4 (Director + FLUX + Voiceover + H.264)"
+        // Sleek single settings pill opening ModalBottomSheet (replaces 3 stacked chip rows)
+        val durationLabel = remember(durationSec) {
+            VIDEO_DURATIONS.find { it.first == durationSec }?.second ?: "${durationSec}s"
         }
-        Text(
-            text = routeHint,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp)
-        )
-
-        // Aspect Ratio & Format chips
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 12.dp, vertical = 3.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                .padding(horizontal = 12.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            FilterChip(
-                selected = aspectRatio == "16:9",
-                onClick = { aspectRatio = "16:9" },
-                label = { Text("Landscape (16:9)", style = MaterialTheme.typography.labelSmall) },
-                modifier = Modifier.minimumInteractiveComponentSize()
-            )
-            FilterChip(
-                selected = aspectRatio == "9:16",
-                onClick = { aspectRatio = "9:16" },
-                label = { Text("Portrait (9:16)", style = MaterialTheme.typography.labelSmall) },
-                modifier = Modifier.minimumInteractiveComponentSize()
-            )
             Surface(
-                color = MaterialTheme.colorScheme.primaryContainer,
-                shape = RoundedCornerShape(8.dp)
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                shape = RoundedCornerShape(999.dp),
+                onClick = { showVideoSettingsSheet = true },
+                modifier = Modifier
+                    .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(999.dp))
+                    .minimumInteractiveComponentSize()
+                    .testTag("video_settings_pill")
             ) {
-                Text(
-                    "Video (MP4)",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp)
-                )
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Tune,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = "$aspectRatio • $durationLabel • ${selectedGenre.displayLabel}",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onBackground,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Icon(
+                        imageVector = Icons.Outlined.KeyboardArrowDown,
+                        contentDescription = "Open video settings",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
             }
-        }
 
-        // Genre / Anime / 3D / VFX chips
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 12.dp, vertical = 2.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            ChronosGenre.entries.forEach { genre ->
-                FilterChip(
-                    selected = selectedGenre == genre,
-                    onClick = { selectedGenre = genre },
-                    label = { Text(genre.displayLabel, style = MaterialTheme.typography.labelSmall) },
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .testTag("video_genre_${genre.name.lowercase()}")
-                )
-            }
-        }
-
-        // Exact Duration / Timing Selector (5s -> 10 min)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 12.dp, vertical = 2.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            VIDEO_DURATIONS.forEach { (sec, label) ->
-                FilterChip(
-                    selected = durationSec == sec,
-                    onClick = { durationSec = sec },
-                    label = { Text(label, style = MaterialTheme.typography.labelSmall) },
+            if (referencePath != null) {
+                Surface(
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    shape = RoundedCornerShape(999.dp),
+                    onClick = { referencePath = null },
                     modifier = Modifier.minimumInteractiveComponentSize()
-                )
-            }
-        }
-
-        if (referencePath != null) {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("Reference image attached", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                TextButton(onClick = { referencePath = null }) { Text("Remove") }
+                ) {
+                    Text(
+                        text = "Ref attached ×",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
             }
         }
 
@@ -484,6 +568,99 @@ fun VideoStudioScreen(
                     ) {
                         Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = "Generate video")
                     }
+                }
+            }
+        }
+    }
+
+    if (showVideoSettingsSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showVideoSettingsSheet = false },
+            sheetState = sheetState,
+            containerColor = MaterialTheme.colorScheme.background,
+            modifier = Modifier.testTag("video_settings_sheet")
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Text(
+                    text = "Video Settings",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onBackground
+                )
+
+                Text(
+                    text = if (durationSec <= 15 && hasByokVideoKey) {
+                        "Auto-route: BYOK Neural Video Clip (with Free Cinema MP4 fallback)"
+                    } else {
+                        "Auto-route: $0.00 Free AI Storyboard-to-Cinema MP4"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+
+                Text("Aspect Ratio", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf("16:9" to "Landscape (16:9)", "9:16" to "Portrait (9:16)", "1:1" to "Square (1:1)").forEach { (ratio, label) ->
+                        FilterChip(
+                            selected = aspectRatio == ratio,
+                            onClick = { aspectRatio = ratio },
+                            label = { Text(label) },
+                            modifier = Modifier.minimumInteractiveComponentSize()
+                        )
+                    }
+                }
+
+                Text("Visual Style", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    ChronosGenre.entries.forEach { genre ->
+                        FilterChip(
+                            selected = selectedGenre == genre,
+                            onClick = { selectedGenre = genre },
+                            label = { Text(genre.displayLabel) },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("video_genre_${genre.name.lowercase()}")
+                        )
+                    }
+                }
+
+                Text("Duration", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    VIDEO_DURATIONS.forEach { (sec, label) ->
+                        FilterChip(
+                            selected = durationSec == sec,
+                            onClick = { durationSec = sec },
+                            label = { Text(label) },
+                            modifier = Modifier.minimumInteractiveComponentSize()
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(4.dp))
+                Button(
+                    onClick = { showVideoSettingsSheet = false },
+                    modifier = Modifier.fillMaxWidth().minimumInteractiveComponentSize().testTag("video_settings_done")
+                ) {
+                    Text("Done", fontWeight = FontWeight.SemiBold)
                 }
             }
         }

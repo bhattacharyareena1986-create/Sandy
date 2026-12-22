@@ -50,8 +50,10 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.crash.CrashGuard
 import com.example.database.SuperMixedDatabase
+import com.example.diagnostics.ForensicErrorStore
 import com.example.network.LiveNetSource
 import com.example.network.NetworkStatus
 import com.example.repositories.NetMode
@@ -314,6 +316,41 @@ fun DiagnosticsCrashLogSectionContent(
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
+        val forensicRecords by ForensicErrorStore.recordsFlow.collectAsStateWithLifecycle()
+        val hasPendingCrash = remember(lastCrashText, forensicRecords.size) {
+            ForensicErrorStore.hasPendingCrashReport(context)
+        }
+        Text(
+            text = "Forensic session log: ${forensicRecords.size} error(s) buffered" +
+                if (hasPendingCrash) " • Uncaught report saved" else "",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            CopyErrorButton(
+                rawReport = ForensicErrorStore.formatFullDiagnosticBundle(context),
+                label = "Copy Full Diagnostic Log",
+                testTag = "settings_copy_full_diagnostic_log_button",
+                modifier = Modifier.weight(1f)
+            )
+            OutlinedButton(
+                onClick = {
+                    ForensicErrorStore.clearAllLogs(context)
+                    CrashGuard.clearLastCrashLog(context)
+                    lastCrashText = null
+                    Toast.makeText(context, "Diagnostic & crash logs cleared.", Toast.LENGTH_SHORT).show()
+                },
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("settings_clear_forensic_logs_button")
+            ) {
+                Text("Clear Logs", maxLines = 1)
+            }
+        }
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)

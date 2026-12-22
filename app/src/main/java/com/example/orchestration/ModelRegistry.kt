@@ -122,7 +122,10 @@ class ModelRegistry {
         val syncedProviderKeys: Set<String>
     )
 
-    fun syncFromRemoteGateway(entries: List<RemoteGatewayModel>): GatewayModelSyncResult {
+    fun syncFromRemoteGateway(
+        entries: List<RemoteGatewayModel>,
+        hasExplicitCerebrasKey: Boolean = false
+    ): GatewayModelSyncResult {
         var updated = 0
         var rejectedPaid = 0
         val syncedProviders = linkedSetOf<String>()
@@ -139,7 +142,7 @@ class ModelRegistry {
             val hosting = when (entry.provider.lowercase()) {
                 "groq" -> HostingProvider.GROQ
                 "gemini", "google" -> HostingProvider.FIREBASE_AI_LOGIC
-                "cerebras" -> HostingProvider.CEREBRAS
+                "cerebras" -> if (hasExplicitCerebrasKey) HostingProvider.CEREBRAS else continue
                 "openrouter" -> HostingProvider.OPENROUTER_FREE
                 "mistral" -> HostingProvider.MISTRAL_DIRECT
                 "nvidia", "nvidia_nim" -> HostingProvider.NVIDIA_NIM

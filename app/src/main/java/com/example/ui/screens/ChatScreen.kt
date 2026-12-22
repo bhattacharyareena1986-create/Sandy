@@ -51,6 +51,7 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.AddComment
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
+import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.Code
@@ -59,10 +60,12 @@ import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Stop
+import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material3.AlertDialog
@@ -149,6 +152,8 @@ import com.example.fusion.Neon4Engine
 import com.example.fusion.Opus55Engine
 import com.example.models.RankedModelItem
 import com.example.orchestration.IntelligentRouter
+import com.example.ui.components.EnhancerMode
+import com.example.ui.components.MagicEnhanceButton
 import com.example.ui.components.MarkdownMessageContent
 import com.example.ui.components.MessageBubble
 import com.example.ui.components.NetModeTogglePill
@@ -159,6 +164,7 @@ import com.example.ui.components.SourcesCheckedChip
 import com.example.ui.components.ThinkingDrawer
 import com.example.ui.components.ThinkingPowerSlider
 import com.example.ui.components.TopIntelligenceControlBar
+import com.example.ui.components.VoiceInputButton
 import com.example.ui.components.accessibleTaskStateLabel
 import com.example.ui.components.formatElapsedDuration
 import com.example.ui.components.taskStateStatusColor
@@ -343,6 +349,16 @@ fun ChatScreen(
                 enter = SuperMixedMotion.panelEnter(tokens.motion, reducedMotion),
                 exit = SuperMixedMotion.panelExit(tokens.motion, reducedMotion)
             ) {
+                val bannerErr = uiState.errorBanner.orEmpty()
+                if (bannerErr.isNotBlank()) {
+                    LaunchedEffect(bannerErr) {
+                        com.example.diagnostics.ForensicErrorStore.record(
+                            screenTag = "AppGenerator",
+                            module = "ChatWorkspace",
+                            summary = bannerErr
+                        )
+                    }
+                }
                 Surface(
                     color = MaterialTheme.colorScheme.errorContainer,
                     modifier = Modifier
@@ -350,26 +366,39 @@ fun ChatScreen(
                         .padding(horizontal = 16.dp, vertical = 4.dp),
                     shape = RoundedCornerShape(tokens.radii.sm)
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                    Column(
+                        modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        Text(
-                            text = uiState.errorBanner.orEmpty(),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
-                            modifier = Modifier.weight(1f)
-                        )
-                        IconButton(
-                            onClick = { viewModel.dismissErrorBanner() },
-                            modifier = Modifier.minimumInteractiveComponentSize()
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Icon(
-                                imageVector = Icons.Outlined.Close,
-                                contentDescription = "Dismiss error",
-                                tint = MaterialTheme.colorScheme.error,
-                                modifier = Modifier.size(16.dp)
+                            Text(
+                                text = bannerErr,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(
+                                onClick = { viewModel.dismissErrorBanner() },
+                                modifier = Modifier.minimumInteractiveComponentSize()
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Close,
+                                    contentDescription = "Dismiss error",
+                                    tint = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                        if (bannerErr.isNotBlank()) {
+                            com.example.ui.components.CopyErrorLogButton(
+                                screenTag = "AppGenerator",
+                                module = "ChatWorkspace",
+                                summary = bannerErr,
+                                testTag = "chat_copy_error_log_button"
                             )
                         }
                     }
@@ -1216,114 +1245,58 @@ private fun ChatConversationPane(
                 }
             }
 
-            // Compact unified AI Studio Utility Strip: Telemetry pill + Controls toggle + 4 Skill Presets
+            // Expandable AI Studio Controls Drawer (opened on demand via the compact mode pill menu)
             var showStudioControls by rememberSaveable { mutableStateOf(false) }
-            val activeModeLabel = if (preferences.connectionMode == com.example.repositories.ConnectionMode.SMART_GATEWAY &&
-                providerTelemetry.activeMode == "Gateway"
-            ) "Gateway" else "Direct"
-            val totalTok = (providerTelemetry.lastPromptTokens ?: 0) + (providerTelemetry.lastCompletionTokens ?: 0)
 
-            com.example.ui.components.StudioControlPanel(
-                systemInstructions = preferences.systemInstructions,
-                temperature = preferences.studioTemperature,
-                maxOutputTokens = preferences.studioMaxOutputTokens,
-                reasoningEnabled = preferences.studioReasoningEnabled,
-                jsonOutputMode = preferences.studioJsonOutputMode,
-                onSystemInstructionsChanged = onSystemInstructionsChanged,
-                onTemperatureChanged = onTemperatureChanged,
-                onMaxOutputTokensChanged = onMaxOutputTokensChanged,
-                onReasoningEnabledChanged = onReasoningEnabledChanged,
-                onJsonOutputModeChanged = onJsonOutputModeChanged,
-                externalExpanded = showStudioControls
-            )
-
-            if (!uiState.isGenerating || showStudioControls) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .testTag("skill_presets_bar"),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    // C.5 Live Provider Telemetry Pill
-                    Surface(
-                        color = tokens.colors.surfaceBackground,
-                        shape = RoundedCornerShape(tokens.radii.pill),
-                        modifier = Modifier
-                            .border(1.dp, tokens.colors.border, RoundedCornerShape(tokens.radii.pill))
-                            .testTag("provider_telemetry_strip")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            Text(
-                                text = activeModeLabel,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = if (activeModeLabel == "Gateway") tokens.colors.success else tokens.colors.primaryAccent
-                            )
-                            if (providerTelemetry.activeProvider != "Ready") {
-                                Text("· ${providerTelemetry.activeProvider}", style = MaterialTheme.typography.labelSmall, color = tokens.colors.primaryText)
-                            }
-                            if (providerTelemetry.lastLatencyMs > 0L) {
-                                Text("· ${providerTelemetry.lastLatencyMs}ms", style = MaterialTheme.typography.labelSmall, color = tokens.colors.secondaryAccent)
-                            }
-                            if (providerTelemetry.lastFallbackCount > 0) {
-                                Text("· ${providerTelemetry.lastFallbackCount}fb", style = MaterialTheme.typography.labelSmall, color = tokens.colors.warning)
-                            }
-                            if (totalTok > 0) {
-                                Text("· ~${totalTok}t", style = MaterialTheme.typography.labelSmall, color = tokens.colors.secondaryText)
-                            }
-                        }
-                    }
-
-                    // C.3 Compact AI Studio Controls Drawer Toggle
-                    FilterChip(
-                        selected = showStudioControls,
-                        onClick = { showStudioControls = !showStudioControls },
-                        label = {
-                            Text(
-                                text = "Controls · T${"%.1f".format(preferences.studioTemperature)}",
-                                style = MaterialTheme.typography.labelSmall
-                            )
-                        },
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("studio_control_panel_toggle")
+            AnimatedVisibility(visible = showStudioControls) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    com.example.ui.components.StudioControlPanel(
+                        systemInstructions = preferences.systemInstructions,
+                        temperature = preferences.studioTemperature,
+                        maxOutputTokens = preferences.studioMaxOutputTokens,
+                        reasoningEnabled = preferences.studioReasoningEnabled,
+                        jsonOutputMode = preferences.studioJsonOutputMode,
+                        onSystemInstructionsChanged = onSystemInstructionsChanged,
+                        onTemperatureChanged = onTemperatureChanged,
+                        onMaxOutputTokensChanged = onMaxOutputTokensChanged,
+                        onReasoningEnabledChanged = onReasoningEnabledChanged,
+                        onJsonOutputModeChanged = onJsonOutputModeChanged,
+                        externalExpanded = true
                     )
-
-                    // C.4 One-Tap Prompt & Skill Presets
-                    com.example.ui.components.SkillPreset.entries.forEach { preset ->
-                        val isSelected = uiState.activeSkillPreset == preset
-                        FilterChip(
-                            selected = isSelected,
-                            onClick = { onSelectSkillPreset(preset) },
-                            label = {
-                                Text(
-                                    text = preset.label,
-                                    style = MaterialTheme.typography.labelSmall
-                                )
-                            },
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .testTag("skill_preset_${preset.name.lowercase()}")
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .testTag("skill_presets_bar"),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        NetModeTogglePill(
+                            mode = uiState.netMode,
+                            isFetching = uiState.isLiveNetFetching,
+                            onClick = onCycleNetMode
                         )
+                        com.example.ui.components.SkillPreset.entries.forEach { preset ->
+                            val isSelected = uiState.activeSkillPreset == preset
+                            FilterChip(
+                                selected = isSelected,
+                                onClick = { onSelectSkillPreset(preset) },
+                                label = { Text(preset.label, style = MaterialTheme.typography.labelSmall) },
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("skill_preset_${preset.name.lowercase()}")
+                            )
+                        }
                     }
                 }
             }
 
-            ThinkingPowerSlider(
-                selectedPowerStop = uiState.powerStop,
-                enabled = !uiState.isGenerating,
-                onSelectPowerStop = onSelectPowerStop
-            )
-
             PromptComposer(
                 uiState = uiState,
                 isExhaustedLocked = isExhaustedLocked,
+                showStudioControls = showStudioControls,
+                onToggleStudioControls = { showStudioControls = !showStudioControls },
+                onSelectPowerStop = onSelectPowerStop,
                 onPromptChanged = onPromptChanged,
                 onCycleNetMode = onCycleNetMode,
                 onSend = onSend,
@@ -1725,7 +1698,7 @@ private fun EmptyChatWelcomeState(
     onSelectStarterType: (ProjectCreationType) -> Unit
 ) {
     val tokens = SuperMixedDesign.tokens
-    // STRICTLY 2 Quick-Start Chips ONLY: Build an Android app | Create a game
+    // STRICTLY 2 floating Quick-Start Pill Chips ONLY: Build an Android app | Create a game
     val starters = remember {
         listOf(
             ProjectCreationType.ANDROID_APP to "Build an Android app",
@@ -1737,7 +1710,7 @@ private fun EmptyChatWelcomeState(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 24.dp, vertical = 12.dp),
+            .padding(horizontal = 24.dp, vertical = 16.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
@@ -1746,35 +1719,32 @@ private fun EmptyChatWelcomeState(
             contentDescription = "Super Mixed Multi Model emblem",
             contentScale = ContentScale.Crop,
             modifier = Modifier
-                .size(tokens.icons.hero)
+                .size(56.dp)
                 .clip(CircleShape)
                 .border(1.5.dp, tokens.colors.surfaceAccentBorderGradient, CircleShape)
         )
-        Spacer(modifier = Modifier.height(14.dp))
+        Spacer(modifier = Modifier.height(16.dp))
         Text(
-            text = "What do you want to build today?",
-            style = MaterialTheme.typography.headlineSmall,
-            fontWeight = FontWeight.Bold,
+            text = "Build your ideas",
+            style = MaterialTheme.typography.headlineMedium,
+            fontWeight = FontWeight.SemiBold,
             color = tokens.colors.primaryText,
             modifier = Modifier.testTag("empty_state_heading")
         )
         Spacer(modifier = Modifier.height(6.dp))
-        Surface(
-            color = tokens.colors.elevatedBackground,
-            shape = RoundedCornerShape(tokens.radii.pill),
-            modifier = Modifier.border(1.dp, tokens.colors.border, RoundedCornerShape(tokens.radii.pill))
-        ) {
-            Text(
-                text = "$0.00 Free-Only MoA • $activeFreeProviders Active Provider(s)",
-                style = MaterialTheme.typography.labelMedium,
-                color = tokens.colors.secondaryAccent,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
-            )
-        }
-        Spacer(modifier = Modifier.height(16.dp))
+        Text(
+            text = if (activeFreeProviders > 0) {
+                "Apps, games, and interactive prototypes — ready to run."
+            } else {
+                "Add a free API key in Settings to start building."
+            },
+            style = MaterialTheme.typography.bodyMedium,
+            color = tokens.colors.secondaryText
+        )
+        Spacer(modifier = Modifier.height(22.dp))
         FlowRow(
             horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
             starters.forEach { (type, label) ->
@@ -1783,27 +1753,25 @@ private fun EmptyChatWelcomeState(
                 } else {
                     "starter_chip_game"
                 }
-                AssistChip(
+                Surface(
+                    color = tokens.colors.surfaceBackground,
+                    shape = RoundedCornerShape(999.dp),
+                    shadowElevation = 2.dp,
                     onClick = { onSelectStarterType(type) },
-                    label = {
-                        Text(
-                            text = label,
-                            style = MaterialTheme.typography.labelLarge
-                        )
-                    },
-                    colors = AssistChipDefaults.assistChipColors(
-                        containerColor = tokens.colors.surfaceBackground,
-                        labelColor = tokens.colors.primaryText
-                    ),
-                    border = AssistChipDefaults.assistChipBorder(
-                        enabled = true,
-                        borderColor = tokens.colors.border
-                    ),
                     modifier = Modifier
+                        .border(1.dp, tokens.colors.border, RoundedCornerShape(999.dp))
                         .minimumInteractiveComponentSize()
                         .tactilePressScale()
                         .testTag(chipTag)
-                )
+                ) {
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Medium,
+                        color = tokens.colors.primaryText,
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp)
+                    )
+                }
             }
         }
     }
@@ -2114,6 +2082,9 @@ private fun StreamingAssistantBubble(uiState: ChatUiState) {
 private fun PromptComposer(
     uiState: ChatUiState,
     isExhaustedLocked: Boolean,
+    showStudioControls: Boolean = false,
+    onToggleStudioControls: () -> Unit = {},
+    onSelectPowerStop: (PowerStop) -> Unit = {},
     onPromptChanged: (String) -> Unit,
     onCycleNetMode: () -> Unit = {},
     onSend: () -> Unit,
@@ -2127,32 +2098,27 @@ private fun PromptComposer(
     onClearImportedAttachments: () -> Unit
 ) {
     var showPlusMenu by remember { mutableStateOf(false) }
+    var showModeMenu by remember { mutableStateOf(false) }
+
+    val compactModeLabel = when (uiState.powerStop) {
+        PowerStop.DEFAULT -> "Default"
+        PowerStop.MAXIMUM_POWER -> "Plan"
+        PowerStop.ULTIMATE_MAX_POWER -> "Max"
+    }
 
     Column(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().imePadding(),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            NetModeTogglePill(
-                mode = uiState.netMode,
-                isFetching = uiState.isLiveNetFetching,
-                onClick = onCycleNetMode
+        if (uiState.isLiveNetFetching && !uiState.liveNetStatusNote.isNullOrBlank()) {
+            Text(
+                text = uiState.liveNetStatusNote.orEmpty(),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 8.dp)
             )
-            val note = uiState.liveNetStatusNote
-            if (uiState.isLiveNetFetching && !note.isNullOrBlank()) {
-                Text(
-                    text = note,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-            }
         }
         val attachedBitmap = uiState.attachedBitmap
         if (attachedBitmap != null) {
@@ -2362,7 +2328,7 @@ private fun PromptComposer(
                     onValueChange = onPromptChanged,
                     placeholder = {
                         Text(
-                            text = "Describe what you want Super Mixed to build or solve...",
+                            text = "What do you want to build today?",
                             style = MaterialTheme.typography.bodyLarge,
                             color = tokens.colors.secondaryText
                         )
@@ -2381,6 +2347,95 @@ private fun PromptComposer(
                     modifier = Modifier
                         .weight(1f)
                         .testTag("prompt_input")
+                )
+
+                // Compact Default / Plan / Max floating popup selector
+                Box {
+                    Surface(
+                        color = tokens.colors.elevatedBackground,
+                        shape = RoundedCornerShape(999.dp),
+                        onClick = { showModeMenu = true },
+                        enabled = !uiState.isGenerating,
+                        modifier = Modifier
+                            .border(1.dp, tokens.colors.border, RoundedCornerShape(999.dp))
+                            .minimumInteractiveComponentSize()
+                            .testTag("composer_mode_selector")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = compactModeLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = tokens.colors.primaryText
+                            )
+                            Icon(
+                                imageVector = Icons.Outlined.KeyboardArrowDown,
+                                contentDescription = "Select build mode",
+                                tint = tokens.colors.secondaryText,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+
+                    DropdownMenu(
+                        expanded = showModeMenu,
+                        onDismissRequest = { showModeMenu = false },
+                        containerColor = tokens.colors.surfaceBackground
+                    ) {
+                        val modeItems = listOf(
+                            Triple(PowerStop.DEFAULT, "Default", "Fast & balanced"),
+                            Triple(PowerStop.MAXIMUM_POWER, "Plan", "Thoughtful multi-step plan"),
+                            Triple(PowerStop.ULTIMATE_MAX_POWER, "Max", "Deep reasoning & checks")
+                        )
+                        modeItems.forEach { (stop, title, desc) ->
+                            val isSelected = uiState.powerStop == stop
+                            DropdownMenuItem(
+                                text = {
+                                    Column {
+                                        Text(title, fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium)
+                                        Text(desc, style = MaterialTheme.typography.labelSmall, color = tokens.colors.secondaryText)
+                                    }
+                                },
+                                trailingIcon = if (isSelected) {
+                                    { Icon(Icons.Outlined.Check, contentDescription = "Selected", tint = tokens.colors.primaryAccent) }
+                                } else null,
+                                onClick = {
+                                    showModeMenu = false
+                                    onSelectPowerStop(stop)
+                                },
+                                modifier = Modifier.testTag("composer_mode_${title.lowercase()}")
+                            )
+                        }
+                        HorizontalDivider(color = tokens.colors.divider)
+                        DropdownMenuItem(
+                            text = { Text(if (showStudioControls) "Hide Advanced Controls" else "Advanced Controls & Net") },
+                            leadingIcon = { Icon(Icons.Outlined.Tune, contentDescription = null) },
+                            onClick = {
+                                showModeMenu = false
+                                onToggleStudioControls()
+                            },
+                            modifier = Modifier.testTag("studio_control_panel_toggle")
+                        )
+                    }
+                }
+
+                MagicEnhanceButton(
+                    currentPrompt = uiState.promptInput,
+                    mode = EnhancerMode.PLAYGROUND,
+                    onEnhanced = onPromptChanged,
+                    testTag = "appgen_magic_enhance"
+                )
+
+                VoiceInputButton(
+                    onTranscript = { spoken ->
+                        val next = if (uiState.promptInput.isBlank()) spoken else "${uiState.promptInput} $spoken"
+                        onPromptChanged(next)
+                    },
+                    testTag = "appgen_mic_button"
                 )
 
                 if (uiState.isGenerating) {

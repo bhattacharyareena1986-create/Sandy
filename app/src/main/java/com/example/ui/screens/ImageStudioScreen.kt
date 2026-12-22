@@ -107,7 +107,7 @@ import com.example.multimodal.image.VisionQualityRefiner
 import com.example.data.models.ThinkingLevelOption
 import com.example.repositories.ThinkingLevelMode
 import com.example.repositories.ThinkingLevelPreferences
-import com.example.ui.components.DotMatrixLoaderCard
+import com.example.ui.components.CinematicGenerationLoaderCard
 import com.example.ui.components.EnhancerMode
 import com.example.ui.components.IMAGE_STARTERS
 import com.example.ui.components.MagicEnhanceButton
@@ -276,23 +276,16 @@ fun ImageStudioScreen(
                     val ratioFloat = ImageAspectRatio.entries.find { it.label == job.aspectRatio }?.ratioFloat ?: 1f
                     if (job.isActive) {
                         val parts = job.statusMessage.split("||", limit = 2)
-                        val stageLabel = parts.firstOrNull()?.takeIf { it.isNotBlank() }
+                        val stageLabel = parts.firstOrNull()?.takeIf { it.isNotBlank() } ?: "Synthesizing image..."
                         val brief = parts.getOrNull(1)?.takeIf { it.isNotBlank() }
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(
-                                text = job.prompt,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onBackground,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            DotMatrixLoaderCard(
-                                progressPercent = job.progressPercent,
-                                aspectRatioFloat = ratioFloat,
-                                statusLabelOverride = stageLabel,
-                                thinkingSummary = brief
-                            )
-                        }
+                        CinematicGenerationLoaderCard(
+                            title = stageLabel,
+                            prompt = job.prompt,
+                            progressPercent = job.progressPercent,
+                            aspectRatioFloat = ratioFloat,
+                            subtitle = brief ?: "Generating in background • Safe to switch tabs",
+                            testTag = "image_job_progress_card"
+                        )
                     } else if (job.status == "COMPLETED" && !job.outputFilePath.isNullOrBlank()) {
                         val file = File(job.outputFilePath)
                         AnimatedVisibility(visible = true, enter = fadeIn()) {
@@ -386,12 +379,20 @@ fun ImageStudioScreen(
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Text(job.prompt, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                val imgErr = job.errorMessage ?: "Image generation failed."
                                 Text(
-                                    text = job.errorMessage ?: "Image generation failed.",
+                                    text = imgErr,
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.error
+                                )
+                                com.example.ui.components.CopyErrorLogButton(
+                                    screenTag = "ImageStudio",
+                                    module = "LUMINA_APEX_X",
+                                    summary = "$imgErr (prompt=${job.prompt.take(120)})",
+                                    providerOrModel = job.modelUsed.ifBlank { null },
+                                    testTag = "image_copy_error_log_button"
                                 )
                             }
                         }

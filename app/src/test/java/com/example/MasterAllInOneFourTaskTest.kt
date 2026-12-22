@@ -280,6 +280,9 @@ class MasterAllInOneFourTaskTest {
         assertTrue(repo.observeAllConversations().first().isEmpty())
 
         // Undo snackbar restores conversation + both messages
+        composeRule.waitUntil(timeoutMillis = 5_000L) {
+            composeRule.onAllNodes(androidx.compose.ui.test.hasText("Undo")).fetchSemanticsNodes().isNotEmpty()
+        }
         composeRule.onNodeWithText("Undo").assertIsDisplayed().performClick()
         composeRule.waitForIdle()
 

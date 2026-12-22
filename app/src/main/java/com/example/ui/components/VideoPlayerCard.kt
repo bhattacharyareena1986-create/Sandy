@@ -83,6 +83,7 @@ fun VideoPlayerCard(
     var currentPosMs by remember { mutableLongStateOf(0L) }
     var durationMs by remember { mutableLongStateOf(0L) }
     var isFullscreen by remember { mutableStateOf(false) }
+    var releasedForRender by remember(videoFile.absolutePath) { mutableStateOf(false) }
     var playbackError by remember(videoFile.absolutePath) { mutableStateOf<String?>(null) }
 
     val exoPlayer = remember(videoFile.absolutePath) {
@@ -112,12 +113,29 @@ fun VideoPlayerCard(
                 durationMs = exoPlayer.duration.coerceAtLeast(0L)
             }
             override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                val msg = "${error.errorCodeName}: ${error.localizedMessage ?: "Playback failed"}"
                 playbackError = error.localizedMessage ?: "Playback failed"
                 isPlaying = false
+                com.example.diagnostics.ForensicErrorStore.record(
+                    screenTag = "VideoPlayer",
+                    module = "Media3ExoPlayer",
+                    summary = "$msg (file=${videoFile.name}, bytes=${videoFile.length()})",
+                    throwable = error,
+                    providerOrModel = modelBadge
+                )
             }
         }
+        val mainHandler = android.os.Handler(exoPlayer.applicationLooper)
         val preEncodeHook: () -> Unit = {
-            runCatching { exoPlayer.pause() }
+            mainHandler.post {
+                runCatching {
+                    currentPosMs = exoPlayer.currentPosition.coerceAtLeast(currentPosMs)
+                    exoPlayer.stop()
+                    exoPlayer.clearMediaItems()
+                    releasedForRender = true
+                    isPlaying = false
+                }
+            }
         }
         com.example.multimodal.video.VideoRenderPipeline.registerPlayerReleaseHook(preEncodeHook)
         exoPlayer.addListener(listener)
@@ -202,11 +220,24 @@ fun VideoPlayerCard(
                             .padding(16.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        Text(
-                            text = err,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Color.White
-                        )
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = err,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color.White
+                            )
+                            CopyErrorLogButton(
+                                screenTag = "VideoPlayer",
+                                module = "Media3ExoPlayer",
+                                summary = "$err (file=${videoFile.name}, bytes=${videoFile.length()})",
+                                providerOrModel = modelBadge,
+                                onDarkSurface = true,
+                                testTag = "video_player_copy_error_log_button"
+                            )
+                        }
                     }
                 }
             }
@@ -254,7 +285,22 @@ fun VideoPlayerCard(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(
                         onClick = {
-                            if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                            if (exoPlayer.isPlaying) {
+                                exoPlayer.pause()
+                            } else if (releasedForRender) {
+                                if (videoFile.exists() && videoFile.length() > 0L) {
+                                    exoPlayer.setMediaItem(MediaItem.fromUri(Uri.fromFile(videoFile)))
+                                    exoPlayer.prepare()
+                                    if (currentPosMs > 0L) exoPlayer.seekTo(currentPosMs)
+                                    releasedForRender = false
+                                    playbackError = null
+                                    exoPlayer.play()
+                                } else {
+                                    playbackError = "Video file unavailable on disk."
+                                }
+                            } else {
+                                exoPlayer.play()
+                            }
                         },
                         modifier = Modifier.minimumInteractiveComponentSize()
                     ) {

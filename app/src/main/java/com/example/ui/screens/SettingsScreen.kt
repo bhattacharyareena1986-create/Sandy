@@ -105,7 +105,9 @@ import com.example.models.RankedModelItem
 import com.example.repositories.AppThemeMode
 import com.example.repositories.CloudSyncStatus
 import com.example.repositories.ConnectionMode
+import androidx.compose.ui.graphics.Color
 import com.example.security.AuthMode
+import com.example.ui.components.AccountProfileCard
 import com.example.ui.components.ModelsAndFusionReportContent
 import com.example.ui.state.ProviderUiItem
 import com.example.ui.state.SettingsViewModel
@@ -140,6 +142,13 @@ fun SettingsScreen(
     onSignOutRequested: () -> Unit = {},
     authMode: AuthMode = AuthMode.LOCAL_OFFLINE,
     isPreviewSession: Boolean = false,
+    userDisplayName: String = "Local Creator",
+    userEmail: String? = null,
+    userPhotoUrl: String? = null,
+    isFirebaseReady: Boolean = false,
+    isAuthBusy: Boolean = false,
+    onEditLocalName: ((String) -> Unit)? = null,
+    onSignInWithGoogle: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val tokens = SuperMixedDesign.tokens
@@ -156,6 +165,7 @@ fun SettingsScreen(
     val userInfo by viewModel.userInfo.collectAsStateWithLifecycle()
 
     var selectedTab by remember { mutableStateOf(SettingsTab.ALL) }
+    var showAdvancedDiagnostics by remember { mutableStateOf(false) }
     var showDeleteHistoryConfirm by remember { mutableStateOf(false) }
     var showClearMemoriesConfirm by remember { mutableStateOf(false) }
     var pendingFrameworkSwitch by remember { mutableStateOf<TargetFramework?>(null) }
@@ -255,20 +265,22 @@ fun SettingsScreen(
                 }
             }
 
-            FlowRow(
-                modifier = Modifier
-                    .widthIn(max = 820.dp)
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                SettingsTab.entries.forEach { tab ->
-                    FilterChip(
-                        selected = selectedTab == tab,
-                        onClick = { selectedTab = tab },
-                        label = { Text(tab.label) },
-                        modifier = Modifier.testTag("settings_tab_${tab.name.lowercase()}")
-                    )
+            AnimatedVisibility(visible = showAdvancedDiagnostics) {
+                FlowRow(
+                    modifier = Modifier
+                        .widthIn(max = 820.dp)
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    SettingsTab.entries.forEach { tab ->
+                        FilterChip(
+                            selected = selectedTab == tab,
+                            onClick = { selectedTab = tab },
+                            label = { Text(tab.label) },
+                            modifier = Modifier.testTag("settings_tab_${tab.name.lowercase()}")
+                        )
+                    }
                 }
             }
 
@@ -281,7 +293,270 @@ fun SettingsScreen(
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 36.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                if (selectedTab == SettingsTab.ALL || selectedTab == SettingsTab.PROVIDERS || selectedTab == SettingsTab.FUSION_REPORT) {
+                // SECTION 1: ACCOUNT
+                item(key = "section_account_profile") {
+                    SettingsSectionCard(title = "Account") {
+                        AccountProfileCard(
+                            displayName = userInfo.first?.takeIf { it.isNotBlank() } ?: userDisplayName,
+                            email = userInfo.second?.takeIf { it.isNotBlank() } ?: userEmail,
+                            photoUrl = userPhotoUrl,
+                            authMode = authMode,
+                            isFirebaseReady = isFirebaseReady,
+                            isBusy = isAuthBusy,
+                            compact = false,
+                            onEditLocalName = onEditLocalName,
+                            onSignInWithGoogle = onSignInWithGoogle,
+                            onSignOut = onSignOutRequested
+                        )
+                    }
+                }
+
+                // SECTION 2: AI PROVIDERS & API KEYS (compact collapsible rows with honest status)
+                item(key = "section_providers_compact") {
+                    val keysLocked = uiState.isOwnerPasscodeConfigured && !uiState.isOwnerUnlocked
+                    val connectedCount = uiState.providers.count { it.isConfigured }
+                    SettingsSectionCard(title = "AI Providers & API Keys ($connectedCount/${uiState.providers.size} ready)") {
+                        Text(
+                            text = "Tap any provider to configure or test your key. Keys stay encrypted on device via Android Keystore.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        if (keysLocked) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.errorContainer,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    text = "Provider key editing is protected by Owner Settings. Unlock inside Advanced & Diagnostics below to edit keys.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.padding(10.dp)
+                                )
+                            }
+                        }
+                        uiState.providers.forEach { item ->
+                            ProviderConnectionCard(
+                                item = item,
+                                draftKey = keyDrafts[item.provider].orEmpty(),
+                                keysLocked = keysLocked,
+                                onDraftChange = { keyDrafts[item.provider] = it },
+                                onSaveKey = {
+                                    viewModel.saveProviderKey(item.provider, keyDrafts[item.provider].orEmpty())
+                                    keyDrafts[item.provider] = ""
+                                },
+                                onClearKey = { viewModel.clearProviderKey(item.provider) },
+                                onTestConnection = { viewModel.testProviderConnection(item.provider) },
+                                collapsible = true
+                            )
+                        }
+                        var videoByokExpanded by remember { mutableStateOf(false) }
+                        var quickVideoEndpoint by remember { mutableStateOf(viewModel.getByokVideoEndpoint()) }
+                        var quickVideoKey by remember { mutableStateOf("") }
+                        val hasQuickVideoByok = viewModel.hasByokVideoKey()
+                        val videoStatusBg = if (hasQuickVideoByok) Color(0xFFE6F4EA) else Color(0xFFFEF7E0)
+                        val videoStatusFg = if (hasQuickVideoByok) Color(0xFF137333) else Color(0xFFB06000)
+
+                        Surface(
+                            color = tokens.colors.elevatedBackground,
+                            shape = RoundedCornerShape(tokens.radii.md),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, tokens.colors.border, RoundedCornerShape(tokens.radii.md))
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .clickable { videoByokExpanded = !videoByokExpanded }
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("quick_byok_video_row"),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "BYOK Neural Video",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        Text(
+                                            text = "Hugging Face Wan 2.1, fal.ai, Replicate, or Custom",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Surface(color = videoStatusBg, shape = RoundedCornerShape(999.dp)) {
+                                            Text(
+                                                text = if (hasQuickVideoByok) "Connected" else "Optional",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = videoStatusFg,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                            )
+                                        }
+                                        Icon(
+                                            imageVector = if (videoByokExpanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                                            contentDescription = if (videoByokExpanded) "Collapse" else "Expand",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                                AnimatedVisibility(visible = videoByokExpanded) {
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        val presets = remember {
+                                            listOf(
+                                                "Hugging Face (Wan 2.1 / LTX-Video)" to "https://router.huggingface.co/fal-ai/fal-ai/wan/v2.1/text-to-video",
+                                                "fal.ai" to "https://queue.fal.run/fal-ai/wan/v2.1/text-to-video",
+                                                "Replicate" to "https://api.replicate.com/v1/predictions",
+                                                "Custom OpenAI-Compatible" to "https://api.example.com/v1/video/generations"
+                                            )
+                                        }
+                                        FlowRow(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            presets.forEach { (label, url) ->
+                                                FilterChip(
+                                                    selected = quickVideoEndpoint.trim().equals(url, ignoreCase = true),
+                                                    onClick = { quickVideoEndpoint = url },
+                                                    label = { Text(label, style = MaterialTheme.typography.labelSmall) },
+                                                    modifier = Modifier.minimumInteractiveComponentSize()
+                                                )
+                                            }
+                                        }
+                                        OutlinedTextField(
+                                            value = quickVideoEndpoint,
+                                            onValueChange = { quickVideoEndpoint = it },
+                                            enabled = !keysLocked,
+                                            label = { Text("Neural Video HTTPS Endpoint") },
+                                            singleLine = true,
+                                            modifier = Modifier.fillMaxWidth().testTag("quick_byok_video_endpoint_input")
+                                        )
+                                        OutlinedTextField(
+                                            value = quickVideoKey,
+                                            onValueChange = { quickVideoKey = it },
+                                            enabled = !keysLocked,
+                                            label = { Text(if (hasQuickVideoByok) "API Key (Saved — replace)" else "API Key") },
+                                            singleLine = true,
+                                            visualTransformation = PasswordVisualTransformation(),
+                                            modifier = Modifier.fillMaxWidth().testTag("quick_byok_video_key_input")
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            Button(
+                                                onClick = {
+                                                    viewModel.saveByokVideoConfig(quickVideoEndpoint, quickVideoKey)
+                                                    quickVideoKey = ""
+                                                },
+                                                enabled = !keysLocked && quickVideoEndpoint.isNotBlank(),
+                                                modifier = Modifier.testTag("quick_byok_video_save")
+                                            ) {
+                                                Text("Save")
+                                            }
+                                            if (hasQuickVideoByok) {
+                                                OutlinedButton(
+                                                    onClick = { viewModel.clearByokVideoKey() },
+                                                    enabled = !keysLocked
+                                                ) {
+                                                    Text("Clear Key")
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // SECTION 3: APPEARANCE & VOICE
+                item(key = "section_appearance_quick") {
+                    SettingsSectionCard(title = "Appearance & Voice") {
+                        Text("Theme", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            AppThemeMode.entries.forEach { mode ->
+                                FilterChip(
+                                    selected = prefs.themeMode == mode,
+                                    onClick = { viewModel.setThemeMode(mode) },
+                                    label = { Text(mode.label) },
+                                    modifier = Modifier.minimumInteractiveComponentSize().testTag("theme_chip_${mode.name.lowercase()}")
+                                )
+                            }
+                        }
+                        HorizontalDivider(color = tokens.colors.divider)
+                        Text("Voice & Response Language", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf("Auto-Detect", "English", "বাংলা (Bengali)").forEach { lang ->
+                                FilterChip(
+                                    selected = prefs.preferredLanguage == lang,
+                                    onClick = { viewModel.setPreferredLanguage(lang) },
+                                    label = { Text(lang) },
+                                    modifier = Modifier.minimumInteractiveComponentSize()
+                                )
+                            }
+                        }
+                        Text(
+                            text = "Read-Aloud playback speed (1.0x–2.0x) can be adjusted live from the Playground Read-Aloud bar.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                // SECTION 4: COLLAPSED ADVANCED & DIAGNOSTICS (preserves 100% of existing tools)
+                item(key = "section_advanced_toggle") {
+                    Surface(
+                        color = tokens.colors.surfaceBackground,
+                        shape = RoundedCornerShape(tokens.radii.lg),
+                        onClick = { showAdvancedDiagnostics = !showAdvancedDiagnostics },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .border(1.dp, tokens.colors.border, RoundedCornerShape(tokens.radii.lg))
+                            .minimumInteractiveComponentSize()
+                            .testTag("settings_advanced_toggle")
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = "Advanced & Diagnostics",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = tokens.colors.primaryText
+                                )
+                                Text(
+                                    text = "Verify All Models, QA Test, Smart Proxy, Memory Bank, Model Registry & BYOK presets",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = tokens.colors.secondaryText,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Icon(
+                                imageVector = if (showAdvancedDiagnostics) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                                contentDescription = if (showAdvancedDiagnostics) "Collapse advanced" else "Expand advanced",
+                                tint = tokens.colors.primaryAccent
+                            )
+                        }
+                    }
+                }
+
+                if (showAdvancedDiagnostics && (selectedTab == SettingsTab.ALL || selectedTab == SettingsTab.PROVIDERS || selectedTab == SettingsTab.FUSION_REPORT)) {
                     item(key = "section_super_mixed_active_fused") {
                         SuperMixedActiveFusedModelsCard(
                             activeCount = uiState.activeFusedModelsCount,
@@ -293,7 +568,7 @@ fun SettingsScreen(
                 }
 
                 // VERIFY ALL MODELS — HONEST LIVE DIAGNOSTIC RUNNER
-                if (selectedTab == SettingsTab.ALL || selectedTab == SettingsTab.PROVIDERS || selectedTab == SettingsTab.AUDIT) {
+                if (showAdvancedDiagnostics && (selectedTab == SettingsTab.ALL || selectedTab == SettingsTab.PROVIDERS || selectedTab == SettingsTab.AUDIT)) {
                     item(key = "section_verify_all_models") {
                         val verSummary = uiState.modelVerificationSummary
                         val verDateFmt = remember { SimpleDateFormat("MMM dd, HH:mm:ss", Locale.US) }
@@ -440,7 +715,7 @@ fun SettingsScreen(
                 }
 
                 // GEMINI TEST — AUTONOMOUS QA SUITE
-                if (selectedTab == SettingsTab.ALL || selectedTab == SettingsTab.PROVIDERS || selectedTab == SettingsTab.AUDIT) {
+                if (showAdvancedDiagnostics && (selectedTab == SettingsTab.ALL || selectedTab == SettingsTab.PROVIDERS || selectedTab == SettingsTab.AUDIT)) {
                     item(key = "section_gemini_test") {
                         val qaState = uiState.qaState
                         val activeReport = qaState.latestReport ?: uiState.savedQaReports.firstOrNull()
@@ -716,7 +991,7 @@ fun SettingsScreen(
                 }
 
                 // 1. AI PROVIDER CONNECTIONS & SMART CLOUDFLARE GATEWAY
-                if (selectedTab == SettingsTab.ALL || selectedTab == SettingsTab.PROVIDERS) {
+                if (showAdvancedDiagnostics && (selectedTab == SettingsTab.ALL || selectedTab == SettingsTab.PROVIDERS)) {
                     item(key = "section_providers") {
                         SettingsSectionCard(title = "1. AI Provider Connections (\$0.00 Free-Only)") {
                             Text(
@@ -1042,10 +1317,37 @@ fun SettingsScreen(
                                     )
                                 }
                             }
+                            Text(
+                                text = "Quick Endpoint Presets",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            val videoPresets = remember {
+                                listOf(
+                                    "Hugging Face (Wan 2.1 / LTX-Video)" to "https://router.huggingface.co/fal-ai/fal-ai/wan/v2.1/text-to-video",
+                                    "fal.ai" to "https://queue.fal.run/fal-ai/wan/v2.1/text-to-video",
+                                    "Replicate" to "https://api.replicate.com/v1/predictions",
+                                    "Custom OpenAI-Compatible" to "https://api.example.com/v1/video/generations"
+                                )
+                            }
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                videoPresets.forEach { (label, presetUrl) ->
+                                    FilterChip(
+                                        selected = videoEndpointDraft.trim().equals(presetUrl, ignoreCase = true),
+                                        onClick = { videoEndpointDraft = presetUrl },
+                                        label = { Text(label, style = MaterialTheme.typography.labelSmall) },
+                                        modifier = Modifier.minimumInteractiveComponentSize()
+                                    )
+                                }
+                            }
                             OutlinedTextField(
                                 value = videoEndpointDraft,
                                 onValueChange = { videoEndpointDraft = it },
-                                label = { Text("Neural Video HTTPS Endpoint (fal.ai / Replicate / Kie.ai)") },
+                                label = { Text("Neural Video HTTPS Endpoint (HF / fal.ai / Replicate / Custom)") },
                                 placeholder = { Text("https://api.example.com/v1/video/generations") },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth().testTag("byok_video_endpoint_input")
@@ -1249,7 +1551,7 @@ fun SettingsScreen(
                 }
 
                 // 2. MODELS & FUSION REPORT
-                if (selectedTab == SettingsTab.ALL || selectedTab == SettingsTab.FUSION_REPORT) {
+                if (showAdvancedDiagnostics && (selectedTab == SettingsTab.ALL || selectedTab == SettingsTab.FUSION_REPORT)) {
                     item(key = "section_models_and_fusion_report") {
                         SettingsSectionCard(title = "2. Models & Fusion Report") {
                             ModelsAndFusionReportContent(
@@ -1261,7 +1563,7 @@ fun SettingsScreen(
                 }
 
                 // 3 & 4: RANKED INDIVIDUAL MODELS (STRONGEST AVAILABLE FIRST) & MODEL POWER AUDIT
-                if (selectedTab == SettingsTab.ALL || selectedTab == SettingsTab.AUDIT) {
+                if (showAdvancedDiagnostics && (selectedTab == SettingsTab.ALL || selectedTab == SettingsTab.AUDIT)) {
                     item(key = "section_top5_ranking") {
                         SettingsSectionCard(title = "3. Ranked Individual Models (Strongest to Lightest)") {
                             Text(
@@ -1427,7 +1729,7 @@ fun SettingsScreen(
                 }
 
                 // 5 & 6: REQUEST INSPECTOR & QUOTA RECOVERY
-                if (selectedTab == SettingsTab.ALL || selectedTab == SettingsTab.INSPECTOR) {
+                if (showAdvancedDiagnostics && (selectedTab == SettingsTab.ALL || selectedTab == SettingsTab.INSPECTOR)) {
                     item(key = "section_request_inspector") {
                         SettingsSectionCard(title = "5. API Request Inspector (Sanitized)") {
                             Row(
@@ -1525,7 +1827,7 @@ fun SettingsScreen(
                 }
 
                 // 7, 8, 9, 10, 11, 12: AVAILABILITY, REGISTRY, HEALTH, USAGE, PRIVACY, HISTORY
-                if (selectedTab == SettingsTab.ALL || selectedTab == SettingsTab.REGISTRY) {
+                if (showAdvancedDiagnostics && (selectedTab == SettingsTab.ALL || selectedTab == SettingsTab.REGISTRY)) {
                     item(key = "section_availability") {
                         SettingsSectionCard(title = "7. Free Model Availability") {
                             uiState.registryModels.forEach { model ->
@@ -1880,7 +2182,7 @@ fun SettingsScreen(
                 }
 
                 // 13, 14, 15, 16, 17: ACCOUNT SYNC, THEME, LANGUAGE, ADVANCED FRAMEWORK, APP INFO, OWNER SETTINGS
-                if (selectedTab == SettingsTab.ALL || selectedTab == SettingsTab.SYSTEM) {
+                if (showAdvancedDiagnostics && (selectedTab == SettingsTab.ALL || selectedTab == SettingsTab.SYSTEM)) {
                     item(key = "section_cloud_vault") {
                         SettingsSectionCard(title = "13. Account & Cloud Sync") {
                             val readiness = remember(context) { viewModel.checkFirebaseAuthReadiness(context) }
@@ -2216,7 +2518,7 @@ fun SettingsScreen(
                     }
                 }
 
-                if (selectedTab == SettingsTab.ALL || selectedTab == SettingsTab.PROVIDERS || selectedTab == SettingsTab.SYSTEM) {
+                if (showAdvancedDiagnostics && (selectedTab == SettingsTab.ALL || selectedTab == SettingsTab.PROVIDERS || selectedTab == SettingsTab.SYSTEM)) {
                     item(key = "section_direct_apk_pwa") {
                         com.example.ui.components.DirectApkGitHubCard(
                             isTokenSaved = uiState.isGitHubTokenSaved,
@@ -2525,9 +2827,15 @@ private fun ProviderConnectionCard(
     onSaveKey: () -> Unit,
     onClearKey: () -> Unit,
     onTestConnection: () -> Unit,
-    isOptionalFrontier: Boolean = false
+    isOptionalFrontier: Boolean = false,
+    collapsible: Boolean = false
 ) {
     val tokens = SuperMixedDesign.tokens
+    var expanded by remember(item.provider) { mutableStateOf(!collapsible) }
+    val statusBg = if (item.isConfigured) Color(0xFFE6F4EA) else Color(0xFFFEF7E0)
+    val statusFg = if (item.isConfigured) Color(0xFF137333) else Color(0xFFB06000)
+    val statusText = if (item.isConfigured) "Connected" else "Setup needed"
+
     Surface(
         color = tokens.colors.elevatedBackground,
         shape = RoundedCornerShape(tokens.radii.md),
@@ -2540,7 +2848,18 @@ private fun ProviderConnectionCard(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(
+                        if (collapsible) {
+                            Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { expanded = !expanded }
+                                .minimumInteractiveComponentSize()
+                        } else {
+                            Modifier
+                        }
+                    ),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -2548,101 +2867,123 @@ private fun ProviderConnectionCard(
                     Text(
                         text = item.provider.displayName,
                         style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Text(
                         text = if (item.provider.requiresUserApiKey) {
                             item.maskedKeyPreview?.let { "Key saved: $it" }
                                 ?: if (isOptionalFrontier) {
-                                    "Optional official portal key (Android Keystore encrypted)"
+                                    "Optional official portal key"
                                 } else {
-                                    "Not configured (BYOK free tier)"
+                                    "Tap to add free API key"
                                 }
                         } else {
-                            "Built-in App Check attestation (no API key required)"
+                            if (item.isConfigured) "Active via Firebase or Gemini key" else "Add Gemini key or configure Firebase"
                         },
                         style = MaterialTheme.typography.bodySmall,
-                        color = if (item.isConfigured) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
-                if (item.isConfigured) {
-                    Icon(
-                        imageVector = Icons.Outlined.CheckCircle,
-                        contentDescription = "Configured",
-                        tint = MaterialTheme.colorScheme.secondary,
-                        modifier = Modifier.size(20.dp)
-                    )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Surface(color = statusBg, shape = RoundedCornerShape(999.dp)) {
+                        Text(
+                            text = statusText,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = statusFg,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                    if (collapsible) {
+                        Icon(
+                            imageVector = if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                            contentDescription = if (expanded) "Collapse" else "Expand",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
                 }
             }
 
-            if (item.provider.requiresUserApiKey) {
-                OutlinedTextField(
-                    value = draftKey,
-                    onValueChange = onDraftChange,
-                    enabled = !keysLocked,
-                    label = {
-                        Text(
-                            if (isOptionalFrontier) {
-                                "Enter ${item.provider.displayName} Official Key"
-                            } else {
-                                "Enter ${item.provider.displayName} Free API Key"
-                            }
+            AnimatedVisibility(visible = expanded) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (item.provider.requiresUserApiKey) {
+                        OutlinedTextField(
+                            value = draftKey,
+                            onValueChange = onDraftChange,
+                            enabled = !keysLocked,
+                            label = {
+                                Text(
+                                    if (isOptionalFrontier) {
+                                        "Enter ${item.provider.displayName} Official Key"
+                                    } else {
+                                        "Enter ${item.provider.displayName} Free API Key"
+                                    }
+                                )
+                            },
+                            visualTransformation = PasswordVisualTransformation(),
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("provider_key_input_${item.provider.id}")
                         )
-                    },
-                    visualTransformation = PasswordVisualTransformation(),
-                    singleLine = true,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("provider_key_input_${item.provider.id}")
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Button(
-                        onClick = onSaveKey,
-                        enabled = !keysLocked && draftKey.isNotBlank(),
-                        modifier = Modifier.testTag("save_key_${item.provider.id}")
-                    ) {
-                        Text("Save Key")
-                    }
-                    if (item.isConfigured) {
-                        OutlinedButton(
-                            onClick = onClearKey,
-                            enabled = !keysLocked
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Text("Clear")
+                            Button(
+                                onClick = onSaveKey,
+                                enabled = !keysLocked && draftKey.isNotBlank(),
+                                modifier = Modifier.testTag("save_key_${item.provider.id}")
+                            ) {
+                                Text("Save Key")
+                            }
+                            if (item.isConfigured) {
+                                OutlinedButton(
+                                    onClick = onClearKey,
+                                    enabled = !keysLocked
+                                ) {
+                                    Text("Clear")
+                                }
+                            }
                         }
                     }
-                }
-            }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                OutlinedButton(
-                    onClick = onTestConnection,
-                    enabled = !item.isTesting && item.isConfigured,
-                    modifier = Modifier.testTag("test_connection_${item.provider.id}")
-                ) {
-                    if (item.isTesting) {
-                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                    } else {
-                        Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.size(6.dp))
-                        Text(if (isOptionalFrontier) "Verify Access" else "Test Connection")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedButton(
+                            onClick = onTestConnection,
+                            enabled = !item.isTesting && item.isConfigured,
+                            modifier = Modifier.testTag("test_connection_${item.provider.id}")
+                        ) {
+                            if (item.isTesting) {
+                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            } else {
+                                Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.size(6.dp))
+                                Text(if (isOptionalFrontier) "Verify Access" else "Test Connection")
+                            }
+                        }
+                    }
+
+                    item.lastTestResult?.let { res ->
+                        Text(
+                            text = res.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (res.success) Color(0xFF137333) else MaterialTheme.colorScheme.error
+                        )
                     }
                 }
-            }
-
-            item.lastTestResult?.let { res ->
-                Text(
-                    text = res.message,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (res.success) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.error
-                )
             }
         }
     }

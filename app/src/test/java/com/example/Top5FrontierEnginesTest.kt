@@ -433,8 +433,13 @@ class Top5FrontierEnginesTest {
             }
         }
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("1. AI Provider Connections ($0.00 Free-Only)").assertIsDisplayed()
+        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("settings_advanced_toggle"))
+        composeRule.onNodeWithTag("settings_advanced_toggle").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("refresh_active_free_models_button"))
         composeRule.onNodeWithText("Refresh Free Models").assertIsDisplayed()
+        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasText("1. AI Provider Connections ($0.00 Free-Only)"))
+        composeRule.onNodeWithText("1. AI Provider Connections ($0.00 Free-Only)").assertIsDisplayed()
         composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("optional_paid_byok_toggle"))
         composeRule.onNodeWithTag("optional_paid_byok_toggle").assertIsDisplayed()
         composeRule.onNodeWithTag("optional_paid_byok_content").assertDoesNotExist()

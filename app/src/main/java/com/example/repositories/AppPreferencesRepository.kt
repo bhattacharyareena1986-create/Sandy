@@ -281,6 +281,15 @@ class AppPreferencesRepository(private val context: Context) {
         }
     }
 
+    suspend fun updateLocalDisplayName(name: String) {
+        val clean = name.trim().ifBlank { return }
+        runCatching {
+            context.appSettingsDataStore.edit {
+                it[Keys.USER_NAME] = clean
+            }
+        }
+    }
+
     suspend fun setThemeMode(mode: AppThemeMode) {
         runCatching { context.appSettingsDataStore.edit { it[Keys.THEME_MODE] = mode.name } }
     }

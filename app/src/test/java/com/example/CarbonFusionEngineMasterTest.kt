@@ -693,7 +693,12 @@ class CarbonFusionEngineMasterTest {
         }
         composeRule.waitForIdle()
 
+        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("settings_advanced_toggle"))
+        composeRule.onNodeWithTag("settings_advanced_toggle").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("refresh_active_free_models_button"))
         composeRule.onNodeWithText("Refresh Free Models").assertIsDisplayed()
+        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasText("1. AI Provider Connections ($0.00 Free-Only)"))
         composeRule.onNodeWithText("1. AI Provider Connections ($0.00 Free-Only)").assertIsDisplayed()
         composeRule.onNodeWithTag("paid_api_opt_in_switch").assertDoesNotExist()
         composeRule.onNodeWithTag("model_access_card_gemini-4-carbon").assertDoesNotExist()

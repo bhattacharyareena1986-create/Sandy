@@ -1,6 +1,14 @@
 package com.example.ui.screens
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -71,6 +79,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.database.MediaJobDao
 import com.example.multimodal.image.LuminaApexXEngine
 import com.example.multimodal.video.ChronosApexVEngine
+import com.example.security.AuthMode
+import com.example.ui.components.AccountProfileCard
 import com.example.ui.components.ModelSelectorDropdownPill
 import com.example.ui.state.ChatViewModel
 import kotlinx.coroutines.launch
@@ -94,8 +104,18 @@ enum class StudioMode(val label: String, val icon: ImageVector) {
 fun StudioNavigationShell(
     chatViewModel: ChatViewModel,
     mediaJobDao: MediaJobDao,
+    videoHistoryDao: com.example.database.VideoHistoryDao? = null,
     hasByokVideoKey: Boolean,
     onOpenSettings: () -> Unit,
+    userDisplayName: String = "Local Creator",
+    userEmail: String? = null,
+    userPhotoUrl: String? = null,
+    authMode: AuthMode = AuthMode.LOCAL_OFFLINE,
+    isFirebaseReady: Boolean = false,
+    isAuthBusy: Boolean = false,
+    onEditLocalName: ((String) -> Unit)? = null,
+    onSignInWithGoogle: () -> Unit = {},
+    onSignOut: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
@@ -292,7 +312,7 @@ fun StudioNavigationShell(
                             modifier = Modifier.size(20.dp)
                         )
                         Text(
-                            text = "API Keys & Smart Proxy Settings",
+                            text = "Settings & API Keys",
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.Medium,
                             color = MaterialTheme.colorScheme.onBackground,
@@ -300,6 +320,27 @@ fun StudioNavigationShell(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
+
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    AccountProfileCard(
+                        displayName = userDisplayName,
+                        email = userEmail,
+                        photoUrl = userPhotoUrl,
+                        authMode = authMode,
+                        isFirebaseReady = isFirebaseReady,
+                        isBusy = isAuthBusy,
+                        compact = true,
+                        onEditLocalName = onEditLocalName,
+                        onSignInWithGoogle = {
+                            scope.launch { drawerState.close() }
+                            onSignInWithGoogle()
+                        },
+                        onSignOut = {
+                            scope.launch { drawerState.close() }
+                            onSignOut()
+                        }
+                    )
                 }
             }
         }
@@ -423,19 +464,33 @@ fun StudioNavigationShell(
                 }
             }
 
-            // Active Studio Body
+            // Active Studio Body with silky 220ms fade+slide mode-switch transition
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                when (activeMode) {
-                    StudioMode.PLAYGROUND -> PlaygroundScreen(viewModel = chatViewModel)
-                    StudioMode.IMAGES -> ImageStudioScreen(mediaJobDao = mediaJobDao)
-                    StudioMode.VIDEO -> VideoStudioScreen(
-                        mediaJobDao = mediaJobDao,
-                        hasByokVideoKey = hasByokVideoKey
-                    )
-                    StudioMode.APP_GENERATION -> ChatScreen(
-                        viewModel = chatViewModel,
-                        onOpenSettings = onOpenSettings
-                    )
+                AnimatedContent(
+                    targetState = activeMode,
+                    transitionSpec = {
+                        val forward = targetState.ordinal >= initialState.ordinal
+                        val offsetSign = if (forward) 1 else -1
+                        (fadeIn(tween(220, easing = FastOutSlowInEasing)) +
+                            slideInHorizontally(tween(220, easing = FastOutSlowInEasing)) { fullW -> offsetSign * (fullW / 24) }) togetherWith
+                            (fadeOut(tween(170, easing = FastOutSlowInEasing)) +
+                                slideOutHorizontally(tween(170, easing = FastOutSlowInEasing)) { fullW -> -offsetSign * (fullW / 28) })
+                    },
+                    label = "studio_mode_transition"
+                ) { mode ->
+                    when (mode) {
+                        StudioMode.PLAYGROUND -> PlaygroundScreen(viewModel = chatViewModel)
+                        StudioMode.IMAGES -> ImageStudioScreen(mediaJobDao = mediaJobDao)
+                        StudioMode.VIDEO -> VideoStudioScreen(
+                            mediaJobDao = mediaJobDao,
+                            videoHistoryDao = videoHistoryDao,
+                            hasByokVideoKey = hasByokVideoKey
+                        )
+                        StudioMode.APP_GENERATION -> ChatScreen(
+                            viewModel = chatViewModel,
+                            onOpenSettings = onOpenSettings
+                        )
+                    }
                 }
             }
         }

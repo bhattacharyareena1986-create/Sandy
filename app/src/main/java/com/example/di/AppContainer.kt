@@ -349,12 +349,27 @@ class AppContainer(context: Context) {
     }
 
     init {
+        runCatching { credentialStore.seedFromBuildConfigIfEmpty() }
+            .onFailure { android.util.Log.w("AppContainer", "BuildConfig key auto-seed skipped", it) }
         runCatching { providerManager.refreshConfigurationStates() }
             .onFailure { android.util.Log.e("AppContainer", "refreshConfigurationStates failed", it) }
         QuotaRecoveryRuntimeBridge.providerManager = providerManager
         QuotaRecoveryRuntimeBridge.quotaRecoveryManager = quotaRecoveryManager
         runCatching { quotaRecoveryManager.recomputeUnifiedAvailability(providerManager.getConfiguredProviders()) }
         runCatching { powerAuditEngine.refreshStaticSnapshot() }
+        ioScope.launch {
+            runCatching {
+                val videoScenesDir = java.io.File(appContext.cacheDir, "video_scenes")
+                if (videoScenesDir.exists()) {
+                    videoScenesDir.deleteRecursively()
+                }
+                appContext.cacheDir.listFiles()?.forEach { f ->
+                    if (f.name.startsWith("cf_clean_ref_") || (f.isFile && f.name.endsWith(".tmp"))) {
+                        f.delete()
+                    }
+                }
+            }.onFailure { android.util.Log.w("AppContainer", "Temp render cache cleanup skipped", it) }
+        }
         ioScope.launch {
             runCatching {
                 preferencesRepository.preferencesFlow.collect { prefs ->

@@ -59,11 +59,13 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.diagnostics.ForensicErrorStore
 import com.example.repositories.AppPreferences
 import com.example.repositories.FirestoreSyncRepository
 import com.example.security.FirebaseReadiness
 import com.example.security.GoogleAuthManager
 import com.example.security.GoogleSignInOutcome
+import com.example.ui.components.CopyErrorLogButton
 import com.example.ui.theme.SuperMixedDesign
 import com.example.ui.theme.tactilePressScale
 import com.google.firebase.auth.FirebaseUser
@@ -290,7 +292,7 @@ fun AuthOnboardingGate(
                                 modifier = Modifier.size(18.dp)
                             )
                             Text(
-                                text = "Cloud Sign-In not configured in this build — Local Mode is ready to use immediately.",
+                                text = "Optional cloud sync requires app/google-services.json + SHA-1 in Firebase Console. Local Mode works immediately.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSecondaryContainer
                             )
@@ -299,18 +301,35 @@ fun AuthOnboardingGate(
                     Spacer(modifier = Modifier.height(14.dp))
                 }
 
-                if (errorMessage != null) {
+                errorMessage?.let { errText ->
+                    LaunchedEffect(errText) {
+                        ForensicErrorStore.record(
+                            screenTag = "AuthOnboarding",
+                            module = "GoogleSignIn",
+                            summary = errText
+                        )
+                    }
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
                         color = MaterialTheme.colorScheme.errorContainer,
                         shape = RoundedCornerShape(12.dp)
                     ) {
-                        Text(
-                            text = errorMessage.orEmpty(),
-                            color = MaterialTheme.colorScheme.onErrorContainer,
+                        Column(
                             modifier = Modifier.padding(12.dp),
-                            style = MaterialTheme.typography.bodySmall
-                        )
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = errText,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            CopyErrorLogButton(
+                                screenTag = "AuthOnboarding",
+                                module = "GoogleSignIn",
+                                summary = errText,
+                                testTag = "auth_copy_error_log_button"
+                            )
+                        }
                     }
                     Spacer(modifier = Modifier.height(14.dp))
                 }
@@ -360,7 +379,7 @@ fun AuthOnboardingGate(
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = "Continue in Local Mode (Offline & $0.00 Free)",
+                                    text = "Continue Immediately (Free Local Mode)",
                                     style = MaterialTheme.typography.labelLarge,
                                     fontWeight = FontWeight.Bold,
                                     textAlign = TextAlign.Center

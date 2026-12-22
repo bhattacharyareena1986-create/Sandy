@@ -106,10 +106,10 @@ class PlaygroundReadAloudEngine(
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
     private val cloudTtsClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
-            .connectTimeout(2500L, TimeUnit.MILLISECONDS)
-            .readTimeout(2800L, TimeUnit.MILLISECONDS)
-            .writeTimeout(2500L, TimeUnit.MILLISECONDS)
-            .callTimeout(2800L, TimeUnit.MILLISECONDS)
+            .connectTimeout(4000L, TimeUnit.MILLISECONDS)
+            .readTimeout(6500L, TimeUnit.MILLISECONDS)
+            .writeTimeout(3500L, TimeUnit.MILLISECONDS)
+            .callTimeout(7000L, TimeUnit.MILLISECONDS)
             .build()
     }
 
