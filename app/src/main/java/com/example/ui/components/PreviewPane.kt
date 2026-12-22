@@ -46,6 +46,7 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Fullscreen
 import androidx.compose.material.icons.outlined.FullscreenExit
@@ -115,6 +116,17 @@ private class PreviewJsErrorBridge(
     }
 }
 
+class PreviewErrorBridge(
+    private val onError: (String) -> Unit
+) {
+    @JavascriptInterface
+    fun reportError(message: String?) {
+        if (!message.isNullOrBlank()) {
+            onError(message.take(360))
+        }
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun PreviewPane(
@@ -141,6 +153,7 @@ fun PreviewPane(
     onExportQaGameplayVideo: (GeminiTestReportEntity) -> Unit = {},
     onCopyQaLiveLink: (GeminiTestReportEntity) -> Unit = {},
     onClearQaFeedback: () -> Unit = {},
+    onUpdateFileContent: (String, String) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val tokens = SuperMixedDesign.tokens
@@ -435,11 +448,13 @@ fun PreviewPane(
                 when (tab) {
                     PreviewSubTab.LIVE -> LivePreviewBody(
                         workspaceState = workspaceState,
-                        onReportConsoleError = onReportConsoleError
+                        onReportConsoleError = onReportConsoleError,
+                        onAutoFixError = onAutoFixError
                     )
                     PreviewSubTab.CODE -> CodeInspectorBody(
                         workspaceState = workspaceState,
-                        onSelectFile = onSelectFile
+                        onSelectFile = onSelectFile,
+                        onUpdateFileContent = onUpdateFileContent
                     )
                     PreviewSubTab.VERSIONS -> VersionsAndConsoleBody(
                         workspaceState = workspaceState,
@@ -507,19 +522,61 @@ fun PreviewPane(
 private fun LivePreviewBody(
     workspaceState: ProjectWorkspaceState,
     onReportConsoleError: (String) -> Unit,
+    onAutoFixError: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val html = workspaceState.previewHtml
     val markdown = workspaceState.markdownSummary
+    val latestError = workspaceState.runtimeConsoleErrors.lastOrNull()
 
     when {
         !html.isNullOrBlank() -> {
-            SandboxedHtmlWebView(
-                html = html,
-                refreshNonce = workspaceState.refreshNonce,
-                onRuntimeError = onReportConsoleError,
-                modifier = modifier.fillMaxSize()
-            )
+            Box(modifier = modifier.fillMaxSize()) {
+                SandboxedHtmlWebView(
+                    html = html,
+                    refreshNonce = workspaceState.refreshNonce,
+                    onRuntimeError = onReportConsoleError,
+                    modifier = Modifier.fillMaxSize()
+                )
+                if (!latestError.isNullOrBlank()) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        shape = RoundedCornerShape(20.dp),
+                        tonalElevation = 4.dp,
+                        shadowElevation = 4.dp,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                            .border(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.5f), RoundedCornerShape(20.dp))
+                            .testTag("preview_floating_autofix_pill")
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(start = 12.dp, end = 6.dp, top = 4.dp, bottom = 4.dp)
+                        ) {
+                            Text(
+                                text = latestError.take(54) + if (latestError.length > 54) "…" else "",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.weight(1f, fill = false),
+                                maxLines = 1
+                            )
+                            Button(
+                                onClick = onAutoFixError,
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("preview_floating_autofix_button")
+                            ) {
+                                Text(
+                                    text = "Error Detected — 1-Tap Auto Fix",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
         workspaceState.files.isNotEmpty() -> {
             CodeInspectorBody(workspaceState = workspaceState, onSelectFile = {}, modifier = modifier)
@@ -585,16 +642,39 @@ private fun SandboxedHtmlWebView(
             (function(){
               if (window.__smErrBound) return;
               window.__smErrBound = true;
+              var __smSeen = {};
+              function __smReport(msg) {
+                try {
+                  var text = String(msg || 'Runtime Error').slice(0, 320);
+                  if (__smSeen[text]) return;
+                  __smSeen[text] = true;
+                  if (window.PreviewErrorBridge && window.PreviewErrorBridge.reportError) {
+                    window.PreviewErrorBridge.reportError(text);
+                  } else if (window.AndroidPreviewBridge && window.AndroidPreviewBridge.onRuntimeError) {
+                    window.AndroidPreviewBridge.onRuntimeError(text);
+                  }
+                } catch (_) {}
+              }
               window.addEventListener('error', function(e) {
-                if (window.AndroidPreviewBridge && window.AndroidPreviewBridge.onRuntimeError) {
-                  window.AndroidPreviewBridge.onRuntimeError((e.message || 'JS Error') + ' (line ' + (e.lineno || 0) + ')');
-                }
+                var loc = e.filename ? (' @ ' + e.filename.split('/').pop() + ':' + (e.lineno || 0)) : (' (line ' + (e.lineno || 0) + ')');
+                __smReport((e.message || 'JS Error') + loc);
               });
               window.addEventListener('unhandledrejection', function(e) {
-                if (window.AndroidPreviewBridge && window.AndroidPreviewBridge.onRuntimeError) {
-                  window.AndroidPreviewBridge.onRuntimeError('Unhandled rejection: ' + (e.reason || 'unknown'));
-                }
+                var reason = (e.reason && e.reason.message) ? e.reason.message : (e.reason || 'unknown');
+                __smReport('Unhandled rejection: ' + reason);
               });
+              var origErr = console.error;
+              console.error = function() {
+                try {
+                  var parts = [];
+                  for (var i = 0; i < arguments.length; i++) {
+                    var a = arguments[i];
+                    parts.push(a && a.stack ? a.stack.split('\n')[0] : String(a));
+                  }
+                  __smReport('console.error: ' + parts.join(' '));
+                } catch (_) {}
+                return origErr.apply(console, arguments);
+              };
             })();
             </script>
         """.trimIndent()
@@ -652,6 +732,7 @@ private fun SandboxedHtmlWebView(
                     settings.allowContentAccess = false
                     settings.cacheMode = WebSettings.LOAD_NO_CACHE
                     addJavascriptInterface(PreviewJsErrorBridge(onRuntimeError), "AndroidPreviewBridge")
+                    addJavascriptInterface(PreviewErrorBridge(onRuntimeError), "PreviewErrorBridge")
                     webChromeClient = object : WebChromeClient() {
                         override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
                             if (consoleMessage?.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
@@ -697,6 +778,20 @@ private fun SandboxedHtmlWebView(
                     onRuntimeError("WebView load failed: ${err.localizedMessage ?: "unknown"}")
                 }
             }
+        },
+        onRelease = { view ->
+            val webView = view as? WebView ?: return@AndroidView
+            runCatching {
+                webView.stopLoading()
+                webView.removeJavascriptInterface("AndroidPreviewBridge")
+                webView.removeJavascriptInterface("PreviewErrorBridge")
+                webView.webChromeClient = null
+                webView.webViewClient = WebViewClient()
+                webView.loadUrl("about:blank")
+                webView.clearHistory()
+                webView.removeAllViews()
+                webView.destroy()
+            }
         }
     )
 }
@@ -706,6 +801,7 @@ private fun SandboxedHtmlWebView(
 private fun CodeInspectorBody(
     workspaceState: ProjectWorkspaceState,
     onSelectFile: (String) -> Unit,
+    onUpdateFileContent: (String, String) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val clipboard = LocalClipboardManager.current
@@ -725,14 +821,32 @@ private fun CodeInspectorBody(
 
     val activeFile = workspaceState.files.find { it.path == workspaceState.selectedFilePath }
         ?: workspaceState.files.first()
+    var isEditing by remember(activeFile.path) { mutableStateOf(false) }
+    var draftContent by remember(activeFile.path, activeFile.content) { mutableStateOf(activeFile.content) }
 
     Column(modifier = modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .testTag("workspace_file_tree_strip"),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             workspaceState.files.forEach { file ->
+                val lineCount = remember(file.content) { file.content.count { it == '\n' } + 1 }
                 FilterChip(
                     selected = file.path == activeFile.path,
                     onClick = { onSelectFile(file.path) },
-                    label = { Text(file.path, style = MaterialTheme.typography.labelSmall) }
+                    label = {
+                        Text(
+                            text = "${file.path} • ${lineCount}L",
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                    },
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("workspace_file_chip_${file.path.replace('/', '_')}")
                 )
             }
         }
@@ -756,25 +870,74 @@ private fun CodeInspectorBody(
                     Text(
                         text = "${activeFile.path} (${activeFile.language.uppercase()})",
                         style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
-                    IconButton(
-                        onClick = { clipboard.setText(AnnotatedString(activeFile.content)) },
-                        modifier = Modifier.minimumInteractiveComponentSize()
-                    ) {
-                        Icon(Icons.Outlined.ContentCopy, contentDescription = "Copy file code", modifier = Modifier.size(16.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (isEditing) {
+                            TextButton(
+                                onClick = {
+                                    onUpdateFileContent(activeFile.path, draftContent)
+                                    isEditing = false
+                                },
+                                modifier = Modifier.testTag("workspace_file_save_button")
+                            ) {
+                                Text("Save")
+                            }
+                            TextButton(
+                                onClick = {
+                                    draftContent = activeFile.content
+                                    isEditing = false
+                                }
+                            ) {
+                                Text("Cancel")
+                            }
+                        } else {
+                            IconButton(
+                                onClick = {
+                                    draftContent = activeFile.content
+                                    isEditing = true
+                                },
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("workspace_file_edit_button")
+                            ) {
+                                Icon(Icons.Outlined.Edit, contentDescription = "Edit file code", modifier = Modifier.size(16.dp))
+                            }
+                        }
+                        IconButton(
+                            onClick = { clipboard.setText(AnnotatedString(if (isEditing) draftContent else activeFile.content)) },
+                            modifier = Modifier.minimumInteractiveComponentSize()
+                        ) {
+                            Icon(Icons.Outlined.ContentCopy, contentDescription = "Copy file code", modifier = Modifier.size(16.dp))
+                        }
                     }
                 }
-                Text(
-                    text = activeFile.content,
-                    fontFamily = JetBrainsMonoFontFamily,
-                    style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier
-                        .weight(1f)
-                        .verticalScroll(rememberScrollState())
-                        .horizontalScroll(rememberScrollState())
-                        .padding(12.dp)
-                )
+                if (isEditing) {
+                    androidx.compose.material3.OutlinedTextField(
+                        value = draftContent,
+                        onValueChange = { draftContent = it },
+                        textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = JetBrainsMonoFontFamily),
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .padding(8.dp)
+                            .testTag("workspace_file_editor_input")
+                    )
+                } else {
+                    Text(
+                        text = activeFile.content,
+                        fontFamily = JetBrainsMonoFontFamily,
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier
+                            .weight(1f)
+                            .verticalScroll(rememberScrollState())
+                            .horizontalScroll(rememberScrollState())
+                            .padding(12.dp)
+                    )
+                }
             }
         }
     }

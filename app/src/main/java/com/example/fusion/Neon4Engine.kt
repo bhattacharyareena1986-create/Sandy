@@ -55,7 +55,7 @@ data class NeonRequestPayload(
     val thoughtSignatures: List<String> = emptyList(),
     val expectedOutputTokens: Int = 8_192,
     val background: Boolean = false,
-    val timeoutMs: Long = 900_000L
+    val timeoutMs: Long = Neon4Engine.MAX_INTERACTIVE_TIMEOUT_MS
 )
 
 object Neon4Engine {
@@ -63,7 +63,8 @@ object Neon4Engine {
     const val MODEL_ID = "gemini-4-neon"
     const val UNIFIED_CONTEXT_WINDOW_TOKENS = 1_048_576
     const val SYNC_OUTPUT_CAP_TOKENS = 65_536
-    const val MIN_CLIENT_TIMEOUT_MS = 900_000L // 15 minutes
+    const val MAX_INTERACTIVE_TIMEOUT_MS = 90_000L
+    const val MIN_CLIENT_TIMEOUT_MS = 900_000L // 15 minutes (strictly background mode)
 
     fun mapThinkingLevel(powerStop: PowerStop): String = when (powerStop) {
         PowerStop.DEFAULT -> "medium"
@@ -77,7 +78,8 @@ object Neon4Engine {
      * - NEVER emits temperature, top_p, top_k (all nullified).
      * - NEVER emits cachedContent (implicit caching only).
      * - Preserves previousInteractionId and exact thoughtSignatures untouched.
-     * - Sets background = true for >65,536 output tokens and enforces timeout >= 15 minutes.
+     * - Sets background = true for >65,536 output tokens and enforces 15m timeout ONLY for background jobs;
+     *   interactive requests are capped at 90s.
      */
     fun sanitizeNeonPayload(payload: NeonRequestPayload): NeonRequestPayload {
         val safeLevel = when (payload.thinkingLevel.trim().lowercase()) {
@@ -86,6 +88,11 @@ object Neon4Engine {
             else -> "high"
         }
         val needsBackground = payload.background || payload.expectedOutputTokens > SYNC_OUTPUT_CAP_TOKENS
+        val safeTimeoutMs = if (needsBackground) {
+            payload.timeoutMs.coerceAtLeast(MIN_CLIENT_TIMEOUT_MS)
+        } else {
+            payload.timeoutMs.coerceIn(5_000L, MAX_INTERACTIVE_TIMEOUT_MS)
+        }
         return payload.copy(
             model = MODEL_ID,
             thinkingLevel = safeLevel,
@@ -96,7 +103,7 @@ object Neon4Engine {
             previousInteractionId = payload.previousInteractionId,
             thoughtSignatures = payload.thoughtSignatures.distinct(),
             background = needsBackground,
-            timeoutMs = payload.timeoutMs.coerceAtLeast(MIN_CLIENT_TIMEOUT_MS)
+            timeoutMs = safeTimeoutMs
         )
     }
 

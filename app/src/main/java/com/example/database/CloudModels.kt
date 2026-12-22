@@ -13,7 +13,7 @@ data class UserProfileDoc(
     val userId: String = "",
     val displayName: String = "",
     val email: String = "",
-    val themeMode: String = "DARK",
+    val themeMode: String = "LIGHT",
     val preferredLanguage: String = "Auto-Detect",
     val selectedEngineId: String = "",
     val defaultThinkingMode: String = "CRITICAL",

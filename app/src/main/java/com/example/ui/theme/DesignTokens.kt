@@ -165,30 +165,30 @@ val DarkDesignTokens = SuperMixedColorTokens(
 
 val LightDesignTokens = SuperMixedColorTokens(
     isDark = false,
-    primaryBackground = DaylightBackground,
-    secondaryBackground = DaylightBackgroundSecondary,
-    elevatedBackground = DaylightSurfaceElevated,
-    surfaceBackground = DaylightSurface,
-    primaryText = LightTextPrimary,
-    secondaryText = LightTextSecondary,
-    mutedText = LightTextMuted,
-    primaryAccent = LightPrimary,
-    secondaryAccent = LightSecondary,
-    highlightAccent = CyanPrimary,
-    success = LightSecondary,
-    warning = LightWarning,
-    warningContainer = LightWarningContainer,
-    error = LightError,
-    info = LightPrimary,
-    disabled = LightDisabled,
-    focusIndicator = LightPrimary,
-    border = DaylightOutline,
-    divider = DaylightDivider,
-    glowPrimary = LightPrimary.copy(alpha = 0.16f),
-    glowSecondary = LightSecondary.copy(alpha = 0.14f),
-    overlayScrim = Color(0x990F172A)
+    primaryBackground = PureWhiteBackground,
+    secondaryBackground = PureWhiteSurface,
+    elevatedBackground = PureWhiteSurfaceElevated,
+    surfaceBackground = PureWhiteSurface,
+    primaryText = PureWhiteTextPrimary,
+    secondaryText = PureWhiteTextSecondary,
+    mutedText = PureWhiteTextMuted,
+    primaryAccent = GoogleBluePrimary,
+    secondaryAccent = PureWhiteSecondary,
+    highlightAccent = GoogleBluePrimary,
+    success = PureWhiteSecondary,
+    warning = PureWhiteWarning,
+    warningContainer = PureWhiteWarningContainer,
+    error = PureWhiteError,
+    info = GoogleBluePrimary,
+    disabled = PureWhiteDisabled,
+    focusIndicator = GoogleBluePrimary,
+    border = PureWhiteOutline,
+    divider = PureWhiteDivider,
+    glowPrimary = Color.Transparent,
+    glowSecondary = Color.Transparent,
+    overlayScrim = Color(0x661F1F1F)
 )
 
 val LocalSuperMixedDesignSystem = staticCompositionLocalOf {
-    SuperMixedDesignSystem(colors = DarkDesignTokens)
+    SuperMixedDesignSystem(colors = LightDesignTokens)
 }

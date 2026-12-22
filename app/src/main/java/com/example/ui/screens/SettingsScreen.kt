@@ -1,5 +1,7 @@
 package com.example.ui.screens
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -32,6 +34,7 @@ import androidx.compose.material.icons.outlined.BugReport
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.CloudSync
 import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.ExpandLess
@@ -72,7 +75,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -88,6 +93,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.BuildConfig
 import com.example.audit.GeminiQaStage
 import com.example.data.models.TargetFramework
+import com.example.di.AppContainer
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -98,6 +104,8 @@ import com.example.models.ProviderHealthSnapshot
 import com.example.models.RankedModelItem
 import com.example.repositories.AppThemeMode
 import com.example.repositories.CloudSyncStatus
+import com.example.repositories.ConnectionMode
+import com.example.security.AuthMode
 import com.example.ui.components.ModelsAndFusionReportContent
 import com.example.ui.state.ProviderUiItem
 import com.example.ui.state.SettingsViewModel
@@ -130,6 +138,7 @@ fun SettingsScreen(
     viewModel: SettingsViewModel,
     onNavigateBack: () -> Unit,
     onSignOutRequested: () -> Unit = {},
+    authMode: AuthMode = AuthMode.LOCAL_OFFLINE,
     isPreviewSession: Boolean = false,
     modifier: Modifier = Modifier
 ) {
@@ -148,11 +157,31 @@ fun SettingsScreen(
 
     var selectedTab by remember { mutableStateOf(SettingsTab.ALL) }
     var showDeleteHistoryConfirm by remember { mutableStateOf(false) }
+    var showClearMemoriesConfirm by remember { mutableStateOf(false) }
     var pendingFrameworkSwitch by remember { mutableStateOf<TargetFramework?>(null) }
     var inspectedSelection by remember { mutableStateOf<ModelInspectorSelection?>(null) }
     val keyDrafts = remember { mutableStateMapOf<HostingProvider, String>() }
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
+    val userMemoryRepository = remember(context) { AppContainer.getInstance(context).userMemoryRepository }
+    val savedMemories by userMemoryRepository.observeMemories().collectAsStateWithLifecycle(initialValue = emptyList())
+
+    val exportBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            viewModel.exportWorkspaceBackup(context, uri)
+        }
+    }
+
+    val importBackupLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importWorkspaceBackup(context, uri)
+        }
+    }
 
     Scaffold(
         modifier = modifier.fillMaxSize(),
@@ -686,10 +715,10 @@ fun SettingsScreen(
                     }
                 }
 
-                // 1. AI PROVIDER CONNECTIONS
+                // 1. AI PROVIDER CONNECTIONS & SMART CLOUDFLARE GATEWAY
                 if (selectedTab == SettingsTab.ALL || selectedTab == SettingsTab.PROVIDERS) {
                     item(key = "section_providers") {
-                        SettingsSectionCard(title = "1. AI Provider Connections ($0.00 Free-Only)") {
+                        SettingsSectionCard(title = "1. AI Provider Connections (\$0.00 Free-Only)") {
                             Text(
                                 text = "Google Gemini runs natively via Firebase AI Logic + App Check. Optional external free-tier APIs use Android Keystore encryption locally on your device.",
                                 style = MaterialTheme.typography.bodySmall,
@@ -723,6 +752,370 @@ fun SettingsScreen(
                                     onClearKey = { viewModel.clearProviderKey(item.provider) },
                                     onTestConnection = { viewModel.testProviderConnection(item.provider) }
                                 )
+                            }
+                        }
+                    }
+
+                    item(key = "section_smart_gateway") {
+                        var gatewayUrlDraft by remember(prefs.gatewayBaseUrl) { mutableStateOf(prefs.gatewayBaseUrl) }
+                        var gatewayTokenDraft by remember { mutableStateOf("") }
+                        SettingsSectionCard(title = "Smart Proxy Server (Cloudflare • \$0.00 Free Tier)") {
+                            Text(
+                                text = "Route requests through your self-hosted Cloudflare Worker for server-side key pooling and instant failover, or use Direct Mode with local Android Keystore keys.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                ConnectionMode.entries.forEach { mode ->
+                                    FilterChip(
+                                        selected = prefs.connectionMode == mode,
+                                        onClick = { viewModel.setConnectionMode(mode) },
+                                        label = { Text(mode.label) },
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("gateway_mode_${mode.name.lowercase()}")
+                                    )
+                                }
+                            }
+                            OutlinedTextField(
+                                value = gatewayUrlDraft,
+                                onValueChange = { gatewayUrlDraft = it },
+                                label = { Text("Gateway Base URL (https://...)") },
+                                placeholder = { Text("https://super-mixed-smart-gateway.yourname.workers.dev") },
+                                singleLine = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("gateway_url_input")
+                            )
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                OutlinedButton(
+                                    onClick = { viewModel.saveGatewayBaseUrl(gatewayUrlDraft) },
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("gateway_save_url_button")
+                                ) {
+                                    Text("Save URL")
+                                }
+                                if (prefs.gatewayBaseUrl.isNotBlank()) {
+                                    Text(
+                                        text = "Saved: ${prefs.gatewayBaseUrl}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier
+                                            .align(Alignment.CenterVertically)
+                                            .weight(1f)
+                                    )
+                                }
+                            }
+                            OutlinedTextField(
+                                value = gatewayTokenDraft,
+                                onValueChange = { gatewayTokenDraft = it },
+                                label = { Text("Gateway Client Token (Encrypted)") },
+                                placeholder = {
+                                    Text(
+                                        if (uiState.isGatewayTokenSaved) {
+                                            "Saved (${uiState.gatewayTokenMaskedPreview ?: "••••"}) — paste to replace"
+                                        } else {
+                                            "Matches GATEWAY_CLIENT_TOKEN Wrangler secret"
+                                        }
+                                    )
+                                },
+                                singleLine = true,
+                                visualTransformation = PasswordVisualTransformation(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("gateway_token_input")
+                            )
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Button(
+                                    onClick = {
+                                        viewModel.saveGatewayClientToken(gatewayTokenDraft)
+                                        gatewayTokenDraft = ""
+                                    },
+                                    enabled = gatewayTokenDraft.isNotBlank(),
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("gateway_save_token_button")
+                                ) {
+                                    Text("Save Token")
+                                }
+                                if (uiState.isGatewayTokenSaved) {
+                                    OutlinedButton(
+                                        onClick = { viewModel.saveGatewayClientToken("") },
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("gateway_clear_token_button")
+                                    ) {
+                                        Text("Clear")
+                                    }
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Auto-Fallback to Direct Mode",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        text = "Switch to local API keys automatically on Worker Error 1027, 5xx, DNS error, or timeout.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Switch(
+                                    checked = prefs.autoFallbackToDirect,
+                                    onCheckedChange = { viewModel.setAutoFallbackToDirect(it) },
+                                    modifier = Modifier.testTag("gateway_auto_fallback_switch")
+                                )
+                            }
+                            Button(
+                                onClick = { viewModel.testGatewayAndSyncModels() },
+                                enabled = !uiState.isTestingGateway,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("gateway_test_sync_button")
+                            ) {
+                                if (uiState.isTestingGateway) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp
+                                    )
+                                    Spacer(modifier = Modifier.size(8.dp))
+                                }
+                                Text(
+                                    text = if (uiState.isTestingGateway) "Testing & Syncing..." else "Test Connection & Sync Models"
+                                )
+                            }
+
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+                            var cfAccountDraft by remember { mutableStateOf(viewModel.getCloudflareAccountId()) }
+                            var cfTokenDraft by remember { mutableStateOf("") }
+                            var paidGeminiDraft by remember { mutableStateOf("") }
+                            var videoEndpointDraft by remember { mutableStateOf(viewModel.getByokVideoEndpoint()) }
+                            var videoKeyDraft by remember { mutableStateOf("") }
+                            val hasProxyReady = prefs.gatewayBaseUrl.startsWith("https://", ignoreCase = true) && viewModel.hasGatewayClientToken()
+                            val hasPaidGemini = viewModel.hasPaidGeminiBillingKey()
+                            val hasVideoByok = viewModel.hasByokVideoKey() && videoEndpointDraft.isNotBlank()
+
+                            Text(
+                                text = "Lumina & Chronos Multimodal Settings",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "Powers LUMINA APEX-X (Images) and CHRONOS APEX-V (Video). Free Cloud Mode uses $0.00 Cloudflare Workers AI; optional BYOK keys unlock Nano Banana 3 and Neural Video Clips.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+
+                            FlowRow(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Surface(
+                                    color = if (hasProxyReady) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                                    shape = RoundedCornerShape(999.dp)
+                                ) {
+                                    Text(
+                                        text = if (hasProxyReady) "Proxy: Free Cloud ($0.00)" else "Proxy: Not Set",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (hasProxyReady) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                    )
+                                }
+                                Surface(
+                                    color = if (hasPaidGemini) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                                    shape = RoundedCornerShape(999.dp)
+                                ) {
+                                    Text(
+                                        text = if (hasPaidGemini) "Nano Banana 3: Active (BYOK)" else "Images: Free Cloud Mode ($0.00)",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (hasPaidGemini) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                    )
+                                }
+                            }
+
+                            OutlinedTextField(
+                                value = cfAccountDraft,
+                                onValueChange = { cfAccountDraft = it },
+                                label = { Text("Cloudflare Account ID (optional direct $0.00 fallback)") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth().testTag("cf_account_id_input")
+                            )
+                            OutlinedTextField(
+                                value = cfTokenDraft,
+                                onValueChange = { cfTokenDraft = it },
+                                label = { Text(if (viewModel.hasCloudflareAiToken()) "Workers AI Token (Saved — enter to replace)" else "Workers AI API Token") },
+                                singleLine = true,
+                                visualTransformation = PasswordVisualTransformation(),
+                                modifier = Modifier.fillMaxWidth().testTag("cf_ai_token_input")
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = {
+                                        viewModel.saveCloudflareAiCredentials(cfAccountDraft, cfTokenDraft)
+                                        cfTokenDraft = ""
+                                    },
+                                    modifier = Modifier.minimumInteractiveComponentSize()
+                                ) {
+                                    Text("Save Workers AI")
+                                }
+                                if (viewModel.hasCloudflareAiToken()) {
+                                    OutlinedButton(
+                                        onClick = { viewModel.clearCloudflareAiToken() },
+                                        modifier = Modifier.minimumInteractiveComponentSize()
+                                    ) { Text("Clear") }
+                                }
+                            }
+
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+                            Text(
+                                text = "Optional BYOK Gemini Key (Nano Banana 3 / Veo)",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            OutlinedTextField(
+                                value = paidGeminiDraft,
+                                onValueChange = { paidGeminiDraft = it },
+                                label = { Text(if (hasPaidGemini) "Paid Gemini Key (Active BYOK — replace)" else "Paid Gemini API Key (optional)") },
+                                singleLine = true,
+                                visualTransformation = PasswordVisualTransformation(),
+                                modifier = Modifier.fillMaxWidth().testTag("lumina_paid_gemini_key_input")
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = {
+                                        if (paidGeminiDraft.isNotBlank()) {
+                                            viewModel.savePaidGeminiKey(paidGeminiDraft)
+                                            paidGeminiDraft = ""
+                                        }
+                                    },
+                                    modifier = Modifier.minimumInteractiveComponentSize()
+                                ) { Text("Save Gemini BYOK") }
+                                if (hasPaidGemini) {
+                                    OutlinedButton(
+                                        onClick = { viewModel.clearPaidGeminiKey() },
+                                        modifier = Modifier.minimumInteractiveComponentSize()
+                                    ) { Text("Clear") }
+                                }
+                            }
+
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Optional Neural Video Key",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Surface(
+                                    color = if (hasVideoByok) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                                    shape = RoundedCornerShape(999.dp)
+                                ) {
+                                    Text(
+                                        text = if (hasVideoByok) "Active (BYOK)" else "Free Cloud Mode ($0.00)",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (hasVideoByok) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+                            OutlinedTextField(
+                                value = videoEndpointDraft,
+                                onValueChange = { videoEndpointDraft = it },
+                                label = { Text("Neural Video HTTPS Endpoint (fal.ai / Replicate / Kie.ai)") },
+                                placeholder = { Text("https://api.example.com/v1/video/generations") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth().testTag("byok_video_endpoint_input")
+                            )
+                            OutlinedTextField(
+                                value = videoKeyDraft,
+                                onValueChange = { videoKeyDraft = it },
+                                label = { Text(if (viewModel.hasByokVideoKey()) "Neural Video API Key (Saved — replace)" else "Neural Video API Key") },
+                                singleLine = true,
+                                visualTransformation = PasswordVisualTransformation(),
+                                modifier = Modifier.fillMaxWidth().testTag("byok_video_key_input")
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = {
+                                        viewModel.saveByokVideoConfig(videoEndpointDraft, videoKeyDraft)
+                                        videoKeyDraft = ""
+                                    },
+                                    modifier = Modifier.minimumInteractiveComponentSize()
+                                ) {
+                                    Text("Save Video BYOK")
+                                }
+                                if (viewModel.hasByokVideoKey()) {
+                                    OutlinedButton(
+                                        onClick = { viewModel.clearByokVideoKey() },
+                                        modifier = Modifier.minimumInteractiveComponentSize()
+                                    ) { Text("Clear") }
+                                }
+                            }
+                            uiState.gatewayHealthResult?.let { health ->
+                                Surface(
+                                    color = if (health.ok) {
+                                        MaterialTheme.colorScheme.secondaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.errorContainer
+                                    },
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Text(
+                                            text = health.message,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = FontWeight.Medium,
+                                            color = if (health.ok) {
+                                                MaterialTheme.colorScheme.onSecondaryContainer
+                                            } else {
+                                                MaterialTheme.colorScheme.onErrorContainer
+                                            }
+                                        )
+                                        if (health.configuredProviders.isNotEmpty()) {
+                                            val summary = health.configuredProviders.entries.joinToString(" • ") { (k, v) ->
+                                                "${k.uppercase()}: ${if (v) "ON" else "OFF"}"
+                                            }
+                                            Text(
+                                                text = summary,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontFamily = JetBrainsMonoFontFamily,
+                                                color = if (health.ok) {
+                                                    MaterialTheme.colorScheme.onSecondaryContainer
+                                                } else {
+                                                    MaterialTheme.colorScheme.onErrorContainer
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1402,24 +1795,128 @@ fun SettingsScreen(
                             }
                         }
                     }
+
+                    item(key = "section_personal_memory_bank") {
+                        SettingsSectionCard(
+                            title = "Personal Memory Bank",
+                            modifier = Modifier.testTag("settings_memory_bank_card")
+                        ) {
+                            Text(
+                                text = "Saved facts (like your name, preferred language, and style) help Playground personalize replies across sessions. API keys and secrets are never stored here.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            if (savedMemories.isEmpty()) {
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        text = "No saved memories yet. Say your name or language preference in Playground (e.g. \"My name is Sandeep\").",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(12.dp)
+                                    )
+                                }
+                            } else {
+                                savedMemories.forEach { memory ->
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(start = 12.dp, top = 8.dp, bottom = 8.dp, end = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = memory.memoryKey.replace('_', ' ')
+                                                        .replaceFirstChar { it.uppercase() } + " • " + memory.category,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.primary,
+                                                    fontWeight = FontWeight.SemiBold
+                                                )
+                                                Text(
+                                                    text = memory.value,
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    fontWeight = FontWeight.Medium,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            IconButton(
+                                                onClick = {
+                                                    coroutineScope.launch {
+                                                        userMemoryRepository.deleteMemory(memory.id)
+                                                    }
+                                                },
+                                                modifier = Modifier.testTag("delete_memory_${memory.memoryKey}")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Outlined.Delete,
+                                                    contentDescription = "Delete memory ${memory.memoryKey}",
+                                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                OutlinedButton(
+                                    onClick = { showClearMemoriesConfirm = true },
+                                    modifier = Modifier.testTag("settings_clear_memories_button")
+                                ) {
+                                    Icon(Icons.Outlined.DeleteSweep, contentDescription = null, tint = MaterialTheme.colorScheme.error)
+                                    Spacer(Modifier.size(8.dp))
+                                    Text("Clear All Memories", color = MaterialTheme.colorScheme.error)
+                                }
+                            }
+                        }
+                    }
                 }
 
                 // 13, 14, 15, 16, 17: ACCOUNT SYNC, THEME, LANGUAGE, ADVANCED FRAMEWORK, APP INFO, OWNER SETTINGS
                 if (selectedTab == SettingsTab.ALL || selectedTab == SettingsTab.SYSTEM) {
                     item(key = "section_cloud_vault") {
-                        SettingsSectionCard(title = "13. Google Account & Cloud Vault Sync") {
-                            if (isPreviewSession) {
+                        SettingsSectionCard(title = "13. Account & Cloud Sync") {
+                            val readiness = remember(context) { viewModel.checkFirebaseAuthReadiness(context) }
+                            if (authMode == AuthMode.LOCAL_OFFLINE || isPreviewSession) {
                                 Text(
-                                    text = "Preview Mode (preview@local.dev)",
+                                    text = if (isPreviewSession) "Preview Mode (preview@local.dev)" else "Local Mode (Offline & $0.00 Free)",
                                     style = MaterialTheme.typography.titleSmall,
                                     fontWeight = FontWeight.SemiBold
                                 )
                                 Text(
-                                    text = "Google Sign-In & Cloud Vault auto-sync are bypassed in Emulator Preview so every workspace screen, formula, and provider runs locally. Real Google Sign-In remains mandatory on physical/release Android builds.",
+                                    text = if (readiness.isReady) {
+                                        "Your chats, settings, and projects persist locally in Room DB. Link a Google Account anytime for optional Cloud Vault sync without losing local data."
+                                    } else {
+                                        "Cloud Sign-In is not configured in this build. Local Mode is active and fully persisted on-device. Use Data & Backup (.json) below for reinstall-safe exports."
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.secondary,
-                                    modifier = Modifier.testTag("preview_session_notice")
+                                    modifier = Modifier.testTag(if (isPreviewSession) "preview_session_notice" else "local_mode_session_notice")
                                 )
+                                Button(
+                                    onClick = { viewModel.linkGoogleAccount(context) },
+                                    enabled = !uiState.isLinkingGoogle,
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("link_google_account_button")
+                                ) {
+                                    if (uiState.isLinkingGoogle) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp,
+                                            color = MaterialTheme.colorScheme.onPrimary
+                                        )
+                                        Spacer(Modifier.size(8.dp))
+                                    }
+                                    Text(if (readiness.isReady) "Link Google Account" else "Check / Link Google Account")
+                                }
                             } else {
                                 val displayName = userInfo.first ?: "Signed-in User"
                                 val email = userInfo.second ?: "Google Account"
@@ -1450,7 +1947,9 @@ fun SettingsScreen(
                                     OutlinedButton(
                                         onClick = { viewModel.syncCloudVaultNow() },
                                         enabled = cloudSyncStatus !is CloudSyncStatus.Syncing,
-                                        modifier = Modifier.testTag("sync_cloud_vault_button")
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("sync_cloud_vault_button")
                                     ) {
                                         Icon(Icons.Outlined.CloudSync, contentDescription = null, modifier = Modifier.size(16.dp))
                                         Spacer(Modifier.size(6.dp))
@@ -1458,10 +1957,60 @@ fun SettingsScreen(
                                     }
                                     OutlinedButton(
                                         onClick = onSignOutRequested,
-                                        modifier = Modifier.testTag("sign_out_button")
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("sign_out_button")
                                     ) {
                                         Text("Sign Out", color = MaterialTheme.colorScheme.error)
                                     }
+                                }
+                            }
+                        }
+                    }
+
+                    item(key = "section_data_backup") {
+                        SettingsSectionCard(title = "Data & Backup ($0.00 Local JSON)") {
+                            Text(
+                                text = "Reinstall-safe offline backup. Export or restore all Room DB chats, preferences, and saved HTML/code project snapshots as JSON.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            uiState.backupStatusMessage?.let { msg ->
+                                Text(
+                                    text = msg,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.secondary,
+                                    modifier = Modifier.testTag("backup_status_message")
+                                )
+                            }
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Button(
+                                    onClick = {
+                                        val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+                                        exportBackupLauncher.launch("super_mixed_backup_$stamp.json")
+                                    },
+                                    enabled = !uiState.isBackingUp,
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("export_workspace_backup_button")
+                                ) {
+                                    Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.size(6.dp))
+                                    Text("Export Workspace Backup (.json)")
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        importBackupLauncher.launch(arrayOf("application/json", "text/*"))
+                                    },
+                                    enabled = !uiState.isBackingUp,
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("import_workspace_backup_button")
+                                ) {
+                                    Text("Import Workspace Backup (.json)")
                                 }
                             }
                         }
@@ -1741,6 +2290,32 @@ fun SettingsScreen(
         )
     }
 
+    if (showClearMemoriesConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearMemoriesConfirm = false },
+            title = { Text("Clear All Memories?") },
+            text = { Text("This permanently deletes all saved personal memory facts from local Room storage.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        coroutineScope.launch {
+                            userMemoryRepository.clearAllMemories()
+                        }
+                        showClearMemoriesConfirm = false
+                    },
+                    modifier = Modifier.testTag("confirm_clear_memories_button")
+                ) {
+                    Text("Clear All", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearMemoriesConfirm = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
     pendingFrameworkSwitch?.let { targetFw ->
         AlertDialog(
             onDismissRequest = { pendingFrameworkSwitch = null },
@@ -1915,13 +2490,14 @@ private fun InspectorDetailRow(
 @Composable
 private fun SettingsSectionCard(
     title: String,
+    modifier: Modifier = Modifier,
     content: @Composable () -> Unit
 ) {
     val tokens = SuperMixedDesign.tokens
     Surface(
         color = tokens.colors.surfaceBackground,
         shape = RoundedCornerShape(tokens.radii.lg),
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .border(1.dp, tokens.colors.border, RoundedCornerShape(tokens.radii.lg))
     ) {

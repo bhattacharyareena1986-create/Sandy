@@ -1,0 +1,280 @@
+package com.example.media
+
+import android.content.Context
+import android.util.Base64
+import com.example.security.SecureCredentialStore
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+
+data class GeneratedImageResult(
+    val file: File,
+    val modelUsed: String
+)
+
+enum class ImageModelOption(val id: String, val label: String, val isFreeTier: Boolean) {
+    FLUX_SCHNELL("@cf/black-forest-labs/flux-1-schnell", "FLUX.1 Schnell (Free)", true),
+    FLUX_KLEIN("@cf/black-forest-labs/flux-2-klein-4b", "FLUX.2 Klein 4B (Free)", true),
+    GEMINI_IMAGEN("imagen-3.0-generate-002", "Gemini Imagen (BYOK)", false)
+}
+
+enum class ImageAspectRatio(val label: String, val width: Int, val height: Int, val ratioFloat: Float) {
+    SQUARE("1:1", 1024, 1024, 1f),
+    LANDSCAPE("16:9", 1280, 720, 16f / 9f),
+    PORTRAIT("9:16", 720, 1280, 9f / 16f),
+    FOUR_FIVE("4:5", 864, 1080, 4f / 5f),
+    FOUR_THREE("4:3", 1152, 864, 4f / 3f)
+}
+
+enum class ImageStylePreset(val label: String, val promptSuffix: String) {
+    PHOTOREALISTIC("Cinematic Photo", "photorealistic 35mm cinema still, ultra detailed, natural lighting, 8k photography"),
+    CINEMATIC("Cinema 8K", "cinematic 8K film still, dramatic volumetric lighting, shallow depth of field, anamorphic"),
+    ANIME("Anime / 2D", "high-budget Japanese anime feature frame, crisp cel shading, expressive dynamic lighting"),
+    CYBERPUNK("VFX Cyberpunk", "futuristic VFX cyberpunk neon night atmosphere, wet reflective streets, volumetric fog"),
+    LOGO_POSTER("Logo / Poster", "crisp editorial poster or minimalist vector logo, bold balanced layout, clean typography"),
+    THREE_D("3D Animation", "Pixar and Unreal Engine 5 stylized 3D animated render, physically based lighting, smooth shaders"),
+    FANTASY_CONCEPT("Fantasy Concept", "epic fantasy matte painting concept art, atmospheric perspective, dramatic god rays"),
+    ULTRA_PORTRAIT("Ultra Portrait", "editorial 85mm f/1.4 studio portrait photography, razor-sharp eyes, softbox catchlights"),
+    MINIMALIST("Minimalist", "clean minimalist vector design, balanced composition, soft palette")
+}
+
+/**
+ * Real $0.00-first Image Generation Repository.
+ * Order:
+ *  1) Cloudflare Smart Proxy `/v1/images/generations` (when gateway URL + client token are configured)
+ *  2) Direct Cloudflare Workers AI REST (`flux-1-schnell` -> `flux-2-klein-4b`, 10,000 free daily Neurons)
+ *  3) BYOK Gemini Imagen REST (only when user explicitly supplies their paid Gemini key & selects Imagen)
+ */
+class ImageGenerationRepository(
+    private val context: Context,
+    private val credentialStore: SecureCredentialStore,
+    private val gatewayBaseUrlProvider: () -> String,
+    private val httpClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        .callTimeout(30, TimeUnit.SECONDS)
+        .build()
+) {
+    private val jsonMedia = "application/json; charset=utf-8".toMediaType()
+
+    suspend fun generateImage(
+        prompt: String,
+        aspectRatio: ImageAspectRatio,
+        stylePreset: ImageStylePreset?,
+        modelOption: ImageModelOption,
+        referenceImagePath: String? = null,
+        onStage: (Int, String) -> Unit = { _, _ -> }
+    ): Result<GeneratedImageResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanPrompt = buildString {
+                append(prompt.trim())
+                if (stylePreset != null) {
+                    append(", ")
+                    append(stylePreset.promptSuffix)
+                }
+            }
+            require(cleanPrompt.isNotBlank()) { "Please enter an image prompt." }
+
+            onStage(20, "Sketching it out...")
+
+            // BYOK Gemini Imagen explicitly requested
+            if (modelOption == ImageModelOption.GEMINI_IMAGEN) {
+                val paidKey = credentialStore.getPaidGeminiKey()
+                    ?: error("Gemini Imagen requires your BYOK Gemini API key in Settings.")
+                onStage(55, "Making the first draft...")
+                val bytes = callGeminiImagen(cleanPrompt, aspectRatio, paidKey)
+                onStage(92, "Finalizing high-res image...")
+                val file = writeImageBytes(bytes, "png")
+                return@runCatching GeneratedImageResult(file, "Gemini Imagen (BYOK)")
+            }
+
+            // 1. Primary $0.00 backend: Cloudflare Worker Smart Proxy `/v1/images/generations`
+            val gatewayUrl = gatewayBaseUrlProvider().trim().trimEnd('/')
+            val gatewayToken = credentialStore.getGatewayClientToken()?.trim().orEmpty()
+            var proxyError: String? = null
+            if (gatewayUrl.startsWith("https://", ignoreCase = true) && gatewayToken.isNotEmpty()) {
+                onStage(45, "Making the first draft...")
+                val proxyRes = runCatching {
+                    callCloudflareProxy(
+                        baseUrl = gatewayUrl,
+                        clientToken = gatewayToken,
+                        prompt = cleanPrompt,
+                        modelId = modelOption.id,
+                        width = aspectRatio.width,
+                        height = aspectRatio.height,
+                        referenceImagePath = referenceImagePath
+                    )
+                }
+                if (proxyRes.isSuccess) {
+                    val (bytes, usedModel) = proxyRes.getOrThrow()
+                    onStage(92, "Finalizing high-res image...")
+                    return@runCatching GeneratedImageResult(writeImageBytes(bytes, "png"), usedModel)
+                } else {
+                    proxyError = proxyRes.exceptionOrNull()?.localizedMessage
+                }
+            }
+
+            // 2. Fallback $0.00 backend: Direct Cloudflare Workers AI REST API
+            val accountId = credentialStore.getCloudflareAccountId()?.trim().orEmpty()
+            val cfToken = credentialStore.getCloudflareAiToken()?.trim().orEmpty()
+            if (accountId.isNotEmpty() && cfToken.isNotEmpty()) {
+                val chain = listOf(
+                    modelOption.id,
+                    ImageModelOption.FLUX_SCHNELL.id,
+                    ImageModelOption.FLUX_KLEIN.id
+                ).distinct()
+                var lastErr = "Cloudflare Workers AI request failed."
+                for ((idx, modelId) in chain.withIndex()) {
+                    onStage(55 + idx * 15, if (idx == 0) "Refining details..." else "Switching to backup FLUX model...")
+                    val directRes = runCatching {
+                        callCloudflareDirect(accountId, cfToken, modelId, cleanPrompt, aspectRatio.width, aspectRatio.height)
+                    }
+                    if (directRes.isSuccess) {
+                        onStage(94, "Finalizing high-res image...")
+                        return@runCatching GeneratedImageResult(writeImageBytes(directRes.getOrThrow(), "png"), modelId)
+                    } else {
+                        lastErr = directRes.exceptionOrNull()?.localizedMessage ?: lastErr
+                    }
+                }
+                error(lastErr)
+            }
+
+            val reason = buildString {
+                append("No image backend configured. ")
+                append("Add your Cloudflare Smart Proxy URL + Token OR your Cloudflare Account ID + Workers AI Token in Settings.")
+                if (!proxyError.isNullOrBlank()) append(" (Last proxy error: $proxyError)")
+            }
+            error(reason)
+        }
+    }
+
+    private fun callCloudflareProxy(
+        baseUrl: String,
+        clientToken: String,
+        prompt: String,
+        modelId: String,
+        width: Int,
+        height: Int,
+        referenceImagePath: String?
+    ): Pair<ByteArray, String> {
+        val payload = JSONObject()
+            .put("prompt", prompt)
+            .put("model", modelId)
+            .put("width", width)
+            .put("height", height)
+            .put("steps", 4)
+        if (!referenceImagePath.isNullOrBlank()) {
+            val refFile = File(referenceImagePath)
+            if (refFile.exists() && refFile.length() in 1..(4 * 1024 * 1024)) {
+                payload.put("image", Base64.encodeToString(refFile.readBytes(), Base64.NO_WRAP))
+            }
+        }
+        val req = Request.Builder()
+            .url("$baseUrl/v1/images/generations")
+            .header("Authorization", "Bearer $clientToken")
+            .header("Content-Type", "application/json")
+            .post(payload.toString().toRequestBody(jsonMedia))
+            .build()
+
+        httpClient.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                val errMsg = runCatching {
+                    JSONObject(raw).optJSONObject("error")?.optString("message")
+                }.getOrNull()?.takeIf { it.isNotBlank() } ?: "HTTP ${resp.code}"
+                error("Proxy image error: $errMsg")
+            }
+            val json = JSONObject(raw)
+            val b64 = json.optJSONArray("data")?.optJSONObject(0)?.optString("b64_json").orEmpty()
+            if (b64.isBlank()) error("Proxy returned empty image data.")
+            val usedModel = json.optString("model_used").ifBlank { modelId }
+            return Base64.decode(b64, Base64.DEFAULT) to usedModel
+        }
+    }
+
+    private fun callCloudflareDirect(
+        accountId: String,
+        apiToken: String,
+        modelId: String,
+        prompt: String,
+        width: Int,
+        height: Int
+    ): ByteArray {
+        val url = "https://api.cloudflare.com/client/v4/accounts/$accountId/ai/run/$modelId"
+        val payload = JSONObject()
+            .put("prompt", prompt)
+            .put("num_steps", 4)
+            .put("width", width)
+            .put("height", height)
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer $apiToken")
+            .header("Content-Type", "application/json")
+            .post(payload.toString().toRequestBody(jsonMedia))
+            .build()
+
+        httpClient.newCall(req).execute().use { resp ->
+            val contentType = resp.header("Content-Type").orEmpty().lowercase()
+            if (!resp.isSuccessful) {
+                val bodyErr = resp.body?.string().orEmpty().take(240)
+                error("Cloudflare AI HTTP ${resp.code}: $bodyErr")
+            }
+            if (contentType.startsWith("image/")) {
+                return resp.body?.bytes() ?: error("Empty image stream.")
+            }
+            val json = JSONObject(resp.body?.string().orEmpty())
+            val b64 = json.optJSONObject("result")?.optString("image").orEmpty()
+            if (b64.isBlank()) error("Cloudflare AI response missing base64 image.")
+            return Base64.decode(b64, Base64.DEFAULT)
+        }
+    }
+
+    private fun callGeminiImagen(
+        prompt: String,
+        aspectRatio: ImageAspectRatio,
+        apiKey: String
+    ): ByteArray {
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/imagen-3.0-generate-002:predict"
+        val payload = JSONObject()
+            .put("instances", org.json.JSONArray().put(JSONObject().put("prompt", prompt)))
+            .put(
+                "parameters",
+                JSONObject()
+                    .put("sampleCount", 1)
+                    .put("aspectRatio", aspectRatio.label)
+            )
+        val req = Request.Builder()
+            .url(url)
+            .header("x-goog-api-key", apiKey)
+            .header("Content-Type", "application/json")
+            .post(payload.toString().toRequestBody(jsonMedia))
+            .build()
+
+        httpClient.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) error("Gemini Imagen HTTP ${resp.code}: ${raw.take(200)}")
+            val b64 = JSONObject(raw)
+                .optJSONArray("predictions")
+                ?.optJSONObject(0)
+                ?.optString("bytesBase64Encoded")
+                .orEmpty()
+            if (b64.isBlank()) error("Gemini Imagen returned empty predictions.")
+            return Base64.decode(b64, Base64.DEFAULT)
+        }
+    }
+
+    private fun writeImageBytes(bytes: ByteArray, ext: String): File {
+        val outFile = File(MediaExportHelper.imagesDir(context), "img_${UUID.randomUUID()}.$ext")
+        FileOutputStream(outFile).use { it.write(bytes) }
+        return outFile
+    }
+}

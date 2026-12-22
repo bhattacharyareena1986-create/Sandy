@@ -76,7 +76,8 @@ class NetworkMonitor(
         val computed = runCatching {
             val active = cm.activeNetwork ?: return@runCatching NetworkStatus.OFFLINE
             val caps = cm.getNetworkCapabilities(active) ?: return@runCatching NetworkStatus.OFFLINE
-            val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
             if (!hasInternet) return@runCatching NetworkStatus.OFFLINE
             when {
                 caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
@@ -96,7 +97,7 @@ class NetworkMonitor(
                 }
                 else -> NetworkStatus.ONLINE_WIFI
             }
-        }.getOrDefault(NetworkStatus.ONLINE_WIFI)
+        }.getOrDefault(NetworkStatus.OFFLINE)
         _status.value = computed
         return computed
     }

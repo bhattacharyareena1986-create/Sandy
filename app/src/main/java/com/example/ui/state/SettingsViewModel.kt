@@ -51,10 +51,15 @@ import com.example.repositories.AppPreferences
 import com.example.repositories.AppPreferencesRepository
 import com.example.repositories.AppThemeMode
 import com.example.repositories.CloudSyncStatus
+import com.example.repositories.ConnectionMode
 import com.example.repositories.ConversationRepository
 import com.example.repositories.FirestoreSyncRepository
 import com.example.repositories.NetMode
+import com.example.providers.GatewayHealthResult
+import com.example.repositories.WorkspaceBackupManager
+import com.example.security.FirebaseReadiness
 import com.example.security.GoogleAuthManager
+import com.example.security.GoogleSignInOutcome
 import com.example.security.OwnerAuthManager
 import com.example.security.SecureCredentialStore
 import com.example.workspace.ProjectWorkspaceManager
@@ -156,7 +161,14 @@ data class SettingsUiState(
     val networkStatus: NetworkStatus = NetworkStatus.ONLINE_WIFI,
     val isTestingLiveNet: Boolean = false,
     val liveNetTestResult: LiveNetConnectionTestResult? = null,
-    val liveNetCacheCount: Int = 0
+    val liveNetCacheCount: Int = 0,
+    val isLinkingGoogle: Boolean = false,
+    val isBackingUp: Boolean = false,
+    val backupStatusMessage: String? = null,
+    val isGatewayTokenSaved: Boolean = false,
+    val gatewayTokenMaskedPreview: String? = null,
+    val isTestingGateway: Boolean = false,
+    val gatewayHealthResult: GatewayHealthResult? = null
 )
 
 class SettingsViewModel(
@@ -182,7 +194,8 @@ class SettingsViewModel(
     private val modelVerificationRunner: ModelVerificationRunner? = null,
     private val gitHubApkBuilderService: com.example.workspace.GitHubApkBuilderService = com.example.workspace.GitHubApkBuilderService(),
     private val networkMonitor: NetworkMonitor? = null,
-    private val liveNetEngine: LiveNetEngine? = null
+    private val liveNetEngine: LiveNetEngine? = null,
+    private val workspaceBackupManager: WorkspaceBackupManager? = null
 ) : ViewModel() {
 
     private val probeResultsByModel = mutableMapOf<String, ModelProbeResult>()
@@ -261,10 +274,13 @@ class SettingsViewModel(
             }
         }
         viewModelScope.launch {
+            val gwTok = credentialStore.getGatewayClientToken()
             _uiState.update {
                 it.copy(
                     isGitHubTokenSaved = !credentialStore.getGitHubToken().isNullOrBlank(),
-                    liveNetCacheCount = liveNetEngine?.cacheSize() ?: 0
+                    liveNetCacheCount = liveNetEngine?.cacheSize() ?: 0,
+                    isGatewayTokenSaved = !gwTok.isNullOrBlank(),
+                    gatewayTokenMaskedPreview = gwTok?.let { tok -> maskSecret(tok) }
                 )
             }
             gitHubApkBuilderService.state.collect { st ->
@@ -1006,11 +1022,127 @@ class SettingsViewModel(
         }
     }
 
-    fun signOut(context: Context) {
-        val authMgr = googleAuthManager ?: return
+    fun checkFirebaseAuthReadiness(context: Context): FirebaseReadiness {
+        return googleAuthManager?.checkFirebaseReadiness(context)
+            ?: FirebaseReadiness.MissingConfig("Google Sign-In manager is not initialized in this build.")
+    }
+
+    fun linkGoogleAccount(activityContext: Context) {
+        val authMgr = googleAuthManager ?: run {
+            _uiState.update { it.copy(feedbackBanner = "Google Sign-In is unavailable in this build. Local Mode remains active.") }
+            return
+        }
         viewModelScope.launch {
-            preferencesRepository.clearOnboardedSession()
-            authMgr.signOut(context)
+            _uiState.update { it.copy(isLinkingGoogle = true) }
+            when (val outcome = authMgr.signInInteractive(activityContext)) {
+                is GoogleSignInOutcome.Success -> {
+                    val user = outcome.user
+                    val name = user.displayName?.takeIf { it.isNotBlank() } ?: "Google User"
+                    val email = user.email.orEmpty()
+                    preferencesRepository.setUserProfileForUid(user.uid, name, email)
+                    runCatching { firestoreSyncRepository?.syncWithCloudVault(user.uid) }
+                    _uiState.update {
+                        it.copy(
+                            isLinkingGoogle = false,
+                            feedbackBanner = "Linked Google Account ($email). All local chats and projects remain intact."
+                        )
+                    }
+                }
+                GoogleSignInOutcome.Cancelled -> {
+                    _uiState.update {
+                        it.copy(
+                            isLinkingGoogle = false,
+                            feedbackBanner = GoogleSignInOutcome.Cancelled.USER_MESSAGE
+                        )
+                    }
+                }
+                is GoogleSignInOutcome.Error -> {
+                    _uiState.update {
+                        it.copy(
+                            isLinkingGoogle = false,
+                            feedbackBanner = outcome.message
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun exportWorkspaceBackup(context: Context, destinationUri: android.net.Uri) {
+        val mgr = workspaceBackupManager ?: run {
+            _uiState.update { it.copy(backupStatusMessage = "Backup manager unavailable.") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBackingUp = true, backupStatusMessage = "Exporting workspace backup...") }
+            val result = mgr.exportToUri(context, destinationUri)
+            result.fold(
+                onSuccess = { summary ->
+                    val msg = "Exported ${summary.conversationsCount} chat(s), ${summary.messagesCount} message(s), and ${summary.projectVersionsCount} project snapshot(s)."
+                    _uiState.update {
+                        it.copy(
+                            isBackingUp = false,
+                            backupStatusMessage = msg,
+                            feedbackBanner = msg
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    val msg = "Backup export failed: ${err.localizedMessage ?: "Unknown error"}"
+                    _uiState.update {
+                        it.copy(
+                            isBackingUp = false,
+                            backupStatusMessage = msg,
+                            feedbackBanner = msg
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun importWorkspaceBackup(context: Context, sourceUri: android.net.Uri) {
+        val mgr = workspaceBackupManager ?: run {
+            _uiState.update { it.copy(backupStatusMessage = "Backup manager unavailable.") }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isBackingUp = true, backupStatusMessage = "Validating & importing backup...") }
+            val result = mgr.importFromUri(context, sourceUri)
+            result.fold(
+                onSuccess = { summary ->
+                    val msg = "Restored ${summary.conversationsCount} chat(s), ${summary.messagesCount} message(s), and ${summary.projectVersionsCount} project snapshot(s)."
+                    _uiState.update {
+                        it.copy(
+                            isBackingUp = false,
+                            backupStatusMessage = msg,
+                            feedbackBanner = msg
+                        )
+                    }
+                    refreshAll()
+                },
+                onFailure = { err ->
+                    val msg = "Backup import rejected: ${err.localizedMessage ?: "Invalid backup JSON"}"
+                    _uiState.update {
+                        it.copy(
+                            isBackingUp = false,
+                            backupStatusMessage = msg,
+                            feedbackBanner = msg
+                        )
+                    }
+                }
+            )
+        }
+    }
+
+    fun signOut(context: Context) {
+        val authMgr = googleAuthManager
+        viewModelScope.launch {
+            authMgr?.signOut(context)
+            preferencesRepository.clearCloudAndFallbackToLocal()
+            _uiState.update {
+                it.copy(feedbackBanner = "Signed out of Google Cloud Sync. Switched safely to Local Mode with all local data intact.")
+            }
         }
     }
 
@@ -1316,7 +1448,8 @@ class SettingsViewModel(
         private val geminiTestRunner: GeminiTestRunner? = null,
         private val modelVerificationRunner: ModelVerificationRunner? = null,
         private val networkMonitor: NetworkMonitor? = null,
-        private val liveNetEngine: LiveNetEngine? = null
+        private val liveNetEngine: LiveNetEngine? = null,
+        private val workspaceBackupManager: WorkspaceBackupManager? = null
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -1342,7 +1475,8 @@ class SettingsViewModel(
                 geminiTestRunner = geminiTestRunner,
                 modelVerificationRunner = modelVerificationRunner,
                 networkMonitor = networkMonitor,
-                liveNetEngine = liveNetEngine
+                liveNetEngine = liveNetEngine,
+                workspaceBackupManager = workspaceBackupManager
             ) as T
         }
     }
@@ -1383,5 +1517,96 @@ class SettingsViewModel(
                 )
             }
         }
+    }
+
+    fun setConnectionMode(mode: ConnectionMode) {
+        viewModelScope.launch {
+            preferencesRepository.setConnectionMode(mode)
+            providerManager.refreshConfigurationStates()
+            refreshAll()
+            _uiState.update {
+                it.copy(feedbackBanner = "Connection mode switched to ${mode.label}.")
+            }
+        }
+    }
+
+    fun saveGatewayBaseUrl(rawUrl: String) {
+        val normalized = AppPreferences.normalizeGatewayUrl(rawUrl)
+        if (normalized.isNotEmpty() && !AppPreferences.isValidGatewayUrl(normalized)) {
+            _uiState.update {
+                it.copy(feedbackBanner = "Gateway URL must use https:// (e.g., https://my-gw.workers.dev).")
+            }
+            return
+        }
+        viewModelScope.launch {
+            preferencesRepository.setGatewayBaseUrl(normalized)
+            providerManager.refreshConfigurationStates()
+            _uiState.update {
+                it.copy(feedbackBanner = if (normalized.isEmpty()) "Gateway URL cleared." else "Gateway URL saved.")
+            }
+        }
+    }
+
+    fun saveGatewayClientToken(rawToken: String) {
+        credentialStore.saveGatewayClientToken(rawToken)
+        val saved = credentialStore.getGatewayClientToken()
+        providerManager.refreshConfigurationStates()
+        _uiState.update {
+            it.copy(
+                isGatewayTokenSaved = !saved.isNullOrBlank(),
+                gatewayTokenMaskedPreview = saved?.let { tok -> maskSecret(tok) },
+                feedbackBanner = if (saved.isNullOrBlank()) "Gateway token cleared." else "Gateway token encrypted and saved."
+            )
+        }
+    }
+
+    fun setAutoFallbackToDirect(enabled: Boolean) {
+        viewModelScope.launch {
+            preferencesRepository.setAutoFallbackToDirect(enabled)
+        }
+    }
+
+    fun testGatewayAndSyncModels() {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isTestingGateway = true, gatewayHealthResult = null) }
+            val result = providerManager.testGatewayAndSyncModels()
+            refreshAll()
+            _uiState.update {
+                it.copy(
+                    isTestingGateway = false,
+                    gatewayHealthResult = result,
+                    feedbackBanner = result.message
+                )
+            }
+        }
+    }
+
+    fun getCloudflareAccountId(): String = credentialStore.getCloudflareAccountId().orEmpty()
+    fun hasCloudflareAiToken(): Boolean = !credentialStore.getCloudflareAiToken().isNullOrBlank()
+    fun hasGatewayClientToken(): Boolean = credentialStore.hasGatewayClientToken()
+    fun hasPaidGeminiBillingKey(): Boolean = credentialStore.hasPaidGeminiBillingKey()
+    fun getByokVideoEndpoint(): String = credentialStore.getByokVideoEndpoint().orEmpty()
+    fun hasByokVideoKey(): Boolean = !credentialStore.getByokVideoKey().isNullOrBlank()
+
+    fun saveCloudflareAiCredentials(accountId: String, apiToken: String) {
+        credentialStore.saveCloudflareAccountId(accountId)
+        if (apiToken.isNotBlank()) credentialStore.saveCloudflareAiToken(apiToken)
+        _uiState.update { it.copy(feedbackBanner = "Cloudflare Workers AI credentials saved securely.") }
+    }
+
+    fun clearCloudflareAiToken() {
+        credentialStore.saveCloudflareAiToken("")
+        _uiState.update { it.copy(feedbackBanner = "Cloudflare Workers AI token cleared.") }
+    }
+
+    fun saveByokVideoConfig(endpoint: String, apiKey: String) {
+        credentialStore.saveByokVideoEndpoint(endpoint)
+        if (apiKey.isNotBlank()) credentialStore.saveByokVideoKey(apiKey)
+        _uiState.update { it.copy(feedbackBanner = "BYOK Video API configuration saved securely.") }
+    }
+
+    fun clearByokVideoKey() {
+        credentialStore.saveByokVideoKey("")
+        _uiState.update { it.copy(feedbackBanner = "BYOK Video API key cleared.") }
     }
 }

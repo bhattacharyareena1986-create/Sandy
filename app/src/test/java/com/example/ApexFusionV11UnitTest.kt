@@ -1,0 +1,182 @@
+package com.example
+
+import android.content.Context
+import androidx.room.Room
+import androidx.sqlite.db.SupportSQLiteDatabase
+import androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory
+import androidx.test.core.app.ApplicationProvider
+import com.example.database.SuperMixedDatabase
+import com.example.database.VideoHistoryEntity
+import com.example.multimodal.video.ChronosAudioMixer
+import com.example.multimodal.video.ChronosGenre
+import com.example.multimodal.video.ChronosGlVfxEffect
+import com.example.multimodal.video.ChronosVfxShaders
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.math.PI
+import kotlin.math.sin
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [33])
+class ApexFusionV11UnitTest {
+
+    private lateinit var context: Context
+
+    @Before
+    fun setUp() {
+        context = ApplicationProvider.getApplicationContext()
+    }
+
+    @Test
+    fun `chronos audio mixer decodes 22050hz mono wav resamples to 44100hz stereo and outputs exact 176400 bytes per sec`() {
+        // Generate 1.0 second of 22,050 Hz mono 16-bit PCM sine wave WAV
+        val srcSampleRate = 22_050
+        val srcFrames = srcSampleRate
+        val dataBytesLen = srcFrames * 2
+        val wavOut = ByteArrayOutputStream(44 + dataBytesLen)
+        val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+        header.put("RIFF".toByteArray(Charsets.US_ASCII))
+        header.putInt(36 + dataBytesLen)
+        header.put("WAVE".toByteArray(Charsets.US_ASCII))
+        header.put("fmt ".toByteArray(Charsets.US_ASCII))
+        header.putInt(16)
+        header.putShort(1) // PCM
+        header.putShort(1) // Mono
+        header.putInt(srcSampleRate)
+        header.putInt(srcSampleRate * 2)
+        header.putShort(2) // block align
+        header.putShort(16) // bits per sample
+        header.put("data".toByteArray(Charsets.US_ASCII))
+        header.putInt(dataBytesLen)
+        wavOut.write(header.array())
+
+        val pcmBuf = ByteBuffer.allocate(dataBytesLen).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until srcFrames) {
+            val s = (sin(2.0 * PI * 440.0 * i / srcSampleRate) * 16_000.0).toInt().toShort()
+            pcmBuf.putShort(s)
+        }
+        wavOut.write(pcmBuf.array())
+
+        val decoded = ChronosAudioMixer.decodeWavPcm16(wavOut.toByteArray())
+        assertNotNull(decoded)
+        assertEquals(22_050, decoded!!.sampleRateHz)
+        assertEquals(1, decoded.channels)
+        assertEquals(srcFrames, decoded.samples.size)
+
+        val resampled = ChronosAudioMixer.resampleTo44100Stereo(decoded)
+        // 1.0 sec at 44,100 Hz stereo = 44,100 * 2 shorts
+        assertEquals(ChronosAudioMixer.STANDARD_SAMPLE_RATE * ChronosAudioMixer.STANDARD_CHANNELS, resampled.size)
+
+        val sceneDurationsMs = listOf(1_000L, 1_500L, 500L) // 3.0 seconds total
+        val mixedBytes = ChronosAudioMixer.buildStandardizedStereoTrack(
+            scenePcmList = listOf(decoded, null, decoded),
+            sceneDurationsMs = sceneDurationsMs,
+            genre = ChronosGenre.ANIME_SAKUGA
+        )
+        assertEquals(ChronosAudioMixer.BYTES_PER_SECOND * 3, mixedBytes.size)
+        assertEquals(176_400 * 3, mixedBytes.size)
+    }
+
+    @Test
+    fun `chronos gl vfx effect is non no-op and maps distinct glsl shaders per genre`() {
+        val actionEffect = ChronosGlVfxEffect(ChronosGenre.VFX_ACTION)
+        assertFalse(actionEffect.isNoOp(1280, 720))
+        assertEquals(ChronosGenre.VFX_ACTION, actionEffect.genre)
+
+        val sakugaShader = ChronosVfxShaders.fragmentShaderForGenre(ChronosGenre.ANIME_SAKUGA)
+        val vfxShader = ChronosVfxShaders.fragmentShaderForGenre(ChronosGenre.VFX_ACTION)
+        assertTrue(sakugaShader.contains("uTexSampler"))
+        assertTrue(vfxShader.contains("uTimeSec"))
+        assertFalse(sakugaShader == vfxShader)
+    }
+
+    @Test
+    fun `room database MIGRATION_6_7 creates video_history table and dao persists videos`() {
+        val dbName = "migration_test_v6_to_v7.db"
+        context.deleteDatabase(dbName)
+
+        val openHelper = FrameworkSQLiteOpenHelperFactory().create(
+            androidx.sqlite.db.SupportSQLiteOpenHelper.Configuration.builder(context)
+                .name(dbName)
+                .callback(object : androidx.sqlite.db.SupportSQLiteOpenHelper.Callback(6) {
+                    override fun onCreate(db: SupportSQLiteDatabase) {
+                        db.execSQL("CREATE TABLE IF NOT EXISTS conversations (id TEXT NOT NULL PRIMARY KEY, title TEXT NOT NULL, createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL, lastMessagePreview TEXT NOT NULL, messageCount INTEGER NOT NULL)")
+                        db.execSQL("CREATE TABLE IF NOT EXISTS messages (id TEXT NOT NULL PRIMARY KEY, conversationId TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, timestamp INTEGER NOT NULL, taskCategory TEXT, routingSummary TEXT, latencyMs INTEGER, isError INTEGER NOT NULL, attachmentUri TEXT, thinkingMode TEXT, ensembleMode TEXT, tracesJson TEXT, artifactsJson TEXT, previewHtml TEXT, modelDisplayName TEXT, terminalState TEXT, stepsJson TEXT, activityEventsJson TEXT, FOREIGN KEY(conversationId) REFERENCES conversations(id) ON DELETE CASCADE)")
+                        db.execSQL("CREATE INDEX IF NOT EXISTS index_messages_conversationId ON messages(conversationId)")
+                        db.execSQL("CREATE TABLE IF NOT EXISTS usage_records (id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, providerId TEXT NOT NULL, modelId TEXT NOT NULL, taskCategory TEXT NOT NULL, success INTEGER NOT NULL, httpStatus INTEGER, latencyMs INTEGER NOT NULL, promptTokens INTEGER, completionTokens INTEGER, timestamp INTEGER NOT NULL)")
+                        db.execSQL("CREATE TABLE IF NOT EXISTS deferred_tasks (id TEXT NOT NULL PRIMARY KEY, conversationId TEXT NOT NULL, prompt TEXT NOT NULL, selectedEngineId TEXT NOT NULL, thinkingMode TEXT NOT NULL, blockedProviderId TEXT NOT NULL, exhaustionType TEXT NOT NULL, nextRetryAtEpochMs INTEGER NOT NULL, attemptCount INTEGER NOT NULL, maxAttempts INTEGER NOT NULL, status TEXT NOT NULL, lastError TEXT, createdAtEpochMs INTEGER NOT NULL, updatedAtEpochMs INTEGER NOT NULL)")
+                        db.execSQL("CREATE INDEX IF NOT EXISTS index_deferred_tasks_status_nextRetryAtEpochMs ON deferred_tasks(status, nextRetryAtEpochMs)")
+                        db.execSQL("CREATE TABLE IF NOT EXISTS project_versions (id TEXT NOT NULL PRIMARY KEY, conversationId TEXT NOT NULL, versionNumber INTEGER NOT NULL, summary TEXT NOT NULL, filesJson TEXT NOT NULL, previewHtml TEXT, createdAtEpochMs INTEGER NOT NULL)")
+                        db.execSQL("CREATE INDEX IF NOT EXISTS index_project_versions_conversationId_versionNumber ON project_versions(conversationId, versionNumber)")
+                        db.execSQL("CREATE TABLE IF NOT EXISTS gemini_test_reports (id TEXT NOT NULL PRIMARY KEY, conversationId TEXT NOT NULL, projectTitle TEXT NOT NULL, createdAtEpochMs INTEGER NOT NULL, overallPassed INTEGER NOT NULL, staticIssuesCount INTEGER NOT NULL, runtimeErrorsCount INTEGER NOT NULL, averageFps REAL NOT NULL, minFps REAL NOT NULL, maxFps REAL NOT NULL, reportMarkdown TEXT NOT NULL, zipBundlePath TEXT, videoPath TEXT, videoStatusNote TEXT NOT NULL, liveLinkUrl TEXT)")
+                        db.execSQL("CREATE INDEX IF NOT EXISTS index_gemini_test_reports_conversationId_createdAtEpochMs ON gemini_test_reports(conversationId, createdAtEpochMs)")
+                        db.execSQL("CREATE TABLE IF NOT EXISTS media_jobs (id TEXT NOT NULL PRIMARY KEY, mediaType TEXT NOT NULL, engineMode TEXT NOT NULL, prompt TEXT NOT NULL, stylePreset TEXT NOT NULL, aspectRatio TEXT NOT NULL, durationSeconds INTEGER NOT NULL, status TEXT NOT NULL, statusMessage TEXT NOT NULL, progressPercent INTEGER NOT NULL, outputFilePath TEXT, thumbnailPath TEXT, referenceImagePath TEXT, modelUsed TEXT NOT NULL, errorMessage TEXT, workRequestId TEXT, createdAtEpochMs INTEGER NOT NULL, updatedAtEpochMs INTEGER NOT NULL)")
+                        db.execSQL("CREATE INDEX IF NOT EXISTS index_media_jobs_mediaType_createdAtEpochMs ON media_jobs(mediaType, createdAtEpochMs)")
+                        db.execSQL("CREATE INDEX IF NOT EXISTS index_media_jobs_status ON media_jobs(status)")
+                        db.execSQL("CREATE TABLE IF NOT EXISTS user_memories (id TEXT NOT NULL PRIMARY KEY, memoryKey TEXT NOT NULL, category TEXT NOT NULL, value TEXT NOT NULL, sourceSnippet TEXT NOT NULL, updatedAtEpochMs INTEGER NOT NULL)")
+                        db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS index_user_memories_memoryKey ON user_memories(memoryKey)")
+                    }
+                    override fun onUpgrade(db: SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+                })
+                .build()
+        )
+        openHelper.writableDatabase.close()
+        openHelper.close()
+
+        val migratedDb = Room.databaseBuilder(context, SuperMixedDatabase::class.java, dbName)
+            .addMigrations(
+                SuperMixedDatabase.MIGRATION_1_2,
+                SuperMixedDatabase.MIGRATION_2_3,
+                SuperMixedDatabase.MIGRATION_3_4,
+                SuperMixedDatabase.MIGRATION_4_5,
+                SuperMixedDatabase.MIGRATION_5_6,
+                SuperMixedDatabase.MIGRATION_6_7
+            )
+            .allowMainThreadQueries()
+            .build()
+        try {
+            runBlocking {
+                val dao = migratedDb.videoHistoryDao()
+                assertTrue(dao.getAllVideosOnce().isEmpty())
+
+                val entry = VideoHistoryEntity(
+                    id = "vid_120s",
+                    title = "Sakura Duel",
+                    prompt = "2 minute anime duel under cherry blossoms",
+                    genre = "Anime Sakuga",
+                    aspectRatio = "16:9",
+                    targetDurationMs = 120_000L,
+                    actualDurationMs = 120_000L,
+                    filePath = "/data/user/0/com.aistudio.supermixed.qxmkzv/files/videos/sakura_duel.mp4",
+                    modelBadge = "CHRONOS APEX-V + Storyboard",
+                    chaptersCount = 2
+                )
+                dao.upsert(entry)
+
+                val loaded = dao.observeAllVideos().first()
+                assertEquals(1, loaded.size)
+                assertEquals("Sakura Duel", loaded.first().title)
+                assertEquals(2, loaded.first().chaptersCount)
+                assertEquals(120_000L, loaded.first().actualDurationMs)
+
+                dao.deleteById("vid_120s")
+                assertTrue(dao.getAllVideosOnce().isEmpty())
+            }
+        } finally {
+            migratedDb.close()
+            context.deleteDatabase(dbName)
+        }
+    }
+}

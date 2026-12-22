@@ -122,7 +122,8 @@ data class ChatUiState(
     val streamingModelLabel: String? = null,
     val activeFreeProviderCount: Int = 1,
     val selectedModelId: String = IntelligentRouter.SUPER_MIXED_ENGINE_ID,
-    val thinkingMode: ThinkingMode = ThinkingMode.CRITICAL,
+    val thinkingMode: ThinkingMode = ThinkingMode.NORMAL,
+    val thinkingLevelOverride: com.example.data.models.ThinkingLevelOption = com.example.data.models.ThinkingLevelOption.AUTO_3_GEAR,
     val powerStop: PowerStop = PowerStop.DEFAULT,
     val targetFramework: TargetFramework = TargetFramework.WEB_APP_GAME,
     val topRankedModels: List<RankedModelItem> = emptyList(),
@@ -149,7 +150,8 @@ data class ChatUiState(
     val isLiveNetFetching: Boolean = false,
     val liveNetStatusNote: String? = null,
     val sourcesByMessageId: Map<String, List<LiveNetSource>> = emptyMap(),
-    val latencyByMessageId: Map<String, Long> = emptyMap()
+    val latencyByMessageId: Map<String, Long> = emptyMap(),
+    val activeSkillPreset: com.example.ui.components.SkillPreset? = null
 ) {
     val importedContextAttachments: List<String>
         get() = attachedFiles.filter { it.state == AttachmentImportState.READY }.map { it.contextBlock }
@@ -191,6 +193,10 @@ class ChatViewModel(
 
     val preferences: StateFlow<AppPreferences> = preferencesRepository.preferencesFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), AppPreferences())
+
+    val providerTelemetry: StateFlow<com.example.providers.ProviderTelemetrySnapshot> =
+        providerManager.smartGatewayAdapter?.telemetryFlow
+            ?: MutableStateFlow(com.example.providers.ProviderTelemetrySnapshot())
 
     val conversations: StateFlow<List<ConversationEntity>> = searchQueryFlow
         .flatMapLatest { query ->
@@ -1075,6 +1081,10 @@ class ChatViewModel(
         workspaceManager.selectFile(path)
     }
 
+    fun updateWorkspaceFileContent(path: String, newContent: String) {
+        workspaceManager.updateFileContent(path, newContent)
+    }
+
     fun refreshPreview() {
         workspaceManager.triggerRefresh()
     }
@@ -1092,15 +1102,98 @@ class ChatViewModel(
     }
 
     fun autoFixPreviewError() {
-        val errors = workspaceState.value.runtimeConsoleErrors
-        val validationErrors = workspaceState.value.codeValidation?.errors.orEmpty()
+        val ws = workspaceState.value
+        val errors = ws.runtimeConsoleErrors
+        val validationErrors = ws.codeValidation?.errors.orEmpty()
         val combined = (errors + validationErrors).distinct()
         if (combined.isEmpty()) return
+
+        // Identify only the failing file so we send minimal context + exact stack trace
+        val failingFile = ws.files.firstOrNull { file ->
+            combined.any { err -> err.contains(file.path, ignoreCase = true) }
+        } ?: ws.files.firstOrNull { it.path == ws.selectedFilePath }
+            ?: ws.files.firstOrNull { it.language.lowercase() in setOf("js", "javascript", "html", "htm") }
+
         val fixPrompt = buildString {
-            appendLine("Fix the following preview runtime / validation error(s) in the generated app code and return the complete updated code cleanly:")
+            appendLine("Fix the following live preview runtime / validation error(s).")
+            appendLine("ERRORS:")
             combined.forEach { appendLine("- $it") }
+            if (failingFile != null) {
+                appendLine()
+                appendLine("FAILING FILE ONLY (${failingFile.path}):")
+                appendLine("```${failingFile.language}")
+                appendLine("// ${failingFile.path}")
+                appendLine(failingFile.content.take(12_000))
+                appendLine("```")
+                appendLine()
+                appendLine("Return ONLY a minimal surgical patch using:")
+                appendLine("// ${failingFile.path}")
+                appendLine("<<<<<<< SEARCH")
+                appendLine("...exact broken lines...")
+                appendLine("=======")
+                appendLine("...fixed lines...")
+                appendLine(">>>>>>> REPLACE")
+            } else if (!ws.previewHtml.isNullOrBlank()) {
+                appendLine()
+                appendLine("FAILING HTML PREVIEW:")
+                appendLine("```html")
+                appendLine(ws.previewHtml.take(12_000))
+                appendLine("```")
+                appendLine("Return a minimal surgical SEARCH/REPLACE patch or corrected index.html.")
+            }
         }
         sendPrompt(overridePrompt = fixPrompt)
+    }
+
+    fun selectSkillPreset(preset: com.example.ui.components.SkillPreset?) {
+        _uiState.update { current ->
+            val next = if (current.activeSkillPreset == preset) null else preset
+            current.copy(activeSkillPreset = next)
+        }
+    }
+
+    fun setSystemInstructions(instructions: String) {
+        viewModelScope.launch {
+            preferencesRepository.setSystemInstructions(instructions)
+        }
+    }
+
+    fun setStudioTemperature(temperature: Double) {
+        viewModelScope.launch {
+            preferencesRepository.setStudioTemperature(temperature)
+        }
+    }
+
+    fun setStudioMaxOutputTokens(maxTokens: Int) {
+        viewModelScope.launch {
+            preferencesRepository.setStudioMaxOutputTokens(maxTokens)
+        }
+    }
+
+    fun setStudioReasoningEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            preferencesRepository.setStudioReasoningEnabled(enabled)
+        }
+    }
+
+    fun setStudioJsonOutputMode(enabled: Boolean) {
+        viewModelScope.launch {
+            preferencesRepository.setStudioJsonOutputMode(enabled)
+        }
+    }
+
+    fun dismissGatewayFallbackBanner() {
+        providerManager.smartGatewayAdapter?.clearFallbackBanner()
+    }
+
+    fun selectThinkingLevelOverride(option: com.example.data.models.ThinkingLevelOption) {
+        _uiState.update {
+            it.copy(
+                thinkingLevelOverride = option,
+                thinkingMode = option.thinkingMode,
+                powerStop = option.powerStop
+            )
+        }
     }
 
     fun sendPrompt(overridePrompt: String? = null) {
@@ -1262,12 +1355,12 @@ class ChatViewModel(
                         terminalState = "IN_PROGRESS",
                         syncToCloud = false
                     )
-                    cId to historyTurns
+                    Triple(cId, historyTurns, aId)
                 }
 
                 val targetConvId = convId.first
                 val historyTurns = convId.second
-                val aId = assistantMessageId!!
+                val aId = convId.third
 
                 if (selfJob != null) {
                     generationRegistry.register(
@@ -1396,6 +1489,14 @@ class ChatViewModel(
                     effectivePromptForEngine
                 }
 
+                val studioControls = com.example.providers.StudioRequestControls(
+                    temperature = prefs.studioTemperature,
+                    maxOutputTokens = prefs.studioMaxOutputTokens,
+                    reasoningEnabled = prefs.studioReasoningEnabled,
+                    jsonOutputMode = prefs.studioJsonOutputMode,
+                    customSystemInstructions = prefs.systemInstructions,
+                    presetSystemDirective = currentState.activeSkillPreset?.systemDirective.orEmpty()
+                )
                 engine.processPrompt(
                     prompt = groundedPrompt,
                     history = historyTurns,
@@ -1407,7 +1508,9 @@ class ChatViewModel(
                     workspaceFileCount = initialLookedThrough,
                     selectedModelId = activeEngineId,
                     preferredLanguage = prefs.preferredLanguage,
-                    engineOverrides = currentState.engineOverrides
+                    engineOverrides = currentState.engineOverrides,
+                    studioControls = studioControls,
+                    thinkingLevelOverride = currentState.thinkingLevelOverride
                 ).collect { event ->
                     when (event) {
                         is PipelineEvent.TaskStateChanged -> {
@@ -1683,6 +1786,18 @@ class ChatViewModel(
                             }
                             val finalSteps = event.steps.ifEmpty { snapSteps }
                             val finalActivity = event.activityEvents.ifEmpty { snapActivity }
+                            val finalLatencyMs = (monotonicNowMs() - startElapsedMs).coerceAtLeast(0L)
+                            val primarySuccessTrace = event.traces.lastOrNull { it.status == "SUCCESS" }
+                            if (!providerManager.isSmartGatewayActive() && primarySuccessTrace != null) {
+                                providerManager.smartGatewayAdapter?.recordDirectTelemetry(
+                                    providerName = primarySuccessTrace.providerId.name,
+                                    modelName = primarySuccessTrace.modelId,
+                                    latencyMs = if (primarySuccessTrace.latencyMs > 0L) primarySuccessTrace.latencyMs else finalLatencyMs,
+                                    promptTokens = com.example.providers.SmartGatewayAdapter.estimateTokens(basePrompt),
+                                    completionTokens = com.example.providers.SmartGatewayAdapter.estimateTokens(event.finalAnswerMarkdown),
+                                    fallbackBanner = null
+                                )
+                            }
 
                             withContext(NonCancellable) {
                                 workspaceManager.updateFromTurnOutput(
@@ -1980,6 +2095,7 @@ class ChatViewModel(
                 superMixExecutionState = stoppedMix
             )
         }
+        recomputeCarbonFusionStatus(isGeneratingOverride = false)
     }
 
     fun runGeminiTest(context: Context) {

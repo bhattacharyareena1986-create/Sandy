@@ -329,37 +329,70 @@ class ProjectWorkspaceManager(
         summaryNote: String,
         targetFramework: TargetFramework = _state.value.targetFramework
     ) {
-        val svgFile = files.firstOrNull { it.language.equals("svg", ignoreCase = true) }
-        val effectivePreviewHtml = previewHtml ?: svgFile?.let {
+        val currentFiles = _state.value.files
+        val patchResult = com.example.orchestration.ArtifactExtractor.applySurgicalPatches(
+            existingFiles = currentFiles,
+            markdown = markdownResponse
+        )
+        val mergedFiles = when {
+            patchResult.appliedCount > 0 -> {
+                // Merge any newly emitted full files with patched existing files
+                val patchedMap = patchResult.updatedFiles.associateBy { it.path }.toMutableMap()
+                files.forEach { incoming -> patchedMap[incoming.path] = incoming }
+                patchedMap.values.toList()
+            }
+            files.isNotEmpty() -> {
+                // Preserve untouched existing workspace files when a turn updates only a subset
+                val existingMap = currentFiles.associateBy { it.path }.toMutableMap()
+                files.forEach { incoming -> existingMap[incoming.path] = incoming }
+                existingMap.values.toList()
+            }
+            else -> currentFiles
+        }
+        val effectiveFiles = if (mergedFiles.isNotEmpty()) mergedFiles else files
+        val rebuiltHtml = if (patchResult.appliedCount > 0) {
+            com.example.orchestration.ArtifactExtractor.rebuildPreviewHtmlFromFiles(effectiveFiles)
+        } else {
+            null
+        }
+        val svgFile = effectiveFiles.firstOrNull { it.language.equals("svg", ignoreCase = true) }
+        val baseHtml = rebuiltHtml ?: previewHtml ?: if (files.isEmpty() && patchResult.appliedCount == 0) null else _state.value.previewHtml
+        val effectivePreviewHtml = baseHtml ?: svgFile?.let {
             """
             <!DOCTYPE html><html><head><meta charset='utf-8'/>
-            <meta name='viewport' content='width=device-width, initial-scale=1'/>
-            <style>body{margin:0;background:#0a0d14;display:flex;align-items:center;justify-content:center;min-height:100vh;}svg{max-width:100%;height:auto;}</style>
+            <meta name='viewport' content='width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover'/>
+            <style>body{margin:0;background:#0a0d14;display:flex;align-items:center;justify-content:center;min-height:100dvh;}svg{max-width:100%;height:auto;}</style>
             </head><body>${it.content}</body></html>
             """.trimIndent()
         }
 
         val renderMode = when {
-            effectivePreviewHtml != null && svgFile != null && previewHtml == null -> PreviewRenderMode.SVG
+            effectivePreviewHtml != null && svgFile != null && baseHtml == null -> PreviewRenderMode.SVG
             effectivePreviewHtml != null -> PreviewRenderMode.LIVE_HTML
-            files.isNotEmpty() -> PreviewRenderMode.CODE
+            effectiveFiles.isNotEmpty() -> PreviewRenderMode.CODE
             else -> PreviewRenderMode.MARKDOWN
         }
 
+        val versionSummary = if (patchResult.appliedCount > 0) {
+            "Patched ${patchResult.appliedCount} block(s) • $summaryNote"
+        } else {
+            summaryNote
+        }
+
         var versionNumber = _state.value.activeVersionNumber
-        if (files.isNotEmpty() || effectivePreviewHtml != null) {
+        if (effectiveFiles.isNotEmpty() || effectivePreviewHtml != null) {
             val saved = versionManager.saveSnapshot(
                 conversationId = conversationId,
-                summary = summaryNote,
-                files = files,
+                summary = versionSummary,
+                files = effectiveFiles,
                 previewHtml = effectivePreviewHtml
             )
             versionNumber = saved.versionNumber
         }
         val versions = versionManager.getVersions(conversationId)
 
-        val effectiveValidation = if (files.isNotEmpty() || effectivePreviewHtml != null) {
-            FrameworkTemplateRegistry.validateForFramework(targetFramework, files, effectivePreviewHtml)
+        val effectiveValidation = if (effectiveFiles.isNotEmpty() || effectivePreviewHtml != null) {
+            FrameworkTemplateRegistry.validateForFramework(targetFramework, effectiveFiles, effectivePreviewHtml)
         } else {
             validation
         }
@@ -368,8 +401,9 @@ class ProjectWorkspaceManager(
             it.copy(
                 conversationId = conversationId,
                 targetFramework = targetFramework,
-                files = files,
-                selectedFilePath = files.firstOrNull()?.path,
+                files = effectiveFiles,
+                selectedFilePath = it.selectedFilePath?.takeIf { sel -> effectiveFiles.any { f -> f.path == sel } }
+                    ?: effectiveFiles.firstOrNull()?.path,
                 previewHtml = effectivePreviewHtml,
                 markdownSummary = markdownResponse,
                 renderMode = renderMode,
@@ -445,6 +479,28 @@ class ProjectWorkspaceManager(
 
     fun selectFile(path: String) {
         _state.update { it.copy(selectedFilePath = path) }
+    }
+
+    fun updateFileContent(path: String, newContent: String) {
+        _state.update { current ->
+            val updatedFiles = current.files.map { file ->
+                if (file.path == path) file.copy(content = newContent) else file
+            }
+            val rebuiltHtml = com.example.orchestration.ArtifactExtractor.rebuildPreviewHtmlFromFiles(updatedFiles)
+                ?: current.previewHtml
+            val validation = if (updatedFiles.isNotEmpty() || rebuiltHtml != null) {
+                FrameworkTemplateRegistry.validateForFramework(current.targetFramework, updatedFiles, rebuiltHtml)
+            } else {
+                current.codeValidation
+            }
+            current.copy(
+                files = updatedFiles,
+                previewHtml = rebuiltHtml,
+                codeValidation = validation,
+                runtimeConsoleErrors = emptyList(),
+                refreshNonce = current.refreshNonce + 1
+            )
+        }
     }
 
     fun recordRuntimeError(errorMessage: String) {

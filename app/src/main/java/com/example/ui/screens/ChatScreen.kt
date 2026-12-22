@@ -13,6 +13,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -76,6 +77,7 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -182,6 +184,7 @@ fun ChatScreen(
     val messages by viewModel.messages.collectAsStateWithLifecycle()
     val conversations by viewModel.conversations.collectAsStateWithLifecycle()
     val preferences by viewModel.preferences.collectAsStateWithLifecycle()
+    val providerTelemetry by viewModel.providerTelemetry.collectAsStateWithLifecycle()
     val workspaceState by viewModel.workspaceState.collectAsStateWithLifecycle()
     val qaRunState by viewModel.qaRunState.collectAsStateWithLifecycle()
     val savedQaReports by viewModel.savedQaReports.collectAsStateWithLifecycle()
@@ -435,6 +438,16 @@ fun ChatScreen(
                                 viewModel.selectProjectStarter(type)
                             },
                             onDismissStarterCard = { viewModel.dismissStarterCard() },
+                            onOpenSettings = onOpenSettings,
+                            preferences = preferences,
+                            providerTelemetry = providerTelemetry,
+                            onSelectSkillPreset = viewModel::selectSkillPreset,
+                            onSystemInstructionsChanged = viewModel::setSystemInstructions,
+                            onTemperatureChanged = viewModel::setStudioTemperature,
+                            onMaxOutputTokensChanged = viewModel::setStudioMaxOutputTokens,
+                            onReasoningEnabledChanged = viewModel::setStudioReasoningEnabled,
+                            onJsonOutputModeChanged = viewModel::setStudioJsonOutputMode,
+                            onDismissFallbackBanner = viewModel::dismissGatewayFallbackBanner,
                             modifier = Modifier
                                 .weight(0.46f)
                                 .fillMaxHeight()
@@ -465,6 +478,7 @@ fun ChatScreen(
                             onExportQaGameplayVideo = { r -> viewModel.exportQaGameplayVideo(context, r) },
                             onCopyQaLiveLink = { r -> viewModel.copyQaLiveLink(context, r) },
                             onClearQaFeedback = viewModel::clearQaFeedback,
+                            onUpdateFileContent = viewModel::updateWorkspaceFileContent,
                             modifier = Modifier
                                 .weight(0.54f)
                                 .fillMaxHeight()
@@ -514,6 +528,16 @@ fun ChatScreen(
                                             viewModel.selectProjectStarter(type)
                                         },
                                         onDismissStarterCard = { viewModel.dismissStarterCard() },
+                                        onOpenSettings = onOpenSettings,
+                                        preferences = preferences,
+                                        providerTelemetry = providerTelemetry,
+                                        onSelectSkillPreset = viewModel::selectSkillPreset,
+                                        onSystemInstructionsChanged = viewModel::setSystemInstructions,
+                                        onTemperatureChanged = viewModel::setStudioTemperature,
+                                        onMaxOutputTokensChanged = viewModel::setStudioMaxOutputTokens,
+                                        onReasoningEnabledChanged = viewModel::setStudioReasoningEnabled,
+                                        onJsonOutputModeChanged = viewModel::setStudioJsonOutputMode,
+                                        onDismissFallbackBanner = viewModel::dismissGatewayFallbackBanner,
                                         modifier = Modifier.fillMaxSize()
                                     )
                                     else -> PreviewPane(
@@ -542,6 +566,7 @@ fun ChatScreen(
                                         onExportQaGameplayVideo = { r -> viewModel.exportQaGameplayVideo(context, r) },
                                         onCopyQaLiveLink = { r -> viewModel.copyQaLiveLink(context, r) },
                                         onClearQaFeedback = viewModel::clearQaFeedback,
+                                        onUpdateFileContent = viewModel::updateWorkspaceFileContent,
                                         modifier = Modifier.fillMaxSize()
                                     )
                                 }
@@ -927,12 +952,72 @@ private fun ChatConversationPane(
     onClearImportedAttachments: () -> Unit,
     onSelectStarterType: (ProjectCreationType) -> Unit,
     onDismissStarterCard: () -> Unit,
+    onOpenSettings: () -> Unit = {},
+    preferences: com.example.repositories.AppPreferences = com.example.repositories.AppPreferences(),
+    providerTelemetry: com.example.providers.ProviderTelemetrySnapshot = com.example.providers.ProviderTelemetrySnapshot(),
+    onSelectSkillPreset: (com.example.ui.components.SkillPreset?) -> Unit = {},
+    onSystemInstructionsChanged: (String) -> Unit = {},
+    onTemperatureChanged: (Double) -> Unit = {},
+    onMaxOutputTokensChanged: (Int) -> Unit = {},
+    onReasoningEnabledChanged: (Boolean) -> Unit = {},
+    onJsonOutputModeChanged: (Boolean) -> Unit = {},
+    onDismissFallbackBanner: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     Column(
         modifier = modifier,
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
+        if (uiState.activeFreeProviderCount == 0) {
+            Surface(
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .widthIn(max = 760.dp)
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                    .testTag("no_free_provider_banner")
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Settings,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "No active $0.00 AI provider yet. Add a free Groq, OpenRouter, Mistral, Cerebras, or NVIDIA key to start chatting.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    Button(
+                        onClick = onOpenSettings,
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                        modifier = Modifier
+                            .align(Alignment.End)
+                            .testTag("add_free_api_key_banner_button")
+                    ) {
+                        Text(
+                            text = "Add Free API Key in Settings",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+        }
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -1097,6 +1182,135 @@ private fun ChatConversationPane(
                                 )
                             }
                         }
+                    }
+                }
+            }
+
+            // C.5 Subtle Gateway Fallback Notice Banner
+            AnimatedVisibility(visible = !providerTelemetry.fallbackBanner.isNullOrBlank()) {
+                Surface(
+                    color = tokens.colors.elevatedBackground,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, tokens.colors.warning.copy(alpha = 0.5f), RoundedCornerShape(10.dp))
+                        .testTag("gateway_fallback_banner")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = providerTelemetry.fallbackBanner.orEmpty(),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = tokens.colors.primaryText,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = onDismissFallbackBanner) {
+                            Text("OK", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+            }
+
+            // Compact unified AI Studio Utility Strip: Telemetry pill + Controls toggle + 4 Skill Presets
+            var showStudioControls by rememberSaveable { mutableStateOf(false) }
+            val activeModeLabel = if (preferences.connectionMode == com.example.repositories.ConnectionMode.SMART_GATEWAY &&
+                providerTelemetry.activeMode == "Gateway"
+            ) "Gateway" else "Direct"
+            val totalTok = (providerTelemetry.lastPromptTokens ?: 0) + (providerTelemetry.lastCompletionTokens ?: 0)
+
+            com.example.ui.components.StudioControlPanel(
+                systemInstructions = preferences.systemInstructions,
+                temperature = preferences.studioTemperature,
+                maxOutputTokens = preferences.studioMaxOutputTokens,
+                reasoningEnabled = preferences.studioReasoningEnabled,
+                jsonOutputMode = preferences.studioJsonOutputMode,
+                onSystemInstructionsChanged = onSystemInstructionsChanged,
+                onTemperatureChanged = onTemperatureChanged,
+                onMaxOutputTokensChanged = onMaxOutputTokensChanged,
+                onReasoningEnabledChanged = onReasoningEnabledChanged,
+                onJsonOutputModeChanged = onJsonOutputModeChanged,
+                externalExpanded = showStudioControls
+            )
+
+            if (!uiState.isGenerating || showStudioControls) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .testTag("skill_presets_bar"),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    // C.5 Live Provider Telemetry Pill
+                    Surface(
+                        color = tokens.colors.surfaceBackground,
+                        shape = RoundedCornerShape(tokens.radii.pill),
+                        modifier = Modifier
+                            .border(1.dp, tokens.colors.border, RoundedCornerShape(tokens.radii.pill))
+                            .testTag("provider_telemetry_strip")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Text(
+                                text = activeModeLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = if (activeModeLabel == "Gateway") tokens.colors.success else tokens.colors.primaryAccent
+                            )
+                            if (providerTelemetry.activeProvider != "Ready") {
+                                Text("· ${providerTelemetry.activeProvider}", style = MaterialTheme.typography.labelSmall, color = tokens.colors.primaryText)
+                            }
+                            if (providerTelemetry.lastLatencyMs > 0L) {
+                                Text("· ${providerTelemetry.lastLatencyMs}ms", style = MaterialTheme.typography.labelSmall, color = tokens.colors.secondaryAccent)
+                            }
+                            if (providerTelemetry.lastFallbackCount > 0) {
+                                Text("· ${providerTelemetry.lastFallbackCount}fb", style = MaterialTheme.typography.labelSmall, color = tokens.colors.warning)
+                            }
+                            if (totalTok > 0) {
+                                Text("· ~${totalTok}t", style = MaterialTheme.typography.labelSmall, color = tokens.colors.secondaryText)
+                            }
+                        }
+                    }
+
+                    // C.3 Compact AI Studio Controls Drawer Toggle
+                    FilterChip(
+                        selected = showStudioControls,
+                        onClick = { showStudioControls = !showStudioControls },
+                        label = {
+                            Text(
+                                text = "Controls · T${"%.1f".format(preferences.studioTemperature)}",
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        },
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("studio_control_panel_toggle")
+                    )
+
+                    // C.4 One-Tap Prompt & Skill Presets
+                    com.example.ui.components.SkillPreset.entries.forEach { preset ->
+                        val isSelected = uiState.activeSkillPreset == preset
+                        FilterChip(
+                            selected = isSelected,
+                            onClick = { onSelectSkillPreset(preset) },
+                            label = {
+                                Text(
+                                    text = preset.label,
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("skill_preset_${preset.name.lowercase()}")
+                        )
                     }
                 }
             }

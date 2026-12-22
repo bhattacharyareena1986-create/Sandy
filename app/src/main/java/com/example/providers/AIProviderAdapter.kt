@@ -15,6 +15,17 @@ data class ChatTurn(
     val text: String
 )
 
+data class StudioRequestControls(
+    val temperature: Double? = null,
+    val maxOutputTokens: Int? = null,
+    val reasoningEnabled: Boolean? = null,
+    val jsonOutputMode: Boolean = false,
+    val customSystemInstructions: String = "",
+    val presetSystemDirective: String = ""
+) : kotlin.coroutines.AbstractCoroutineContextElement(Key) {
+    companion object Key : kotlin.coroutines.CoroutineContext.Key<StudioRequestControls>
+}
+
 data class ProviderRequest(
     val model: RegisteredModel,
     val prompt: String,
@@ -27,7 +38,11 @@ data class ProviderRequest(
     val requestId: String = UUID.randomUUID().toString(),
     val astraPersistentMode: Boolean = false,
     val previousInteractionId: String? = null,
-    val isBuildMode: Boolean = false
+    val isBuildMode: Boolean = false,
+    val temperature: Double? = null,
+    val maxOutputTokens: Int? = null,
+    val reasoningEnabled: Boolean? = null,
+    val jsonOutputMode: Boolean = false
 )
 
 sealed interface ProviderStreamEvent {
@@ -44,7 +59,12 @@ data class ProviderCompletionResult(
     val latencyMs: Long = 0L,
     val appliedReasoningConfig: String = "Default",
     val serverReturnedModelId: String? = null,
-    val rawServerModelId: String? = null
+    val rawServerModelId: String? = null,
+    val gatewayProvider: String? = null,
+    val gatewayModel: String? = null,
+    val gatewayFallbackCount: Int = 0,
+    val gatewayCacheStatus: String? = null,
+    val viaSmartGateway: Boolean = false
 )
 
 data class ConnectionTestResult(
@@ -82,6 +102,7 @@ class ProviderException(
     val isTransient: Boolean = false,
     val retryAfterSeconds: Long? = null,
     val rateLimitHeadersSummary: String? = null,
+    val isGatewayFallbackEligible: Boolean = false,
     override val message: String,
     override val cause: Throwable? = null
 ) : Exception(message, cause)

@@ -10,6 +10,31 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.ui.unit.dp
 
+private val SuperMixedLightColorScheme = lightColorScheme(
+    primary = GoogleBluePrimary,
+    onPrimary = GoogleBlueOnPrimary,
+    primaryContainer = GoogleBlueContainer,
+    onPrimaryContainer = GoogleBlueOnContainer,
+    secondary = PureWhiteSecondary,
+    onSecondary = PureWhiteOnSecondary,
+    secondaryContainer = PureWhiteSecondaryContainer,
+    onSecondaryContainer = PureWhiteOnSecondaryContainer,
+    tertiary = PureWhiteTertiary,
+    tertiaryContainer = PureWhiteTertiaryContainer,
+    onTertiaryContainer = PureWhiteOnTertiaryContainer,
+    background = PureWhiteBackground,
+    onBackground = PureWhiteTextPrimary,
+    surface = PureWhiteSurface,
+    onSurface = PureWhiteTextPrimary,
+    surfaceVariant = PureWhiteSurfaceVariant,
+    onSurfaceVariant = PureWhiteTextSecondary,
+    outline = PureWhiteOutline,
+    outlineVariant = PureWhiteDivider,
+    error = PureWhiteError,
+    errorContainer = PureWhiteErrorContainer,
+    onErrorContainer = PureWhiteError
+)
+
 private val SuperMixedDarkColorScheme = darkColorScheme(
     primary = CyanPrimary,
     onPrimary = CyanOnPrimary,
@@ -34,34 +59,10 @@ private val SuperMixedDarkColorScheme = darkColorScheme(
     errorContainer = RoseErrorContainer
 )
 
-private val SuperMixedLightColorScheme = lightColorScheme(
-    primary = LightPrimary,
-    onPrimary = LightOnPrimary,
-    primaryContainer = LightPrimaryContainer,
-    onPrimaryContainer = LightOnPrimaryContainer,
-    secondary = LightSecondary,
-    onSecondary = LightOnSecondary,
-    secondaryContainer = LightSecondaryContainer,
-    onSecondaryContainer = LightOnSecondaryContainer,
-    tertiary = LightTertiary,
-    tertiaryContainer = LightTertiaryContainer,
-    onTertiaryContainer = LightOnTertiaryContainer,
-    background = DaylightBackground,
-    onBackground = LightTextPrimary,
-    surface = DaylightSurface,
-    onSurface = LightTextPrimary,
-    surfaceVariant = DaylightSurfaceVariant,
-    onSurfaceVariant = LightTextSecondary,
-    outline = DaylightOutline,
-    outlineVariant = DaylightDivider,
-    error = LightError,
-    errorContainer = LightErrorContainer
-)
-
 private val SuperMixedShapes = Shapes(
     small = RoundedCornerShape(10.dp),
     medium = RoundedCornerShape(16.dp),
-    large = RoundedCornerShape(22.dp)
+    large = RoundedCornerShape(24.dp)
 )
 
 object SuperMixedDesign {
@@ -73,7 +74,7 @@ object SuperMixedDesign {
 
 @Composable
 fun SuperMixedTheme(
-    darkTheme: Boolean = true,
+    darkTheme: Boolean = false,
     content: @Composable () -> Unit
 ) {
     val colorScheme = if (darkTheme) SuperMixedDarkColorScheme else SuperMixedLightColorScheme

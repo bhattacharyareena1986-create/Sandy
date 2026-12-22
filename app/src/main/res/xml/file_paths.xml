@@ -3,6 +3,12 @@
     <files-path
         name="gemini_qa_files"
         path="gemini_qa/" />
+    <files-path
+        name="generated_images"
+        path="generated_images/" />
+    <files-path
+        name="generated_videos"
+        path="generated_videos/" />
     <cache-path
         name="gemini_qa_cache"
         path="gemini_qa/" />

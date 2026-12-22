@@ -6,9 +6,14 @@ import com.example.thinking.ProviderReasoningConfiguration
 import com.example.thinking.RequestParameterSanitizer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -18,8 +23,9 @@ import okio.BufferedSource
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
-import java.net.SocketTimeoutException
+import java.io.InterruptedIOException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Genuine HTTP + SSE streaming adapter for OpenAI-compatible free-tier providers:
@@ -30,8 +36,15 @@ class OpenAiCompatibleAdapter(
     override val hostingProvider: HostingProvider,
     private val apiKeyProvider: () -> String?,
     private val baseUrl: String = hostingProvider.defaultBaseUrl,
-    private val baseClient: OkHttpClient = defaultOkHttpClient()
+    private val baseClient: OkHttpClient = defaultOkHttpClient(),
+    private val ttftWatchdogMs: Long = DEFAULT_TTFT_WATCHDOG_MS
 ) : AIProviderAdapter {
+
+    data class ResolvedTimeouts(
+        val connectMs: Long,
+        val readMs: Long,
+        val callMs: Long
+    )
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
@@ -40,11 +53,48 @@ class OpenAiCompatibleAdapter(
     private fun normalizedBaseUrl(): String =
         if (baseUrl.endsWith("/")) baseUrl.dropLast(1) else baseUrl
 
+    fun resolveTimeouts(request: ProviderRequest): ResolvedTimeouts {
+        if (request.timeoutMs < 15_000L) {
+            val clamped = request.timeoutMs.coerceAtLeast(50L)
+            return ResolvedTimeouts(
+                connectMs = minOf(clamped, 8_000L),
+                readMs = clamped,
+                callMs = clamped
+            )
+        }
+        val isFastChat = !request.isBuildMode &&
+            request.thinkingMode == com.example.data.models.ThinkingMode.NORMAL &&
+            request.powerStop == com.example.data.models.PowerStop.DEFAULT
+        return if (isFastChat) {
+            ResolvedTimeouts(
+                connectMs = 8_000L,
+                readMs = 15_000L,
+                callMs = minOf(request.timeoutMs, 30_000L).coerceAtLeast(20_000L)
+            )
+        } else {
+            val callMs = request.timeoutMs.coerceIn(75_000L, 120_000L)
+            ResolvedTimeouts(
+                connectMs = 10_000L,
+                readMs = 35_000L,
+                callMs = callMs
+            )
+        }
+    }
+
     private fun buildClient(timeoutMs: Long): OkHttpClient =
         baseClient.newBuilder()
-            .connectTimeout(15_000L, TimeUnit.MILLISECONDS)
-            .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .connectTimeout(minOf(timeoutMs, 10_000L).coerceAtLeast(50L), TimeUnit.MILLISECONDS)
+            .readTimeout(timeoutMs.coerceAtLeast(50L), TimeUnit.MILLISECONDS)
             .writeTimeout(15_000L, TimeUnit.MILLISECONDS)
+            .callTimeout(timeoutMs.coerceAtLeast(50L), TimeUnit.MILLISECONDS)
+            .build()
+
+    private fun buildClient(timeouts: ResolvedTimeouts): OkHttpClient =
+        baseClient.newBuilder()
+            .connectTimeout(timeouts.connectMs, TimeUnit.MILLISECONDS)
+            .readTimeout(timeouts.readMs, TimeUnit.MILLISECONDS)
+            .writeTimeout(15_000L, TimeUnit.MILLISECONDS)
+            .callTimeout(timeouts.callMs, TimeUnit.MILLISECONDS)
             .build()
 
     override suspend fun testConnection(): ConnectionTestResult = withContext(Dispatchers.IO) {
@@ -130,129 +180,172 @@ class OpenAiCompatibleAdapter(
             .applyOpenRouterHeadersIfNeeded()
             .build()
 
-        val call = buildClient(request.timeoutMs).newCall(httpRequest)
-        val cancelHandle = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]?.invokeOnCompletion { cause ->
-            if (cause is CancellationException) {
+        val timeouts = resolveTimeouts(request)
+        val call = buildClient(timeouts).newCall(httpRequest)
+        val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+            if (cause != null) {
                 call.cancel()
             }
         }
+        val receivedFirstToken = AtomicBoolean(false)
+        val ttftTimedOut = AtomicBoolean(false)
+        val effectiveTtftMs = minOf(ttftWatchdogMs, timeouts.callMs).coerceAtLeast(50L)
+
         try {
-            call.execute().use { response ->
-                val quotaNote = extractQuotaNote(response.headers)
-                if (!response.isSuccessful) {
-                    val errBody = response.body?.string().orEmpty()
-                    throw mapHttpFailure(response.code, response.headers, errBody)
-                }
-
-                val body = response.body ?: throw ProviderException(
-                    httpCode = 500,
-                    isTransient = true,
-                    message = "${hostingProvider.displayName} returned an empty response body."
-                )
-
-                val contentType = response.header("Content-Type").orEmpty().lowercase()
-                val textBuffer = StringBuilder()
-                val reasoningBuffer = StringBuilder()
-                var promptTokens: Int? = null
-                var completionTokens: Int? = null
-                var returnedModelId: String? = null
-
-                if ("text/event-stream" in contentType || "stream" in contentType) {
-                    val source: BufferedSource = body.source()
-                    while (!source.exhausted()) {
-                        val line = source.readUtf8Line() ?: break
-                        val trimmed = line.trim()
-                        if (!trimmed.startsWith("data:")) continue
-                        val dataPayload = trimmed.removePrefix("data:").trim()
-                        if (dataPayload == "[DONE]") break
-                        if (dataPayload.isEmpty()) continue
-
-                        val chunkJson = runCatching { JSONObject(dataPayload) }.getOrNull() ?: continue
-                        chunkJson.optString("model", "").takeIf { it.isNotBlank() }?.let {
-                            returnedModelId = it
-                        }
-                        chunkJson.optJSONObject("usage")?.let { usage ->
-                            if (usage.has("prompt_tokens")) promptTokens = usage.optInt("prompt_tokens")
-                            if (usage.has("completion_tokens")) completionTokens = usage.optInt("completion_tokens")
-                        }
-
-                        val choices = chunkJson.optJSONArray("choices") ?: continue
-                        if (choices.length() == 0) continue
-                        val firstChoice = choices.optJSONObject(0) ?: continue
-                        val deltaObj = firstChoice.optJSONObject("delta")
-                        val contentDelta = deltaObj?.optString("content", "").orEmpty()
-                        val reasoningDelta = deltaObj?.optString("reasoning_content", "").orEmpty()
-                            .ifBlank { deltaObj?.optString("reasoning", "").orEmpty() }
-                        if (reasoningDelta.isNotEmpty()) {
-                            reasoningBuffer.append(reasoningDelta)
-                            emit(ProviderStreamEvent.ThinkingDelta(reasoningDelta))
-                        }
-                        if (contentDelta.isNotEmpty()) {
-                            textBuffer.append(contentDelta)
-                            emit(ProviderStreamEvent.TextDelta(contentDelta))
-                        }
-                    }
-                } else {
-                    // Graceful fallback if provider responds with standard JSON despite stream=true
-                    val rawJson = body.string()
-                    val parsed = parseUnaryJson(rawJson)
-                    promptTokens = parsed.promptTokens
-                    completionTokens = parsed.completionTokens
-                    returnedModelId = parsed.modelId
-                    if (parsed.reasoningText.isNotEmpty()) {
-                        reasoningBuffer.append(parsed.reasoningText)
-                        emit(ProviderStreamEvent.ThinkingDelta(parsed.reasoningText))
-                    }
-                    if (parsed.text.isNotEmpty()) {
-                        textBuffer.append(parsed.text)
-                        emit(ProviderStreamEvent.TextDelta(parsed.text))
+            coroutineScope {
+                val watchdogJob = launch(Dispatchers.IO) {
+                    delay(effectiveTtftMs)
+                    if (!receivedFirstToken.get()) {
+                        ttftTimedOut.set(true)
+                        call.cancel()
                     }
                 }
+                try {
+                    call.execute().use { response ->
+                        val quotaNote = extractQuotaNote(response.headers)
+                        if (!response.isSuccessful) {
+                            watchdogJob.cancel()
+                            val errBody = response.body?.string().orEmpty()
+                            throw mapHttpFailure(response.code, response.headers, errBody)
+                        }
 
-                val finalText = textBuffer.toString()
-                if (finalText.isBlank()) {
-                    if (reasoningBuffer.isNotBlank()) {
-                        throw ProviderException(
-                            httpCode = 200,
-                            isTransient = true,
-                            message = "REASONING_TRUNCATED: ${hostingProvider.displayName} returned reasoning tokens without final content."
+                        val body = response.body ?: run {
+                            watchdogJob.cancel()
+                            throw ProviderException(
+                                httpCode = 500,
+                                isTransient = true,
+                                message = "${hostingProvider.displayName} returned an empty response body."
+                            )
+                        }
+
+                        val contentType = response.header("Content-Type").orEmpty().lowercase()
+                        val textBuffer = StringBuilder()
+                        val reasoningBuffer = StringBuilder()
+                        var promptTokens: Int? = null
+                        var completionTokens: Int? = null
+                        var returnedModelId: String? = null
+
+                        if ("text/event-stream" in contentType || "stream" in contentType) {
+                            val source: BufferedSource = body.source()
+                            while (!source.exhausted()) {
+                                val line = source.readUtf8Line() ?: break
+                                val trimmed = line.trim()
+                                if (!trimmed.startsWith("data:")) continue
+                                val dataPayload = trimmed.removePrefix("data:").trim()
+                                if (dataPayload == "[DONE]") break
+                                if (dataPayload.isEmpty()) continue
+
+                                val chunkJson = runCatching { JSONObject(dataPayload) }.getOrNull() ?: continue
+                                chunkJson.optString("model", "").takeIf { it.isNotBlank() }?.let {
+                                    returnedModelId = it
+                                }
+                                chunkJson.optJSONObject("usage")?.let { usage ->
+                                    if (usage.has("prompt_tokens")) promptTokens = usage.optInt("prompt_tokens")
+                                    if (usage.has("completion_tokens")) completionTokens = usage.optInt("completion_tokens")
+                                }
+
+                                val choices = chunkJson.optJSONArray("choices") ?: continue
+                                if (choices.length() == 0) continue
+                                val firstChoice = choices.optJSONObject(0) ?: continue
+                                val deltaObj = firstChoice.optJSONObject("delta")
+                                val contentDelta = deltaObj?.optString("content", "").orEmpty()
+                                val reasoningDelta = deltaObj?.optString("reasoning_content", "").orEmpty()
+                                    .ifBlank { deltaObj?.optString("reasoning", "").orEmpty() }
+                                if (reasoningDelta.isNotEmpty()) {
+                                    if (receivedFirstToken.compareAndSet(false, true)) {
+                                        watchdogJob.cancel()
+                                    }
+                                    reasoningBuffer.append(reasoningDelta)
+                                    emit(ProviderStreamEvent.ThinkingDelta(reasoningDelta))
+                                }
+                                if (contentDelta.isNotEmpty()) {
+                                    if (receivedFirstToken.compareAndSet(false, true)) {
+                                        watchdogJob.cancel()
+                                    }
+                                    textBuffer.append(contentDelta)
+                                    emit(ProviderStreamEvent.TextDelta(contentDelta))
+                                }
+                            }
+                        } else {
+                            // Graceful fallback if provider responds with standard JSON despite stream=true
+                            val rawJson = body.string()
+                            val parsed = parseUnaryJson(rawJson)
+                            promptTokens = parsed.promptTokens
+                            completionTokens = parsed.completionTokens
+                            returnedModelId = parsed.modelId
+                            if (parsed.reasoningText.isNotEmpty()) {
+                                if (receivedFirstToken.compareAndSet(false, true)) {
+                                    watchdogJob.cancel()
+                                }
+                                reasoningBuffer.append(parsed.reasoningText)
+                                emit(ProviderStreamEvent.ThinkingDelta(parsed.reasoningText))
+                            }
+                            if (parsed.text.isNotEmpty()) {
+                                if (receivedFirstToken.compareAndSet(false, true)) {
+                                    watchdogJob.cancel()
+                                }
+                                textBuffer.append(parsed.text)
+                                emit(ProviderStreamEvent.TextDelta(parsed.text))
+                            }
+                        }
+
+                        watchdogJob.cancel()
+                        val finalText = textBuffer.toString()
+                        if (finalText.isBlank()) {
+                            if (reasoningBuffer.isNotBlank()) {
+                                throw ProviderException(
+                                    httpCode = 200,
+                                    isTransient = true,
+                                    message = "REASONING_TRUNCATED: ${hostingProvider.displayName} returned reasoning tokens without final content."
+                                )
+                            }
+                            throw ProviderException(
+                                httpCode = 200,
+                                isTransient = true,
+                                message = "EMPTY_RESPONSE: ${hostingProvider.displayName} completed without generating text."
+                            )
+                        }
+
+                        emit(
+                            ProviderStreamEvent.Completed(
+                                ProviderCompletionResult(
+                                    text = finalText,
+                                    promptTokens = promptTokens,
+                                    completionTokens = completionTokens,
+                                    quotaNote = quotaNote,
+                                    latencyMs = System.currentTimeMillis() - start,
+                                    appliedReasoningConfig = reasoningCfg.appliedModeLabel,
+                                    serverReturnedModelId = returnedModelId ?: request.model.officialModelId,
+                                    rawServerModelId = returnedModelId
+                                )
+                            )
                         )
                     }
-                    throw ProviderException(
-                        httpCode = 200,
-                        isTransient = true,
-                        message = "EMPTY_RESPONSE: ${hostingProvider.displayName} completed without generating text."
-                    )
+                } finally {
+                    watchdogJob.cancel()
                 }
-
-                emit(
-                    ProviderStreamEvent.Completed(
-                        ProviderCompletionResult(
-                            text = finalText,
-                            promptTokens = promptTokens,
-                            completionTokens = completionTokens,
-                            quotaNote = quotaNote,
-                            latencyMs = System.currentTimeMillis() - start,
-                            appliedReasoningConfig = reasoningCfg.appliedModeLabel,
-                            serverReturnedModelId = returnedModelId ?: request.model.officialModelId,
-                            rawServerModelId = returnedModelId
-                        )
-                    )
-                )
             }
         } catch (e: CancellationException) {
             call.cancel()
             throw e
         } catch (e: ProviderException) {
             throw e
-        } catch (e: SocketTimeoutException) {
+        } catch (e: InterruptedIOException) {
             throw ProviderException(
                 httpCode = 504,
                 isTransient = true,
-                message = "${hostingProvider.displayName} timed out after ${request.timeoutMs}ms.",
+                message = "${hostingProvider.displayName} timed out after ${timeouts.callMs}ms.",
                 cause = e
             )
         } catch (e: IOException) {
+            if (ttftTimedOut.get()) {
+                throw ProviderException(
+                    httpCode = 504,
+                    isTransient = true,
+                    message = "${hostingProvider.displayName} stalled before first token (${effectiveTtftMs}ms TTFT watchdog).",
+                    cause = e
+                )
+            }
             throw ProviderException(
                 httpCode = 503,
                 isTransient = true,
@@ -288,9 +381,9 @@ class OpenAiCompatibleAdapter(
                 .applyOpenRouterHeadersIfNeeded()
                 .build()
 
-            val call = buildClient(request.timeoutMs).newCall(httpRequest)
-            val cancelHandle = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]?.invokeOnCompletion { cause ->
-                if (cause is CancellationException) {
+            val call = buildClient(resolveTimeouts(request)).newCall(httpRequest)
+            val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                if (cause != null) {
                     call.cancel()
                 }
             }
@@ -332,7 +425,7 @@ class OpenAiCompatibleAdapter(
                 throw e
             } catch (e: ProviderException) {
                 throw e
-            } catch (e: SocketTimeoutException) {
+            } catch (e: InterruptedIOException) {
                 throw ProviderException(
                     httpCode = 504,
                     isTransient = true,
@@ -443,23 +536,35 @@ class OpenAiCompatibleAdapter(
         }
         messages.put(JSONObject().put("role", "user").put("content", request.prompt))
 
-        val requestedEffort = reasoningConfig?.openAiReasoningEffort
-            ?: if (reasoningConfig?.openRouterReasoningEnabled == true) "medium" else null
+        val requestedEffort = if (request.reasoningEnabled == false) {
+            "none"
+        } else {
+            reasoningConfig?.openAiReasoningEffort
+                ?: if (reasoningConfig?.openRouterReasoningEnabled == true) "medium" else null
+        }
+        val supportsJson = request.model.supportedModalities.contains(com.example.models.ModelModality.JSON_MODE)
+        val applyJsonMode = request.jsonOutputMode && supportsJson
         val sanitized = RequestParameterSanitizer.sanitize(
             provider = hostingProvider,
             officialModelId = request.model.officialModelId,
             requestedEffort = requestedEffort,
             isBuildMode = request.isBuildMode,
-            jsonModeOrToolsEnabled = false
+            jsonModeOrToolsEnabled = applyJsonMode,
+            requestedMaxTokens = request.maxOutputTokens
         )
 
         return JSONObject()
             .put("model", request.model.officialModelId)
             .put("messages", messages)
             .put("stream", stream)
-            .put("temperature", 0.4)
             .apply {
                 RequestParameterSanitizer.applyToOpenAiPayload(this, sanitized)
+                RequestParameterSanitizer.applyStudioOverrides(
+                    payload = this,
+                    temperature = request.temperature,
+                    supportsJsonMode = supportsJson,
+                    jsonOutputMode = request.jsonOutputMode
+                )
             }
     }
 
@@ -571,6 +676,8 @@ class OpenAiCompatibleAdapter(
     }
 
     companion object {
+        const val DEFAULT_TTFT_WATCHDOG_MS = 12_000L
+
         fun defaultOkHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .retryOnConnectionFailure(false)
             .build()

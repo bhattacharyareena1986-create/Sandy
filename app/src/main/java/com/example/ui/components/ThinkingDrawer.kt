@@ -445,3 +445,195 @@ fun formatClockDuration(durationMs: Long): String {
     val seconds = totalSeconds % 60L
     return "%02d:%02d".format(minutes, seconds)
 }
+
+/**
+ * One-Tap Prompt & Skill Preset profiles injected silently as system directives
+ * so the user's visible chat bubble stays clean and focused.
+ */
+enum class SkillPreset(
+    val label: String,
+    val badge: String,
+    val systemDirective: String
+) {
+    GAME_BUILDER(
+        label = "Game Builder",
+        badge = "60 FPS",
+        systemDirective = "SKILL PRESET [GAME BUILDER]: Build responsive, self-contained HTML5 Canvas/WebGL games with 60 FPS requestAnimationFrame loops, mobile touch controls, crisp collision/physics, clean restart state, audio mute toggle, and zero external CDN dependencies."
+    ),
+    BUG_AUDITOR(
+        label = "Bug Auditor",
+        badge = "PATCH",
+        systemDirective = "SKILL PRESET [BUG AUDITOR]: Diagnose root causes rigorously. Cite exact failing lines/symbols, check edge cases and null safety, and prefer minimal surgical <<<<<<< SEARCH / ======= / >>>>>>> REPLACE patch blocks that preserve working code."
+    ),
+    UI_DESIGNER(
+        label = "UI Designer",
+        badge = "M3",
+        systemDirective = "SKILL PRESET [UI DESIGNER]: Craft refined, modern Material 3 / CSS Grid interfaces with clear typographic hierarchy, balanced spacing, high contrast, responsive mobile-first layouts, and 48dp touch targets."
+    ),
+    CODE_EXPLAINER(
+        label = "Code Explainer",
+        badge = "GUIDE",
+        systemDirective = "SKILL PRESET [CODE EXPLAINER]: Explain architecture, data flow, and algorithms step by step in clear plain language with concise inline examples and zero fluff."
+    )
+}
+
+@Composable
+fun StudioControlPanel(
+    systemInstructions: String,
+    temperature: Double,
+    maxOutputTokens: Int,
+    reasoningEnabled: Boolean,
+    jsonOutputMode: Boolean,
+    onSystemInstructionsChanged: (String) -> Unit,
+    onTemperatureChanged: (Double) -> Unit,
+    onMaxOutputTokensChanged: (Int) -> Unit,
+    onReasoningEnabledChanged: (Boolean) -> Unit,
+    onJsonOutputModeChanged: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+    externalExpanded: Boolean? = null
+) {
+    val tokens = SuperMixedDesign.tokens
+    var internalExpanded by rememberSaveable { mutableStateOf(false) }
+    val expanded = externalExpanded ?: internalExpanded
+    var draftInstructions by remember(systemInstructions) { mutableStateOf(systemInstructions) }
+
+    if (externalExpanded == false) return
+
+    Surface(
+        color = tokens.colors.surfaceBackground,
+        shape = RoundedCornerShape(tokens.radii.md),
+        modifier = modifier
+            .fillMaxWidth()
+            .border(1.dp, tokens.colors.border, RoundedCornerShape(tokens.radii.md))
+            .testTag("studio_control_panel")
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            if (externalExpanded == null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .clickable { internalExpanded = !internalExpanded }
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                        .testTag("studio_control_panel_toggle"),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "AI Studio Controls • T=${"%.1f".format(temperature)} • ${maxOutputTokens} tok" +
+                            (if (jsonOutputMode) " • JSON" else "") +
+                            (if (!reasoningEnabled) " • No Think" else ""),
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = tokens.colors.primaryAccent
+                    )
+                    Icon(
+                        imageVector = if (expanded) Icons.Outlined.KeyboardArrowUp else Icons.Outlined.KeyboardArrowDown,
+                        contentDescription = if (expanded) "Collapse AI Studio controls" else "Expand AI Studio controls",
+                        tint = tokens.colors.secondaryText,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+            AnimatedVisibility(visible = expanded) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(tokens.colors.secondaryBackground)
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (externalExpanded == null) {
+                        HorizontalDivider(color = tokens.colors.divider)
+                    }
+                    androidx.compose.material3.OutlinedTextField(
+                        value = draftInstructions,
+                        onValueChange = {
+                            draftInstructions = it
+                            onSystemInstructionsChanged(it)
+                        },
+                        label = { Text("System Instructions (Persistent)") },
+                        placeholder = { Text("e.g., Always write clean TypeScript or preserve existing game physics...") },
+                        minLines = 2,
+                        maxLines = 4,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("studio_system_instructions_input")
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text("Temperature", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Medium)
+                            Text(
+                                text = "%.1f".format(temperature),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = tokens.colors.primaryAccent
+                            )
+                        }
+                        androidx.compose.material3.Slider(
+                            value = temperature.toFloat().coerceIn(0f, 1.5f),
+                            onValueChange = { onTemperatureChanged(((it * 10f).toInt() / 10.0)) },
+                            valueRange = 0f..1.5f,
+                            steps = 14,
+                            modifier = Modifier.testTag("studio_temperature_slider")
+                        )
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text("Max Output Tokens (Free-Tier Capped)", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Medium)
+                            Text(
+                                text = "$maxOutputTokens",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = tokens.colors.primaryAccent
+                            )
+                        }
+                        androidx.compose.material3.Slider(
+                            value = maxOutputTokens.toFloat().coerceIn(256f, 8192f),
+                            onValueChange = {
+                                val snapped = ((it / 256f).toInt().coerceIn(1, 32)) * 256
+                                onMaxOutputTokensChanged(snapped)
+                            },
+                            valueRange = 256f..8192f,
+                            modifier = Modifier.testTag("studio_max_tokens_slider")
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Reasoning / Thinking", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium)
+                            Text("Disable for fastest direct output", style = MaterialTheme.typography.labelSmall, color = tokens.colors.secondaryText)
+                        }
+                        androidx.compose.material3.Switch(
+                            checked = reasoningEnabled,
+                            onCheckedChange = onReasoningEnabledChanged,
+                            modifier = Modifier.testTag("studio_reasoning_switch")
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Structured JSON Output Mode", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Medium)
+                            Text("Sent only when selected model supports JSON_MODE", style = MaterialTheme.typography.labelSmall, color = tokens.colors.secondaryText)
+                        }
+                        androidx.compose.material3.Switch(
+                            checked = jsonOutputMode,
+                            onCheckedChange = onJsonOutputModeChanged,
+                            modifier = Modifier.testTag("studio_json_mode_switch")
+                        )
+                    }
+                }
+            }
+        }
+    }
+}

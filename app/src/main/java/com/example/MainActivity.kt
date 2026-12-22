@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -18,6 +19,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
@@ -26,13 +29,15 @@ import androidx.navigation.compose.rememberNavController
 import com.example.di.AppContainer
 import com.example.repositories.AppPreferences
 import com.example.repositories.AppThemeMode
+import com.example.security.AuthMode
+import com.example.security.LocalUserSession
 import com.example.security.PreviewRuntimeEnvironment
 import com.example.security.PreviewUserSession
 import com.example.security.configureAppCheck
 import com.example.ui.components.BrandedStartupOverlay
 import com.example.ui.screens.AuthOnboardingGate
-import com.example.ui.screens.ChatScreen
 import com.example.ui.screens.SettingsScreen
+import com.example.ui.screens.StudioNavigationShell
 import com.example.ui.state.ChatViewModel
 import com.example.ui.state.SettingsViewModel
 import com.example.ui.theme.SuperMixedDesign
@@ -91,6 +96,15 @@ class MainActivity : ComponentActivity() {
                 AppThemeMode.SYSTEM -> isSystemInDarkTheme()
             }
 
+            val view = LocalView.current
+            if (!view.isInEditMode) {
+                SideEffect {
+                    val controller = WindowCompat.getInsetsController(window, view)
+                    controller.isAppearanceLightStatusBars = !useDarkTheme
+                    controller.isAppearanceLightNavigationBars = !useDarkTheme
+                }
+            }
+
             var startupSplashFinished by rememberSaveable { mutableStateOf(false) }
 
             SuperMixedTheme(darkTheme = useDarkTheme) {
@@ -98,12 +112,52 @@ class MainActivity : ComponentActivity() {
                     if (container != null) {
                         val currentUser by container.googleAuthManager.authStateFlow()
                             .collectAsStateWithLifecycle(initialValue = container.googleAuthManager.currentUser)
+                        val localSession by container.preferencesRepository.localSessionFlow
+                            .collectAsStateWithLifecycle(initialValue = LocalUserSession())
                         val bypassAuthInPreview = remember {
                             PreviewRuntimeEnvironment.shouldBypassGoogleAuthInPreview() || safeModeActive
                         }
 
                         val user = currentUser
-                        if (user == null && bypassAuthInPreview) {
+                        if (user != null) {
+                            val uid = user.uid
+                            val onboardedName by container.preferencesRepository
+                                .onboardedNameForUidFlow(uid)
+                                .collectAsStateWithLifecycle(initialValue = null)
+
+                            if (onboardedName.isNullOrBlank()) {
+                                AuthOnboardingGate(
+                                    currentUser = user,
+                                    googleAuthManager = container.googleAuthManager,
+                                    firestoreSyncRepository = container.firestoreSyncRepository,
+                                    preferences = preferences,
+                                    onContinueInLocalMode = {
+                                        container.preferencesRepository.clearCloudAndFallbackToLocal()
+                                    },
+                                    onOnboardingComplete = { completedUid, name, email ->
+                                        container.preferencesRepository.setUserProfileForUid(completedUid, name, email)
+                                    }
+                                )
+                            } else {
+                                key(uid) {
+                                    SuperMixedAppRoot(
+                                        currentUserId = uid,
+                                        appContainer = container,
+                                        authMode = AuthMode.GOOGLE_FIREBASE,
+                                        isPreviewSession = false
+                                    )
+                                }
+                            }
+                        } else if (localSession.isLocalActive) {
+                            key(localSession.userId) {
+                                SuperMixedAppRoot(
+                                    currentUserId = localSession.userId,
+                                    appContainer = container,
+                                    authMode = AuthMode.LOCAL_OFFLINE,
+                                    isPreviewSession = false
+                                )
+                            }
+                        } else if (bypassAuthInPreview) {
                             val previewSession = remember {
                                 if (safeModeActive) {
                                     PreviewUserSession(
@@ -117,55 +171,30 @@ class MainActivity : ComponentActivity() {
                             }
                             LaunchedEffect(previewSession.uid) {
                                 runCatching {
-                                    container.preferencesRepository.setUserProfileForUid(
-                                        uid = previewSession.uid,
-                                        name = previewSession.displayName,
-                                        email = previewSession.email
-                                    )
+                                    container.preferencesRepository.enterLocalMode(previewSession.displayName)
                                 }
                             }
                             key(previewSession.uid) {
                                 SuperMixedAppRoot(
                                     currentUserId = previewSession.uid,
                                     appContainer = container,
+                                    authMode = AuthMode.LOCAL_OFFLINE,
                                     isPreviewSession = true
                                 )
                             }
-                        } else if (user == null) {
+                        } else {
                             AuthOnboardingGate(
                                 currentUser = null,
                                 googleAuthManager = container.googleAuthManager,
                                 firestoreSyncRepository = container.firestoreSyncRepository,
                                 preferences = preferences,
+                                onContinueInLocalMode = {
+                                    container.preferencesRepository.enterLocalMode()
+                                },
                                 onOnboardingComplete = { uid, name, email ->
                                     container.preferencesRepository.setUserProfileForUid(uid, name, email)
                                 }
                             )
-                        } else {
-                            val uid = user.uid
-                            val onboardedName by container.preferencesRepository
-                                .onboardedNameForUidFlow(uid)
-                                .collectAsStateWithLifecycle(initialValue = null)
-
-                            if (onboardedName.isNullOrBlank()) {
-                                AuthOnboardingGate(
-                                    currentUser = user,
-                                    googleAuthManager = container.googleAuthManager,
-                                    firestoreSyncRepository = container.firestoreSyncRepository,
-                                    preferences = preferences,
-                                    onOnboardingComplete = { completedUid, name, email ->
-                                        container.preferencesRepository.setUserProfileForUid(completedUid, name, email)
-                                    }
-                                )
-                            } else {
-                                key(uid) {
-                                    SuperMixedAppRoot(
-                                        currentUserId = uid,
-                                        appContainer = container,
-                                        isPreviewSession = false
-                                    )
-                                }
-                            }
                         }
                     }
 
@@ -185,15 +214,16 @@ class MainActivity : ComponentActivity() {
 fun SuperMixedAppRoot(
     currentUserId: String,
     appContainer: AppContainer,
+    authMode: AuthMode = AuthMode.LOCAL_OFFLINE,
     isPreviewSession: Boolean = false
 ) {
     val context = LocalContext.current
     val tokens = SuperMixedDesign.tokens
     val reducedMotion = rememberReducedMotion()
 
-    // Sync Cloud Vault automatically when entering a real Google-authenticated UID session (never in Safe Mode)
-    LaunchedEffect(currentUserId, isPreviewSession) {
-        if (!isPreviewSession && !appContainer.isSafeModeActive) {
+    // Sync Cloud Vault automatically ONLY in real Google-authenticated sessions (never Local Mode or Safe Mode)
+    LaunchedEffect(currentUserId, authMode, isPreviewSession) {
+        if (authMode == AuthMode.GOOGLE_FIREBASE && !isPreviewSession && !appContainer.isSafeModeActive) {
             runCatching {
                 appContainer.firestoreSyncRepository.syncWithCloudVault(currentUserId)
             }
@@ -250,7 +280,8 @@ fun SuperMixedAppRoot(
                 geminiTestRunner = appContainer.geminiTestRunner,
                 modelVerificationRunner = appContainer.modelVerificationRunner,
                 networkMonitor = appContainer.networkMonitor,
-                liveNetEngine = appContainer.liveNetEngine
+                liveNetEngine = appContainer.liveNetEngine,
+                workspaceBackupManager = appContainer.workspaceBackupManager
             )
         }
     )
@@ -273,8 +304,10 @@ fun SuperMixedAppRoot(
         }
     ) {
         composable(ROUTE_CHAT) {
-            ChatScreen(
-                viewModel = chatViewModel,
+            StudioNavigationShell(
+                chatViewModel = chatViewModel,
+                mediaJobDao = appContainer.database.mediaJobDao(),
+                hasByokVideoKey = appContainer.credentialStore.hasByokVideoConfig(),
                 onOpenSettings = {
                     settingsViewModel.refreshAll()
                     navController.navigate(ROUTE_SETTINGS)
@@ -291,6 +324,7 @@ fun SuperMixedAppRoot(
                 onSignOutRequested = {
                     settingsViewModel.signOut(context)
                 },
+                authMode = authMode,
                 isPreviewSession = isPreviewSession
             )
         }

@@ -366,7 +366,10 @@ class V3AuditBenchmarkQuotaPreviewTest {
             .addMigrations(
                 SuperMixedDatabase.MIGRATION_1_2,
                 SuperMixedDatabase.MIGRATION_2_3,
-                SuperMixedDatabase.MIGRATION_3_4
+                SuperMixedDatabase.MIGRATION_3_4,
+                SuperMixedDatabase.MIGRATION_4_5,
+                SuperMixedDatabase.MIGRATION_5_6,
+                SuperMixedDatabase.MIGRATION_6_7
             )
             .allowMainThreadQueries()
             .build()
@@ -420,7 +423,10 @@ class V3AuditBenchmarkQuotaPreviewTest {
             .addMigrations(
                 SuperMixedDatabase.MIGRATION_1_2,
                 SuperMixedDatabase.MIGRATION_2_3,
-                SuperMixedDatabase.MIGRATION_3_4
+                SuperMixedDatabase.MIGRATION_3_4,
+                SuperMixedDatabase.MIGRATION_4_5,
+                SuperMixedDatabase.MIGRATION_5_6,
+                SuperMixedDatabase.MIGRATION_6_7
             )
             .allowMainThreadQueries()
             .build()
@@ -473,7 +479,10 @@ class V3AuditBenchmarkQuotaPreviewTest {
             .addMigrations(
                 SuperMixedDatabase.MIGRATION_1_2,
                 SuperMixedDatabase.MIGRATION_2_3,
-                SuperMixedDatabase.MIGRATION_3_4
+                SuperMixedDatabase.MIGRATION_3_4,
+                SuperMixedDatabase.MIGRATION_4_5,
+                SuperMixedDatabase.MIGRATION_5_6,
+                SuperMixedDatabase.MIGRATION_6_7
             )
             .allowMainThreadQueries()
             .build()

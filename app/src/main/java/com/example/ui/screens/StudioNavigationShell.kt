@@ -1,0 +1,537 @@
+package com.example.ui.screens
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.ChatBubbleOutline
+import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Code
+import androidx.compose.material.icons.outlined.ExpandLess
+import androidx.compose.material.icons.outlined.ExpandMore
+import androidx.compose.material.icons.outlined.Image
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.Movie
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Videocam
+import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalDrawerSheet
+import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.rememberDrawerState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.database.MediaJobDao
+import com.example.multimodal.image.LuminaApexXEngine
+import com.example.multimodal.video.ChronosApexVEngine
+import com.example.ui.components.ModelSelectorDropdownPill
+import com.example.ui.state.ChatViewModel
+import kotlinx.coroutines.launch
+
+enum class StudioMode(val label: String, val icon: ImageVector) {
+    PLAYGROUND("Playground", Icons.Outlined.ChatBubbleOutline),
+    IMAGES("Images", Icons.Outlined.Image),
+    VIDEO("Video", Icons.Outlined.Videocam),
+    APP_GENERATION("App Generation", Icons.Outlined.Code)
+}
+
+/**
+ * Google AI Studio-style Pure Clean White ModalNavigationDrawer shell with
+ * STRICT PER-MODE MODEL DROPDOWN ISOLATION:
+ *  - Playground     : Existing SUPER MIXED MULTI MODEL + text/reasoning options (100% intact)
+ *  - Images         : ONE unified flagship super-model dropdown (`LUMINA APEX-X`)
+ *  - Video          : ONE unified flagship super-model dropdown (`CHRONOS APEX-V`)
+ *  - App Generation : Completely untouched coding/app-builder workspace pipeline
+ */
+@Composable
+fun StudioNavigationShell(
+    chatViewModel: ChatViewModel,
+    mediaJobDao: MediaJobDao,
+    hasByokVideoKey: Boolean,
+    onOpenSettings: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
+    val scope = rememberCoroutineScope()
+    var activeMode by rememberSaveable { mutableStateOf(StudioMode.PLAYGROUND) }
+    var historyExpanded by rememberSaveable { mutableStateOf(false) }
+
+    val uiState by chatViewModel.uiState.collectAsStateWithLifecycle()
+    val conversations by chatViewModel.conversations.collectAsStateWithLifecycle()
+    val recentMediaJobs by mediaJobDao.observeRecentJobs(6).collectAsStateWithLifecycle(initialValue = emptyList())
+
+    ModalNavigationDrawer(
+        modifier = modifier.fillMaxSize(),
+        drawerState = drawerState,
+        scrimColor = Color(0x441F1F1F),
+        drawerContent = {
+            ModalDrawerSheet(
+                drawerContainerColor = MaterialTheme.colorScheme.background,
+                modifier = Modifier
+                    .width(280.dp)
+                    .fillMaxHeight()
+                    .testTag("studio_navigation_drawer")
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "SUPER MIXED MULTI MODEL",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = MaterialTheme.colorScheme.onBackground,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(
+                            onClick = { scope.launch { drawerState.close() } },
+                            modifier = Modifier.minimumInteractiveComponentSize().testTag("drawer_close_button")
+                        ) {
+                            Icon(Icons.Outlined.Close, contentDescription = "Close menu")
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Text(
+                        text = "EXPLORE",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.4.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
+
+                    StudioMode.entries.forEach { mode ->
+                        val isSelected = activeMode == mode
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 2.dp)
+                                .clip(RoundedCornerShape(24.dp))
+                                .background(
+                                    if (isSelected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent
+                                )
+                                .clickable {
+                                    activeMode = mode
+                                    scope.launch { drawerState.close() }
+                                }
+                                .padding(horizontal = 14.dp, vertical = 12.dp)
+                                .testTag("drawer_mode_${mode.name.lowercase()}"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Icon(
+                                imageVector = mode.icon,
+                                contentDescription = mode.label,
+                                tint = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Text(
+                                text = mode.label,
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onBackground
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.weight(1f))
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { historyExpanded = !historyExpanded }
+                            .padding(horizontal = 10.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Recent History",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Icon(
+                            imageVector = if (historyExpanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                            contentDescription = "Toggle recent history",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    AnimatedVisibility(visible = historyExpanded) {
+                        val combinedHistory = buildList {
+                            conversations.take(6).forEach { add("CHAT" to (it.id to it.title.ifBlank { "Untitled Chat" })) }
+                            recentMediaJobs.take(4).forEach { add(it.mediaType to (it.id to it.prompt.take(36))) }
+                        }.take(10)
+
+                        LazyColumn(
+                            modifier = Modifier.fillMaxWidth().height(170.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            items(combinedHistory) { (type, pair) ->
+                                val (id, label) = pair
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable {
+                                            when (type) {
+                                                "CHAT" -> {
+                                                    chatViewModel.selectConversation(id)
+                                                    activeMode = StudioMode.PLAYGROUND
+                                                }
+                                                "IMAGE" -> activeMode = StudioMode.IMAGES
+                                                "VIDEO" -> activeMode = StudioMode.VIDEO
+                                            }
+                                            scope.launch { drawerState.close() }
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = when (type) {
+                                            "IMAGE" -> "IMG"
+                                            "VIDEO" -> "VID"
+                                            else -> "CHAT"
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(16.dp))
+                            .clickable {
+                                scope.launch { drawerState.close() }
+                                onOpenSettings()
+                            }
+                            .padding(horizontal = 10.dp, vertical = 12.dp)
+                            .testTag("drawer_settings_button"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Settings,
+                            contentDescription = "Settings",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Text(
+                            text = "API Keys & Smart Proxy Settings",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onBackground,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(MaterialTheme.colorScheme.background)
+        ) {
+            // Pure White Top App Bar with strict per-mode model selector dropdown
+            Surface(
+                color = MaterialTheme.colorScheme.background,
+                modifier = Modifier.fillMaxWidth().statusBarsPadding()
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(56.dp)
+                            .padding(horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        IconButton(
+                            onClick = { scope.launch { drawerState.open() } },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("studio_hamburger_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Menu,
+                                contentDescription = "Open navigation menu",
+                                tint = MaterialTheme.colorScheme.onBackground
+                            )
+                        }
+
+                        when (activeMode) {
+                            StudioMode.PLAYGROUND -> {
+                                Box(modifier = Modifier.weight(1f)) {
+                                    ModelSelectorDropdownPill(
+                                        selectedModelId = uiState.selectedModelId,
+                                        topRankedModels = uiState.topRankedModels,
+                                        isUnifiedEngineAvailable = uiState.isUnifiedEngineAvailable,
+                                        activeFreeProviderCount = uiState.activeFreeProviderCount,
+                                        onSelectModel = chatViewModel::selectModelOrUnifiedEngine,
+                                        engineRuntimeStatus = uiState.engineRuntimeStatus,
+                                        carbonFusionStatus = uiState.carbonFusionStatus,
+                                        carbonFusionStatusDetail = uiState.carbonFusionStatusDetail,
+                                        frontierAccessMatrices = uiState.frontierAccessMatrices
+                                    )
+                                }
+                            }
+                            StudioMode.IMAGES -> {
+                                SingleSuperModelDropdown(
+                                    displayName = LuminaApexXEngine.DISPLAY_NAME,
+                                    badgeSubtitle = LuminaApexXEngine.SUBTITLE,
+                                    icon = Icons.Outlined.AutoAwesome,
+                                    testTag = "images_model_dropdown",
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            StudioMode.VIDEO -> {
+                                SingleSuperModelDropdown(
+                                    displayName = ChronosApexVEngine.DISPLAY_NAME,
+                                    badgeSubtitle = ChronosApexVEngine.SUBTITLE,
+                                    icon = Icons.Outlined.Movie,
+                                    testTag = "video_model_dropdown",
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                            StudioMode.APP_GENERATION -> {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = activeMode.label,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onBackground,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "App & Game Workspace",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+
+                        TextButton(
+                            onClick = {
+                                if (activeMode == StudioMode.PLAYGROUND || activeMode == StudioMode.APP_GENERATION) {
+                                    chatViewModel.startNewConversation()
+                                }
+                            },
+                            modifier = Modifier.minimumInteractiveComponentSize().testTag("studio_new_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Add,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Spacer(Modifier.width(2.dp))
+                            Text("New", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
+                        }
+
+                        IconButton(
+                            onClick = onOpenSettings,
+                            modifier = Modifier.minimumInteractiveComponentSize().testTag("studio_settings_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Settings,
+                                contentDescription = "Open Settings",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+                }
+            }
+
+            // Active Studio Body
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                when (activeMode) {
+                    StudioMode.PLAYGROUND -> PlaygroundScreen(viewModel = chatViewModel)
+                    StudioMode.IMAGES -> ImageStudioScreen(mediaJobDao = mediaJobDao)
+                    StudioMode.VIDEO -> VideoStudioScreen(
+                        mediaJobDao = mediaJobDao,
+                        hasByokVideoKey = hasByokVideoKey
+                    )
+                    StudioMode.APP_GENERATION -> ChatScreen(
+                        viewModel = chatViewModel,
+                        onOpenSettings = onOpenSettings
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Clean Google AI Studio-style single-entry flagship super-model dropdown strictly scoped
+ * to Images (`LUMINA APEX-X`) and Video (`CHRONOS APEX-V`). Never shown in App Generation.
+ */
+@Composable
+private fun SingleSuperModelDropdown(
+    displayName: String,
+    badgeSubtitle: String,
+    icon: ImageVector,
+    testTag: String,
+    modifier: Modifier = Modifier
+) {
+    var expanded by remember { mutableStateOf(false) }
+
+    Box(modifier = modifier) {
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            shape = RoundedCornerShape(999.dp),
+            modifier = Modifier
+                .clip(RoundedCornerShape(999.dp))
+                .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(999.dp))
+                .clickable { expanded = true }
+                .minimumInteractiveComponentSize()
+                .testTag(testTag)
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = displayName,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onBackground,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Icon(
+                    imageVector = Icons.Outlined.KeyboardArrowDown,
+                    contentDescription = "Select engine",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = { expanded = false },
+            containerColor = MaterialTheme.colorScheme.background
+        ) {
+            DropdownMenuItem(
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = displayName,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.onBackground
+                        )
+                        Text(
+                            text = badgeSubtitle,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                },
+                trailingIcon = {
+                    Icon(
+                        imageVector = Icons.Outlined.Check,
+                        contentDescription = "Selected",
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                },
+                onClick = { expanded = false }
+            )
+        }
+    }
+}

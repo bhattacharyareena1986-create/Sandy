@@ -1,0 +1,97 @@
+package com.example.multimodal.video
+
+import android.content.Context
+import com.example.multimodal.image.ImageProviderRouter
+import com.example.security.SecureCredentialStore
+import java.io.File
+
+data class ChronosGenerationResult(
+    val file: File,
+    val plan: CinemaProductionPlan,
+    val backendLabel: String,
+    val provenanceChip: String,
+    val usedSilentFallbackToStoryboard: Boolean
+)
+
+/**
+ * CHRONOS APEX-V — Unified Super-Mixed Video Meta-Model.
+ * Fuses:
+ *  - Stage 1: SUPER MIXED MULTI MODEL Deep-Thinking Film Director (`CinemaDirectorBrain`)
+ *  - Stage 2: Dual-Engine Video Router (`VideoProviderRouter` -> BYOK Neural or $0.00 Storyboard MP4)
+ *  - Stage 3: Media3 ExoPlayer & WorkManager persistent post-production delivery
+ */
+class ChronosApexVEngine(
+    context: Context,
+    credentialStore: SecureCredentialStore,
+    gatewayBaseUrlProvider: () -> String
+) {
+    private val director = ChronosSuperMixedFusionDirector(context)
+    private val imageRouter = ImageProviderRouter(context, credentialStore, gatewayBaseUrlProvider)
+    private val storyboardRenderer = StoryboardMp4Renderer(
+        context = context,
+        imageRouter = imageRouter,
+        credentialStore = credentialStore,
+        gatewayBaseUrlProvider = gatewayBaseUrlProvider
+    )
+    private val videoRouter = VideoProviderRouter(context, credentialStore, storyboardRenderer)
+
+    suspend fun generate(
+        rawPrompt: String,
+        aspectRatio: String,
+        durationSeconds: Int,
+        referenceImagePath: String? = null,
+        thinkingLevel: com.example.data.models.ThinkingLevelOption = com.example.data.models.ThinkingLevelOption.AUTO_3_GEAR,
+        genre: ChronosGenre = ChronosGenre.AUTO,
+        onStage: suspend (status: String, progress: Int, message: String) -> Unit
+    ): Result<ChronosGenerationResult> {
+        val safeDuration = durationSeconds.coerceIn(
+            ChronosSuperMixedFusionDirector.MIN_DURATION_SEC,
+            ChronosSuperMixedFusionDirector.MAX_DURATION_SEC
+        )
+
+        // Stage 1: Fused Super-Mixed + CHRONOS Film & VFX Director
+        onStage("DEEP_THINKING", 6, "Chronos ${thinkingLevel.shortLabel} Fusion: directing ${safeDuration}s storyboard...")
+        val fused = director.directFused(
+            rawPrompt = rawPrompt,
+            aspectRatio = aspectRatio,
+            durationSeconds = safeDuration,
+            requestedGenre = genre,
+            thinkingLevel = thinkingLevel
+        )
+        val plan = fused.plan
+        val chapterNote = if (fused.chapters.size > 1) " • ${fused.chapters.size} chapters" else ""
+        onStage(
+            "DEEP_THINKING",
+            12,
+            "${fused.genre.displayLabel}: \"${plan.title}\" (${plan.scenes.size} scenes, ${safeDuration}s$chapterNote)"
+        )
+
+        // Stage 2: Route to BYOK Neural Video (<=15s with key) or $0.00 Storyboard-to-Cinema MP4
+        val routed = videoRouter.routeAndRender(
+            plan = plan,
+            aspectRatio = aspectRatio,
+            durationSeconds = safeDuration,
+            referenceImagePath = referenceImagePath,
+            exactSceneDurationsMs = fused.exactSceneDurationsMs,
+            chapters = fused.chapters,
+            genre = fused.genre,
+            onStage = onStage
+        )
+
+        return routed.map { out ->
+            ChronosGenerationResult(
+                file = out.file,
+                plan = plan,
+                backendLabel = out.backendLabel,
+                provenanceChip = "Engine: $DISPLAY_NAME • Core: ${out.backendLabel}",
+                usedSilentFallbackToStoryboard = out.usedSilentFallbackToStoryboard
+            )
+        }
+    }
+
+    companion object {
+        const val ENGINE_ID = "chronos_apex_v"
+        const val DISPLAY_NAME = "CHRONOS APEX-V"
+        const val SUBTITLE = "Super Mixed Cinema Engine • Deep-Think Director + Multi-Engine"
+    }
+}

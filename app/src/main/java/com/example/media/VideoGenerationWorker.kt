@@ -1,0 +1,177 @@
+package com.example.media
+
+import android.app.NotificationManager
+import android.content.Context
+import android.content.pm.ServiceInfo
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import androidx.work.CoroutineWorker
+import androidx.work.Data
+import androidx.work.ExistingWorkPolicy
+import androidx.work.ForegroundInfo
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.OutOfQuotaPolicy
+import androidx.work.WorkManager
+import androidx.work.WorkerParameters
+import com.example.R
+import com.example.di.AppContainer
+import com.example.multimodal.video.ChronosApexVEngine
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.first
+import java.util.UUID
+
+typealias ChronosVideoWorker = VideoGenerationWorker
+
+class VideoGenerationWorker(
+    appContext: Context,
+    params: WorkerParameters
+) : CoroutineWorker(appContext, params) {
+
+    override suspend fun doWork(): Result {
+        val jobId = inputData.getString(KEY_JOB_ID) ?: return Result.failure()
+        val container = AppContainer.getInstance(applicationContext)
+        val dao = container.database.mediaJobDao()
+        val job = dao.getJobById(jobId) ?: return Result.failure()
+
+        ImageGenerationWorker.ensureChannel(applicationContext)
+        runCatching { setForeground(createForegroundInfo(jobId, "Chronos Deep Thinking...", 4)) }
+
+        val initialGatewayUrl = runCatching {
+            container.preferencesRepository.preferencesFlow.first().gatewayBaseUrl
+        }.getOrDefault("")
+        val engine = ChronosApexVEngine(
+            context = applicationContext,
+            credentialStore = container.credentialStore,
+            gatewayBaseUrlProvider = { initialGatewayUrl }
+        )
+
+        val updateStage: suspend (String, Int, String) -> Unit = { status, progress, msg ->
+            dao.updateProgress(jobId, status, msg, progress)
+            runCatching { setForeground(createForegroundInfo(jobId, msg, progress)) }
+        }
+
+        return try {
+            val thinkingLevel = com.example.data.models.ThinkingLevelOption.fromStorageKey(
+                inputData.getString(KEY_THINKING_LEVEL)
+            )
+            val resolvedGenre = com.example.multimodal.video.ChronosGenre.entries
+                .firstOrNull { it.name.equals(job.stylePreset, ignoreCase = true) || it.displayLabel.equals(job.stylePreset, ignoreCase = true) }
+                ?: com.example.multimodal.video.ChronosGenre.AUTO
+            val outcome = engine.generate(
+                rawPrompt = job.prompt,
+                aspectRatio = job.aspectRatio,
+                durationSeconds = job.durationSeconds.coerceIn(5, 600),
+                referenceImagePath = job.referenceImagePath,
+                thinkingLevel = thinkingLevel,
+                genre = resolvedGenre,
+                onStage = updateStage
+            )
+
+            if (outcome.isSuccess) {
+                val out = outcome.getOrThrow()
+                val actualMs = com.example.multimodal.video.ChronosSuperMixedFusionDirector.verifyRenderedDurationMs(out.file)
+                val resolvedActualMs = if (actualMs > 0L) actualMs else (job.durationSeconds.coerceIn(5, 600) * 1_000L)
+                val durationSuffix = " (${(resolvedActualMs / 1_000L).coerceAtLeast(1)}s)"
+                runCatching {
+                    container.database.videoHistoryDao().upsert(
+                        com.example.database.VideoHistoryEntity(
+                            id = jobId,
+                            title = out.plan.title,
+                            prompt = job.prompt,
+                            genre = resolvedGenre.displayLabel,
+                            aspectRatio = job.aspectRatio,
+                            targetDurationMs = job.durationSeconds.coerceIn(5, 600) * 1_000L,
+                            actualDurationMs = resolvedActualMs,
+                            filePath = out.file.absolutePath,
+                            modelBadge = out.provenanceChip,
+                            chaptersCount = com.example.multimodal.video.ChronosSuperMixedFusionDirector
+                                .buildChapters(
+                                    com.example.multimodal.video.ChronosSuperMixedFusionDirector
+                                        .computeExactSceneDurationsMs(job.durationSeconds.coerceIn(5, 600) * 1_000L)
+                                ).size
+                        )
+                    )
+                }
+                dao.markCompleted(
+                    id = jobId,
+                    outputPath = out.file.absolutePath,
+                    thumbnailPath = null,
+                    modelUsed = out.provenanceChip,
+                    message = "${out.plan.title}$durationSuffix"
+                )
+                postDoneNotification(jobId, "Video Ready", "${out.plan.title}$durationSuffix — tap to watch.")
+                Result.success(Data.Builder().putString(KEY_JOB_ID, jobId).build())
+            } else {
+                val err = outcome.exceptionOrNull()?.localizedMessage ?: "CHRONOS APEX-V generation failed."
+                dao.markFailed(jobId, "Failed", err)
+                postDoneNotification(jobId, "Video Failed", err.take(120))
+                Result.failure(Data.Builder().putString(KEY_ERROR, err).build())
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        }
+    }
+
+    private fun createForegroundInfo(jobId: String, statusText: String, progress: Int): ForegroundInfo {
+        val notification = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle(ChronosApexVEngine.DISPLAY_NAME)
+            .setContentText("$statusText ($progress%)")
+            .setProgress(100, progress, false)
+            .setOngoing(true)
+            .build()
+        val notifId = (jobId.hashCode() and 0x7FFFFFFF).coerceAtLeast(2001)
+        return when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM ->
+                ForegroundInfo(notifId, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING)
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ->
+                ForegroundInfo(notifId, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            else -> ForegroundInfo(notifId, notification)
+        }
+    }
+
+    private fun postDoneNotification(jobId: String, title: String, text: String) {
+        runCatching {
+            val nm = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val n = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle(title)
+                .setContentText(text)
+                .setAutoCancel(true)
+                .build()
+            nm.notify((jobId.hashCode() and 0x7FFFFFFF).coerceAtLeast(3001), n)
+        }
+    }
+
+    companion object {
+        const val ENGINE_CHRONOS_APEX_V = ChronosApexVEngine.ENGINE_ID
+        const val ENGINE_STORYBOARD_FREE = "STORYBOARD_FREE"
+        const val ENGINE_NEURAL_BYOK = "NEURAL_BYOK_VIDEO"
+        const val KEY_JOB_ID = "job_id"
+        const val KEY_THINKING_LEVEL = "thinking_level"
+        const val KEY_ERROR = "error"
+        private const val CHANNEL_ID = "super_mixed_media_jobs"
+
+        fun enqueue(
+            context: Context,
+            jobId: String,
+            thinkingLevel: com.example.data.models.ThinkingLevelOption = com.example.data.models.ThinkingLevelOption.AUTO_3_GEAR
+        ): UUID {
+            val req = OneTimeWorkRequestBuilder<VideoGenerationWorker>()
+                .setInputData(
+                    Data.Builder()
+                        .putString(KEY_JOB_ID, jobId)
+                        .putString(KEY_THINKING_LEVEL, thinkingLevel.storageKey)
+                        .build()
+                )
+                .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+                .build()
+            WorkManager.getInstance(context).enqueueUniqueWork(
+                "video_job_$jobId",
+                ExistingWorkPolicy.KEEP,
+                req
+            )
+            return req.id
+        }
+    }
+}

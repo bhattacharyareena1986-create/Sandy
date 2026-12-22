@@ -1,0 +1,331 @@
+/**
+ * Remote Dynamic Model Registry ($0.00 Free-Tier Only).
+ * Update broken or retired free model IDs here and redeploy in seconds—no Android APK rebuild required.
+ */
+
+export type ProviderKey =
+  | "groq"
+  | "gemini"
+  | "cerebras"
+  | "openrouter"
+  | "mistral"
+  | "nvidia_nim";
+
+export type ModelCapability = "vision" | "coding" | "reasoning" | "json_mode";
+
+export interface RegistryModelEntry {
+  id: string;
+  provider: ProviderKey;
+  displayName: string;
+  priority: number;
+  capabilities: ModelCapability[];
+  contextWindow: number;
+  freeTier: true;
+  aliases?: string[];
+}
+
+export interface RouteCandidate {
+  provider: ProviderKey;
+  modelId: string;
+  displayName: string;
+}
+
+export const DEFAULT_PRIORITY_ORDER: ProviderKey[] = [
+  "groq",
+  "gemini",
+  "cerebras",
+  "openrouter",
+  "mistral",
+  "nvidia_nim"
+];
+
+export const FREE_MODEL_REGISTRY: RegistryModelEntry[] = [
+  // Groq Cloud Free Tier
+  {
+    id: "llama-3.3-70b-versatile",
+    provider: "groq",
+    displayName: "Llama 3.3 70B Versatile (Groq Free)",
+    priority: 1,
+    capabilities: ["coding", "reasoning", "json_mode"],
+    contextWindow: 131_072,
+    freeTier: true,
+    aliases: ["groq/llama-3.3-70b"]
+  },
+  {
+    id: "openai/gpt-oss-120b",
+    provider: "groq",
+    displayName: "GPT-OSS 120B (Groq Free)",
+    priority: 2,
+    capabilities: ["coding", "reasoning", "json_mode"],
+    contextWindow: 131_072,
+    freeTier: true
+  },
+  {
+    id: "llama-3.1-8b-instant",
+    provider: "groq",
+    displayName: "Llama 3.1 8B Instant (Groq Free)",
+    priority: 3,
+    capabilities: ["json_mode"],
+    contextWindow: 131_072,
+    freeTier: true
+  },
+
+  // Google AI Studio (Gemini Free Tier OpenAI-compatible endpoint)
+  {
+    id: "gemini-2.5-flash",
+    provider: "gemini",
+    displayName: "Gemini 2.5 Flash (Google AI Studio Free)",
+    priority: 1,
+    capabilities: ["vision", "coding", "reasoning", "json_mode"],
+    contextWindow: 1_048_576,
+    freeTier: true,
+    aliases: ["gemini/gemini-2.0-flash", "gemini-2.0-flash"]
+  },
+  {
+    id: "gemini-2.5-flash-lite",
+    provider: "gemini",
+    displayName: "Gemini 2.5 Flash Lite (Google AI Studio Free)",
+    priority: 2,
+    capabilities: ["vision", "json_mode"],
+    contextWindow: 1_048_576,
+    freeTier: true
+  },
+
+  // Cerebras Free Tier
+  {
+    id: "llama3.1-8b",
+    provider: "cerebras",
+    displayName: "Llama 3.1 8B (Cerebras Free)",
+    priority: 1,
+    capabilities: ["coding", "json_mode"],
+    contextWindow: 128_000,
+    freeTier: true
+  },
+  {
+    id: "qwen-3-32b",
+    provider: "cerebras",
+    displayName: "Qwen 3 32B (Cerebras Free)",
+    priority: 2,
+    capabilities: ["coding", "reasoning", "json_mode"],
+    contextWindow: 65_536,
+    freeTier: true
+  },
+
+  // OpenRouter Free Pool (STRICT `:free` suffix enforced!)
+  {
+    id: "deepseek/deepseek-r1:free",
+    provider: "openrouter",
+    displayName: "DeepSeek R1 (OpenRouter :free)",
+    priority: 1,
+    capabilities: ["coding", "reasoning"],
+    contextWindow: 64_000,
+    freeTier: true
+  },
+  {
+    id: "meta-llama/llama-3.3-70b-instruct:free",
+    provider: "openrouter",
+    displayName: "Llama 3.3 70B Instruct (OpenRouter :free)",
+    priority: 2,
+    capabilities: ["coding", "reasoning", "json_mode"],
+    contextWindow: 131_072,
+    freeTier: true
+  },
+  {
+    id: "google/gemma-3-27b-it:free",
+    provider: "openrouter",
+    displayName: "Gemma 3 27B IT (OpenRouter :free)",
+    priority: 3,
+    capabilities: ["vision", "coding", "json_mode"],
+    contextWindow: 96_000,
+    freeTier: true
+  },
+  {
+    id: "openrouter/free",
+    provider: "openrouter",
+    displayName: "OpenRouter Auto Free Router",
+    priority: 4,
+    capabilities: ["coding", "reasoning"],
+    contextWindow: 64_000,
+    freeTier: true
+  },
+
+  // Mistral AI Free Tier
+  {
+    id: "mistral-small-latest",
+    provider: "mistral",
+    displayName: "Mistral Small (Mistral Free)",
+    priority: 1,
+    capabilities: ["coding", "json_mode"],
+    contextWindow: 128_000,
+    freeTier: true
+  },
+  {
+    id: "codestral-latest",
+    provider: "mistral",
+    displayName: "Codestral (Mistral Free)",
+    priority: 2,
+    capabilities: ["coding", "json_mode"],
+    contextWindow: 128_000,
+    freeTier: true
+  },
+
+  // NVIDIA Build (NIM Free Credits)
+  {
+    id: "meta/llama-3.3-70b-instruct",
+    provider: "nvidia_nim",
+    displayName: "Llama 3.3 70B Instruct (NVIDIA NIM)",
+    priority: 1,
+    capabilities: ["coding", "reasoning", "json_mode"],
+    contextWindow: 131_072,
+    freeTier: true
+  },
+  {
+    id: "nvidia/llama-3.1-nemotron-70b-instruct",
+    provider: "nvidia_nim",
+    displayName: "Nemotron 70B Instruct (NVIDIA NIM)",
+    priority: 2,
+    capabilities: ["reasoning", "coding"],
+    contextWindow: 131_072,
+    freeTier: true
+  }
+];
+
+export const DEPRECATION_ALIASES: Record<string, string> = {
+  "gemini-2.0-flash": "gemini-2.5-flash",
+  "gemini-1.5-flash": "gemini-2.5-flash",
+  "llama-3.1-70b-versatile": "llama-3.3-70b-versatile"
+};
+
+export function normalizeProviderKey(raw: string): ProviderKey | null {
+  const lower = raw.trim().toLowerCase();
+  switch (lower) {
+    case "groq":
+      return "groq";
+    case "gemini":
+    case "google":
+    case "google_ai_studio":
+    case "gemini_platform_direct":
+      return "gemini";
+    case "cerebras":
+      return "cerebras";
+    case "openrouter":
+    case "openrouter_free":
+      return "openrouter";
+    case "mistral":
+    case "mistral_direct":
+      return "mistral";
+    case "nvidia":
+    case "nvidia_nim":
+      return "nvidia_nim";
+    default:
+      return null;
+  }
+}
+
+export interface PlanOptions {
+  requestedModel?: string;
+  preferredProvider?: string;
+  excludeProviders?: string[];
+  requiresVision?: boolean;
+  configuredProviders: ProviderKey[];
+}
+
+/**
+ * Builds an ordered failover candidate chain matching the requested mode
+ * ("auto", "coding", "fast", "vision", or explicit "provider/model-id").
+ */
+export function buildFailoverPlan(opts: PlanOptions): RouteCandidate[] {
+  const rawModel = (opts.requestedModel ?? "auto").trim();
+  const modeLower = rawModel.toLowerCase();
+  const excluded = new Set(
+    (opts.excludeProviders ?? [])
+      .map((p) => normalizeProviderKey(p))
+      .filter((p): p is ProviderKey => p !== null)
+  );
+  const configuredSet = new Set(opts.configuredProviders);
+  const preferred = opts.preferredProvider
+    ? normalizeProviderKey(opts.preferredProvider)
+    : null;
+
+  const orderProviders = (): ProviderKey[] => {
+    const base = DEFAULT_PRIORITY_ORDER.filter(
+      (p) => configuredSet.has(p) && !excluded.has(p)
+    );
+    if (preferred && base.includes(preferred)) {
+      return [preferred, ...base.filter((p) => p !== preferred)];
+    }
+    return base;
+  };
+
+  // Explicit "provider/model-id" check (only when prefix matches a known provider)
+  const slashIdx = rawModel.indexOf("/");
+  if (slashIdx > 0 && !["auto", "coding", "fast", "vision"].includes(modeLower)) {
+    const prefix = rawModel.slice(0, slashIdx);
+    const maybeProvider = normalizeProviderKey(prefix);
+    if (maybeProvider) {
+      const explicitModel = DEPRECATION_ALIASES[rawModel.slice(slashIdx + 1)] ?? rawModel.slice(slashIdx + 1);
+      const explicit: RouteCandidate = {
+        provider: maybeProvider,
+        modelId: explicitModel,
+        displayName: `${explicitModel} (${maybeProvider})`
+      };
+      const fallbacks = orderProviders()
+        .filter((p) => p !== maybeProvider)
+        .map((p) => pickBestModelForProvider(p, "auto", Boolean(opts.requiresVision)))
+        .filter((c): c is RouteCandidate => c !== null);
+      return excluded.has(maybeProvider) ? fallbacks : [explicit, ...fallbacks];
+    }
+  }
+
+  // Exact registry ID match when not a virtual alias
+  if (!["auto", "coding", "fast", "vision"].includes(modeLower)) {
+    const canonical = DEPRECATION_ALIASES[rawModel] ?? rawModel;
+    const match = FREE_MODEL_REGISTRY.find(
+      (m) => m.id === canonical || m.aliases?.includes(rawModel)
+    );
+    if (match && configuredSet.has(match.provider) && !excluded.has(match.provider)) {
+      const fallbacks = orderProviders()
+        .filter((p) => p !== match.provider)
+        .map((p) => pickBestModelForProvider(p, "auto", Boolean(opts.requiresVision)))
+        .filter((c): c is RouteCandidate => c !== null);
+      return [
+        { provider: match.provider, modelId: match.id, displayName: match.displayName },
+        ...fallbacks
+      ];
+    }
+  }
+
+  const effectiveMode = opts.requiresVision ? "vision" : modeLower;
+  return orderProviders()
+    .map((p) => pickBestModelForProvider(p, effectiveMode, Boolean(opts.requiresVision)))
+    .filter((c): c is RouteCandidate => c !== null);
+}
+
+function pickBestModelForProvider(
+  provider: ProviderKey,
+  mode: string,
+  requiresVision: boolean
+): RouteCandidate | null {
+  const models = FREE_MODEL_REGISTRY.filter((m) => m.provider === provider).sort(
+    (a, b) => a.priority - b.priority
+  );
+  if (models.length === 0) return null;
+
+  let chosen: RegistryModelEntry | undefined;
+  if (requiresVision || mode === "vision") {
+    chosen = models.find((m) => m.capabilities.includes("vision"));
+    if (!chosen) return null;
+  } else if (mode === "coding") {
+    chosen = models.find((m) => m.capabilities.includes("coding")) ?? models[0];
+  } else if (mode === "fast") {
+    chosen = models.find((m) => m.id.includes("instant") || m.id.includes("lite") || m.id.includes("8b")) ?? models[0];
+  } else {
+    chosen = models[0];
+  }
+
+  return {
+    provider: chosen.provider,
+    modelId: chosen.id,
+    displayName: chosen.displayName
+  };
+}

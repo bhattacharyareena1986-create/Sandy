@@ -14,9 +14,12 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         UsageRecordEntity::class,
         DeferredTaskEntity::class,
         ProjectVersionEntity::class,
-        GeminiTestReportEntity::class
+        GeminiTestReportEntity::class,
+        MediaJobEntity::class,
+        UserMemoryEntity::class,
+        VideoHistoryEntity::class
     ],
-    version = 4,
+    version = 7,
     exportSchema = false
 )
 abstract class SuperMixedDatabase : RoomDatabase() {
@@ -25,6 +28,9 @@ abstract class SuperMixedDatabase : RoomDatabase() {
     abstract fun deferredTaskDao(): DeferredTaskDao
     abstract fun projectVersionDao(): ProjectVersionDao
     abstract fun geminiTestReportDao(): GeminiTestReportDao
+    abstract fun mediaJobDao(): MediaJobDao
+    abstract fun userMemoryDao(): UserMemoryDao
+    abstract fun videoHistoryDao(): VideoHistoryDao
 
     companion object {
         val MIGRATION_1_2: Migration = object : Migration(1, 2) {
@@ -119,6 +125,89 @@ abstract class SuperMixedDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_4_5: Migration = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS media_jobs (
+                        id TEXT NOT NULL PRIMARY KEY,
+                        mediaType TEXT NOT NULL,
+                        engineMode TEXT NOT NULL,
+                        prompt TEXT NOT NULL,
+                        stylePreset TEXT NOT NULL,
+                        aspectRatio TEXT NOT NULL,
+                        durationSeconds INTEGER NOT NULL,
+                        status TEXT NOT NULL,
+                        statusMessage TEXT NOT NULL,
+                        progressPercent INTEGER NOT NULL,
+                        outputFilePath TEXT,
+                        thumbnailPath TEXT,
+                        referenceImagePath TEXT,
+                        modelUsed TEXT NOT NULL,
+                        errorMessage TEXT,
+                        workRequestId TEXT,
+                        createdAtEpochMs INTEGER NOT NULL,
+                        updatedAtEpochMs INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_media_jobs_mediaType_createdAtEpochMs " +
+                        "ON media_jobs (mediaType, createdAtEpochMs)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_media_jobs_status ON media_jobs (status)"
+                )
+            }
+        }
+
+        val MIGRATION_5_6: Migration = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS user_memories (
+                        id TEXT NOT NULL PRIMARY KEY,
+                        memoryKey TEXT NOT NULL,
+                        category TEXT NOT NULL,
+                        value TEXT NOT NULL,
+                        sourceSnippet TEXT NOT NULL,
+                        updatedAtEpochMs INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS index_user_memories_memoryKey " +
+                        "ON user_memories (memoryKey)"
+                )
+            }
+        }
+
+        val MIGRATION_6_7: Migration = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS video_history (
+                        id TEXT NOT NULL PRIMARY KEY,
+                        title TEXT NOT NULL,
+                        prompt TEXT NOT NULL,
+                        genre TEXT NOT NULL,
+                        aspectRatio TEXT NOT NULL,
+                        targetDurationMs INTEGER NOT NULL,
+                        actualDurationMs INTEGER NOT NULL,
+                        filePath TEXT NOT NULL,
+                        modelBadge TEXT NOT NULL,
+                        chaptersCount INTEGER NOT NULL,
+                        createdAtEpochMs INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_video_history_createdAtEpochMs " +
+                        "ON video_history (createdAtEpochMs)"
+                )
+            }
+        }
+
         @Volatile
         private var INSTANCE: SuperMixedDatabase? = null
 
@@ -140,7 +229,14 @@ abstract class SuperMixedDatabase : RoomDatabase() {
                             SuperMixedDatabase::class.java,
                             "super_mixed_multi_model.db"
                         )
-                            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+                            .addMigrations(
+                                MIGRATION_1_2,
+                                MIGRATION_2_3,
+                                MIGRATION_3_4,
+                                MIGRATION_4_5,
+                                MIGRATION_5_6,
+                                MIGRATION_6_7
+                            )
                             .fallbackToDestructiveMigration(dropAllTables = true)
                             .build()
                     }

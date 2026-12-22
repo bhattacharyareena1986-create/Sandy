@@ -38,7 +38,8 @@ class IntelligentRouter(
         powerStop: PowerStop = PowerStop.DEFAULT,
         selectedModelId: String = SUPER_MIXED_ENGINE_ID,
         nowEpochMs: Long = System.currentTimeMillis(),
-        rawPrompt: String = ""
+        rawPrompt: String = "",
+        thinkingLevelOverride: com.example.data.models.ThinkingLevelOption = com.example.data.models.ThinkingLevelOption.AUTO_3_GEAR
     ): RoutingPlan {
         // Explicit individual model mode: strictly route to the chosen model only
         if (!isCompoundEngine(selectedModelId)) {
@@ -129,30 +130,43 @@ class IntelligentRouter(
             return emptyRejectedPlan(classification, depth, reason, earliestRecoveryMs = earliestMs)
         }
 
+        val resolvedGear = FastPathIntentClassifier.resolveGear(
+            prompt = rawPrompt,
+            classification = classification,
+            thinkingLevelOverride = thinkingLevelOverride
+        )
+
         val effectiveDepth = when {
-            powerStop == PowerStop.MAXIMUM_POWER || thinkingMode == ThinkingMode.SUPER_EXTREME -> MoADepth.MAX
-            powerStop == PowerStop.ULTIMATE_MAX_POWER || thinkingMode == ThinkingMode.CRITICAL || thinkingMode == ThinkingMode.HIGH -> MoADepth.DEEP
+            thinkingLevelOverride == com.example.data.models.ThinkingLevelOption.EXTREME_SUPER_POWERFUL ||
+                powerStop == PowerStop.MAXIMUM_POWER || thinkingMode == ThinkingMode.SUPER_EXTREME -> MoADepth.MAX
+            thinkingLevelOverride == com.example.data.models.ThinkingLevelOption.HIGH ||
+                powerStop == PowerStop.ULTIMATE_MAX_POWER || thinkingMode == ThinkingMode.CRITICAL || thinkingMode == ThinkingMode.HIGH -> MoADepth.DEEP
+            thinkingLevelOverride == com.example.data.models.ThinkingLevelOption.NORMAL -> MoADepth.FAST
             else -> MoADepth.FAST
         }
 
         val isCasualGreeting = classification.isCasualGreeting
         val executionMode = FastPathIntentClassifier.classify(
-            prompt = rawPrompt.ifBlank { classification.confidenceReason },
+            prompt = rawPrompt,
             classification = classification
         )
-        val isFastChat = isCasualGreeting ||
-            (executionMode == ExecutionMode.FAST_CHAT &&
-                powerStop == PowerStop.DEFAULT &&
-                thinkingMode != ThinkingMode.CRITICAL &&
-                thinkingMode != ThinkingMode.SUPER_EXTREME)
+        val hasManualDeepOverride = thinkingLevelOverride == com.example.data.models.ThinkingLevelOption.THINKING ||
+            thinkingLevelOverride == com.example.data.models.ThinkingLevelOption.HIGH ||
+            thinkingLevelOverride == com.example.data.models.ThinkingLevelOption.EXTREME_SUPER_POWERFUL
+        val isFastChat = !hasManualDeepOverride && (
+            thinkingLevelOverride == com.example.data.models.ThinkingLevelOption.NORMAL ||
+                isCasualGreeting ||
+                executionMode == ExecutionMode.FAST_CHAT ||
+                resolvedGear == SmartGear.GEAR_1_TURBO
+            )
 
         val wantsDeepReasoning = when {
-            isCasualGreeting -> false
+            isFastChat -> false
+            hasManualDeepOverride -> true
             executionMode == ExecutionMode.BUILD_MODE -> true
             executionMode == ExecutionMode.DEEP_REASONING -> true
             powerStop != PowerStop.DEFAULT -> true
             thinkingMode == ThinkingMode.NORMAL -> false
-            isFastChat -> false
             thinkingMode == ThinkingMode.HIGH -> classification.complexity != TaskComplexity.SIMPLE ||
                 classification.category != TaskCategory.GENERAL_CHAT
             else -> true
@@ -170,13 +184,14 @@ class IntelligentRouter(
         }
 
         val prioritizedPool = (
-            if (!collaborationEnabled || !wantsDeepReasoning || isCasualGreeting) {
+            if (!collaborationEnabled || !wantsDeepReasoning || isFastChat) {
                 scored.sortedByDescending { model ->
                     model.capabilityProfile.speedScore +
-                        (if (classification.requiresVision && model.hostingProvider == HostingProvider.FIREBASE_AI_LOGIC) 500 else 0)
+                        (if (classification.requiresVision && model.hostingProvider == HostingProvider.FIREBASE_AI_LOGIC) 500 else 0) +
+                        (if (model.hostingProvider == HostingProvider.GROQ || model.hostingProvider == HostingProvider.CEREBRAS) 25 else 0)
                 }
             } else {
-                fusionPlan.activeSubModels + scored
+                spreadAcrossProviders(fusionPlan.activeSubModels + scored)
             }
             )
             .distinctBy { it.internalId }
@@ -199,15 +214,29 @@ class IntelligentRouter(
             .distinctBy { it.hostingProvider }
 
         val isSuperMixedEngine = FrontierEngineCatalog.normalizeEngineId(selectedModelId) == FrontierEngineId.SUPER_MIXED
-        val allHealthyPool = (fusionPlan.activeSubModels + distinctHostModels + prioritizedPool)
+        val allHealthyPool = spreadAcrossProviders(fusionPlan.activeSubModels + distinctHostModels + prioritizedPool)
             .distinctBy { it.internalId }
 
         val (ensembleMode, collaborators, synthesizer) = when {
-            isCasualGreeting -> {
+            isFastChat -> {
                 Triple("SINGLE_FAST_ROUTE", emptyList(), null)
             }
             !collaborationEnabled || classification.requiresVision || !wantsDeepReasoning -> {
                 Triple("SINGLE_FAST_ROUTE", emptyList(), null)
+            }
+            thinkingLevelOverride == com.example.data.models.ThinkingLevelOption.THINKING && prioritizedPool.size >= 2 -> {
+                val pool = allHealthyPool.take(3)
+                val judge = prioritizedPool.maxByOrNull { it.capabilityProfile.synthesisScore } ?: primary
+                Triple("MULTI_PROVIDER_MOA", pool, judge)
+            }
+            thinkingLevelOverride == com.example.data.models.ThinkingLevelOption.EXTREME_SUPER_POWERFUL && prioritizedPool.size >= 2 -> {
+                val judge = prioritizedPool.maxByOrNull { it.capabilityProfile.weightedRankingScore } ?: primary
+                Triple("MULTI_PROVIDER_MOA", allHealthyPool, judge)
+            }
+            thinkingLevelOverride == com.example.data.models.ThinkingLevelOption.HIGH && prioritizedPool.size >= 2 -> {
+                val pool = allHealthyPool.take(6)
+                val judge = prioritizedPool.maxByOrNull { it.capabilityProfile.synthesisScore } ?: primary
+                Triple("MULTI_PROVIDER_MOA", pool, judge)
             }
             (isSuperMixedEngine && prioritizedPool.size >= 2) ||
                 ((powerStop == PowerStop.MAXIMUM_POWER || thinkingMode == ThinkingMode.SUPER_EXTREME) && prioritizedPool.size >= 2) -> {
@@ -308,6 +337,44 @@ class IntelligentRouter(
         val permanentFreeBonus = if (model.freeTierEligibility.name == "PERMANENT_FREE") 4.0 else 0.0
 
         return baseCapabilityScore + permanentFreeBonus - latencyPenalty - failurePenalty
+    }
+
+    /**
+     * Interleaves models round-robin across hosting providers and caps OpenRouter burstiness
+     * in the leading slots so parallel fan-out stays resilient against 429 rate limits.
+     */
+    private fun spreadAcrossProviders(models: List<ModelMetadata>): List<ModelMetadata> {
+        val unique = models.distinctBy { it.internalId }
+        if (unique.size <= 2) return unique
+        val queues = unique.groupBy { it.hostingProvider }
+            .mapValues { ArrayDeque(it.value) }
+            .toMutableMap()
+        val result = mutableListOf<ModelMetadata>()
+        val openRouterCapEarly = 3
+        var openRouterCount = 0
+        while (queues.values.any { it.isNotEmpty() }) {
+            val keys = queues.keys.toList()
+            var progressed = false
+            for (provider in keys) {
+                val q = queues[provider] ?: continue
+                if (q.isEmpty()) continue
+                if (provider == HostingProvider.OPENROUTER_FREE && openRouterCount >= openRouterCapEarly &&
+                    queues.any { (p, otherQ) -> p != HostingProvider.OPENROUTER_FREE && otherQ.isNotEmpty() }
+                ) {
+                    continue
+                }
+                val next = q.removeFirst()
+                result.add(next)
+                if (provider == HostingProvider.OPENROUTER_FREE) openRouterCount++
+                progressed = true
+            }
+            if (!progressed) {
+                queues.values.forEach { q ->
+                    while (q.isNotEmpty()) result.add(q.removeFirst())
+                }
+            }
+        }
+        return result
     }
 
     companion object {

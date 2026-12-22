@@ -47,7 +47,8 @@ class SuperMixedEngine(
     private val quotaManager: QuotaManager,
     private val apiKeyVaultRouter: ApiKeyVaultRouter? = null,
     private val costGovernanceManager: CostGovernanceManager? = null,
-    private val contextEngine: ContextManagementEngine = ContextManagementEngine()
+    private val contextEngine: ContextManagementEngine = ContextManagementEngine(),
+    private val userMemoryRepository: com.example.repositories.UserMemoryRepository? = null
 ) {
     fun computeRuntimeStatus(): EngineRuntimeStatus {
         val configuredProviders = providerManager.getConfiguredProviders()
@@ -67,14 +68,58 @@ class SuperMixedEngine(
         workspaceFileCount: Int = 0,
         selectedModelId: String = IntelligentRouter.SUPER_MIXED_ENGINE_ID,
         preferredLanguage: String? = null,
-        engineOverrides: EngineControlOverrides = EngineControlOverrides()
+        engineOverrides: EngineControlOverrides = EngineControlOverrides(),
+        studioControls: com.example.providers.StudioRequestControls = com.example.providers.StudioRequestControls(),
+        thinkingLevelOverride: com.example.data.models.ThinkingLevelOption = com.example.data.models.ThinkingLevelOption.AUTO_3_GEAR
     ): Flow<PipelineEvent> = flow {
+        // Hard pre-dispatch API-key / secret refusal guardrail (EN / BN / Banglish / HI / Hinglish)
+        val securityRefusal = com.example.security.SecurityPolicyGuard.checkPrompt(prompt)
+        if (securityRefusal != null) {
+            val safeClassification = TaskClassifier.classify(prompt, hasImageAttachment = false)
+            emit(
+                PipelineEvent.StageStarted(
+                    stage = "SECURITY_GUARD",
+                    message = "Security policy enforced before outbound dispatch",
+                    providers = emptyList()
+                )
+            )
+            emit(
+                PipelineEvent.Completed(
+                    finalAnswerMarkdown = securityRefusal.message,
+                    taskCategory = safeClassification.category,
+                    thinkingMode = thinkingMode,
+                    powerStop = powerStop,
+                    ensembleMode = "SECURITY_GUARD_LOCAL",
+                    traces = emptyList(),
+                    artifacts = emptyList(),
+                    previewHtml = null,
+                    researchSummary = null,
+                    codeValidation = com.example.data.models.CodeValidationResult(
+                        isValid = true,
+                        summary = securityRefusal.reason,
+                        errors = emptyList(),
+                        warnings = emptyList()
+                    ),
+                    lookedThroughFiles = 0,
+                    editedFiles = 0,
+                    totalLatencyMs = 1L,
+                    modelDisplayName = "Security Policy Guard",
+                    taskState = com.example.data.models.TaskState.COMPLETED,
+                    steps = emptyList(),
+                    activityEvents = emptyList()
+                )
+            )
+            return@flow
+        }
+
         val preparedContext = contextEngine.prepareContext(
             prompt = prompt,
             history = history
         )
         val safePrompt = preparedContext.sanitizedPrompt
         val safeHistory = preparedContext.trimmedHistory
+        runCatching { userMemoryRepository?.extractAndPersistFromUserMessage(safePrompt) }
+        val memoryBlock = runCatching { userMemoryRepository?.formatMemoryBlockForPrompt() }.getOrNull()
 
         val classification = TaskClassifier.classify(
             prompt = safePrompt,
@@ -209,7 +254,8 @@ class SuperMixedEngine(
                 thinkingMode = thinkingMode,
                 powerStop = powerStop,
                 selectedModelId = selectedModelId,
-                rawPrompt = safePrompt
+                rawPrompt = safePrompt,
+                thinkingLevelOverride = thinkingLevelOverride
             )
             // Optionally enrich MULTI_PROVIDER_MOA with authorized commercial frontier collaborators ONLY when justified (Critical / Super Extreme) + owner-approved + within budget
             val highRigour = thinkingMode == ThinkingMode.CRITICAL ||
@@ -248,7 +294,10 @@ class SuperMixedEngine(
             else -> classification.detectedLanguageHint?.let { "Match the user's language ($it)." }
         }
 
-        val engineDirective = if (isCompound) {
+        val isFastRouteChat = plan.ensembleMode == "SINGLE_FAST_ROUTE" &&
+            FastPathIntentClassifier.classify(safePrompt, classification) == ExecutionMode.FAST_CHAT
+
+        val engineDirective = if (isCompound && !isFastRouteChat) {
             buildCompoundEngineDirective(
                 engineId = normalizedCompoundId,
                 thinkingMode = thinkingMode,
@@ -262,6 +311,7 @@ class SuperMixedEngine(
 
         val effectivePrompt = if (
             isCompound &&
+            !isFastRouteChat &&
             normalizedCompoundId == FrontierEngineId.OPUS_5_5 &&
             classification.complexity != TaskComplexity.SIMPLE
         ) {
@@ -296,10 +346,16 @@ class SuperMixedEngine(
                 targetFramework = targetFramework,
                 workspaceFileCount = workspaceFileCount,
                 selectedEngineLabel = engineLabel,
-                extraSystemDirective = engineDirective,
+                extraSystemDirective = listOfNotNull(
+                    memoryBlock,
+                    engineDirective,
+                    studioControls.presetSystemDirective.trim().takeIf { it.isNotEmpty() },
+                    studioControls.customSystemInstructions.trim().takeIf { it.isNotEmpty() }?.let { "USER SYSTEM INSTRUCTIONS:\n$it" }
+                ).joinToString("\n\n"),
                 redactionsApplied = preparedContext.redactionsApplied,
                 engineOverrides = engineOverrides,
-                selectedModelId = selectedModelId
+                selectedModelId = selectedModelId,
+                studioControls = studioControls
             )
         )
     }

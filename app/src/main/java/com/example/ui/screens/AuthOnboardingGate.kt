@@ -1,11 +1,13 @@
 package com.example.ui.screens
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -25,6 +27,8 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.outlined.CloudOff
+import androidx.compose.material.icons.outlined.OfflineBolt
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -35,6 +39,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -56,11 +61,15 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.repositories.AppPreferences
 import com.example.repositories.FirestoreSyncRepository
+import com.example.security.FirebaseReadiness
 import com.example.security.GoogleAuthManager
 import com.example.security.GoogleSignInOutcome
 import com.example.ui.theme.SuperMixedDesign
 import com.example.ui.theme.tactilePressScale
 import com.google.firebase.auth.FirebaseUser
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 
 @Composable
@@ -69,22 +78,28 @@ fun AuthOnboardingGate(
     googleAuthManager: GoogleAuthManager,
     firestoreSyncRepository: FirestoreSyncRepository,
     preferences: AppPreferences,
+    onContinueInLocalMode: suspend () -> Unit = {},
     onOnboardingComplete: suspend (uid: String, name: String, email: String) -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
+    val firebaseReadiness = remember(context, googleAuthManager) {
+        googleAuthManager.checkFirebaseReadiness(context)
+    }
+
     var enteredName by remember(currentUser?.uid) {
         mutableStateOf(currentUser?.displayName.orEmpty())
     }
     var isLoading by remember { mutableStateOf(false) }
+    var isEnteringLocal by remember { mutableStateOf(false) }
     var isSavingProfile by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var statusNotice by remember { mutableStateOf<String?>(null) }
 
-    // Silent auto sign-in on launch when unauthenticated (GetGoogleIdOption)
-    LaunchedEffect(Unit) {
-        if (currentUser == null) {
+    // Silent auto sign-in ONLY when Firebase preflight confirms readiness (never blocks or loops)
+    LaunchedEffect(firebaseReadiness) {
+        if (currentUser == null && firebaseReadiness.isReady) {
             googleAuthManager.attemptAutoSignIn(context)
         }
     }
@@ -103,6 +118,39 @@ fun AuthOnboardingGate(
         }
     }
 
+    fun triggerGoogleSignIn() {
+        if (isLoading || isEnteringLocal) return
+        scope.launch {
+            isLoading = true
+            errorMessage = null
+            statusNotice = null
+            when (val outcome = googleAuthManager.signInInteractive(context)) {
+                is GoogleSignInOutcome.Success -> {
+                    isLoading = false
+                }
+                GoogleSignInOutcome.Cancelled -> {
+                    isLoading = false
+                    statusNotice = GoogleSignInOutcome.Cancelled.USER_MESSAGE
+                }
+                is GoogleSignInOutcome.Error -> {
+                    isLoading = false
+                    errorMessage = outcome.message
+                }
+            }
+        }
+    }
+
+    fun triggerLocalMode() {
+        if (isEnteringLocal || isLoading) return
+        scope.launch {
+            isEnteringLocal = true
+            errorMessage = null
+            statusNotice = null
+            onContinueInLocalMode()
+            isEnteringLocal = false
+        }
+    }
+
     fun submitNameStep() {
         val user = currentUser ?: return
         val trimmed = enteredName.trim()
@@ -115,24 +163,27 @@ fun AuthOnboardingGate(
             isSavingProfile = true
             errorMessage = null
             val email = user.email.orEmpty()
-            val saveRes = firestoreSyncRepository.saveUserProfile(
-                displayName = trimmed,
-                email = email,
-                prefs = preferences
-            )
-            if (saveRes.isFailure) {
-                errorMessage = saveRes.exceptionOrNull()?.localizedMessage
-                    ?: "Failed to save profile to Cloud Vault. Please try again."
-                isSavingProfile = false
-                return@launch
-            }
-            firestoreSyncRepository.syncWithCloudVault(user.uid)
+            // Enter workspace immediately; never lock the user out on Firestore latency/failure.
             onOnboardingComplete(user.uid, trimmed, email)
+            // Detached best-effort background sync so leaving this composable does not cancel the save.
+            CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                runCatching {
+                    val saveRes = firestoreSyncRepository.saveUserProfile(
+                        displayName = trimmed,
+                        email = email,
+                        prefs = preferences
+                    )
+                    if (saveRes.isSuccess) {
+                        firestoreSyncRepository.syncWithCloudVault(user.uid)
+                    }
+                }
+            }
             isSavingProfile = false
         }
     }
 
     val isStepOne = currentUser == null
+    val isFirebaseReady = firebaseReadiness.isReady
     val tokens = SuperMixedDesign.tokens
 
     Box(
@@ -192,9 +243,9 @@ fun AuthOnboardingGate(
 
                 Text(
                     text = if (isStepOne) {
-                        "Step 1 of 2: Select your Google Account"
+                        "Step 1 of 2: Choose how to enter"
                     } else {
-                        "Step 2 of 2: Enter your name"
+                        "Step 2 of 2: Confirm your workspace name"
                     },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.primary,
@@ -206,7 +257,7 @@ fun AuthOnboardingGate(
 
                 Text(
                     text = if (isStepOne) {
-                        "Sign in with Google so your chats, preferences, and generated projects sync safely across restarts and reinstalls."
+                        "Sign in with Google for optional Cloud Sync, or start immediately in Local Mode ($0.00 Free, Room DB persisted with JSON Backup/Restore)."
                     } else {
                         "Confirm or customize your workspace name. Press Enter to launch immediately."
                     },
@@ -215,7 +266,38 @@ fun AuthOnboardingGate(
                     textAlign = TextAlign.Center
                 )
 
-                Spacer(modifier = Modifier.height(20.dp))
+                Spacer(modifier = Modifier.height(18.dp))
+
+                // Calm informative pill when Cloud Sign-In is not configured in this build (never a blocking red banner)
+                if (isStepOne && !isFirebaseReady) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.35f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("firebase_not_configured_pill")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.CloudOff,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "Cloud Sign-In not configured in this build — Local Mode is ready to use immediately.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(14.dp))
+                }
 
                 if (errorMessage != null) {
                     Surface(
@@ -225,7 +307,7 @@ fun AuthOnboardingGate(
                     ) {
                         Text(
                             text = errorMessage.orEmpty(),
-                            color = MaterialTheme.colorScheme.error,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
                             modifier = Modifier.padding(12.dp),
                             style = MaterialTheme.typography.bodySmall
                         )
@@ -234,58 +316,147 @@ fun AuthOnboardingGate(
                 }
 
                 if (statusNotice != null) {
-                    Text(
-                        text = statusNotice.orEmpty(),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.secondary,
-                        textAlign = TextAlign.Center
-                    )
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text(
+                            text = statusNotice.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        )
+                    }
                     Spacer(modifier = Modifier.height(12.dp))
                 }
 
                 if (isStepOne) {
-                    Button(
-                        onClick = {
-                            if (isLoading) return@Button
-                            scope.launch {
-                                isLoading = true
-                                errorMessage = null
-                                when (val outcome = googleAuthManager.signInInteractive(context)) {
-                                    is GoogleSignInOutcome.Success -> {
-                                        isLoading = false
-                                    }
-                                    GoogleSignInOutcome.Cancelled -> {
-                                        isLoading = false
-                                    }
-                                    is GoogleSignInOutcome.Error -> {
-                                        isLoading = false
-                                        errorMessage = outcome.message
-                                    }
-                                }
+                    if (!isFirebaseReady) {
+                        // Highlighted primary CTA: 1-tap Local Mode when Cloud Auth isn't configured
+                        Button(
+                            onClick = { triggerLocalMode() },
+                            enabled = !isEnteringLocal && !isLoading,
+                            shape = RoundedCornerShape(tokens.radii.md),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .minimumInteractiveComponentSize()
+                                .height(52.dp)
+                                .tactilePressScale(enabled = !isEnteringLocal)
+                                .testTag("continue_local_mode_button")
+                        ) {
+                            if (isEnteringLocal) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(22.dp),
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Outlined.OfflineBolt,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "Continue in Local Mode (Offline & $0.00 Free)",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    textAlign = TextAlign.Center
+                                )
                             }
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(52.dp)
-                            .tactilePressScale(enabled = !isLoading)
-                            .testTag("google_sign_in_button"),
-                        shape = RoundedCornerShape(tokens.radii.md),
-                        enabled = !isLoading
-                    ) {
-                        if (isLoading) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(22.dp),
-                                color = MaterialTheme.colorScheme.onPrimary,
-                                strokeWidth = 2.dp
-                            )
-                        } else {
-                            Text(
-                                text = "Sign in with Google",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold
-                            )
+                        }
+
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        OutlinedButton(
+                            onClick = { triggerGoogleSignIn() },
+                            enabled = !isLoading && !isEnteringLocal,
+                            shape = RoundedCornerShape(tokens.radii.md),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .minimumInteractiveComponentSize()
+                                .height(48.dp)
+                                .testTag("google_sign_in_button")
+                        ) {
+                            if (isLoading) {
+                                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                            } else {
+                                Text(
+                                    text = "Sign in with Google",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    } else {
+                        // Firebase ready: primary Google Sign-In + always-available 1-tap Local Mode below
+                        Button(
+                            onClick = { triggerGoogleSignIn() },
+                            enabled = !isLoading && !isEnteringLocal,
+                            shape = RoundedCornerShape(tokens.radii.md),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .minimumInteractiveComponentSize()
+                                .height(52.dp)
+                                .tactilePressScale(enabled = !isLoading)
+                                .testTag("google_sign_in_button")
+                        ) {
+                            if (isLoading) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(22.dp),
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                Text(
+                                    text = "Sign in with Google",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        OutlinedButton(
+                            onClick = { triggerLocalMode() },
+                            enabled = !isEnteringLocal && !isLoading,
+                            shape = RoundedCornerShape(tokens.radii.md),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .minimumInteractiveComponentSize()
+                                .height(50.dp)
+                                .testTag("continue_local_mode_button")
+                        ) {
+                            if (isEnteringLocal) {
+                                CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Outlined.OfflineBolt,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "Continue in Local Mode (Offline & $0.00 Free)",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
                         }
                     }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Text(
+                        text = "You can link Google Sign-In or export JSON backups anytime in Settings.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
                 } else {
                     OutlinedTextField(
                         value = enteredName,
@@ -309,7 +480,7 @@ fun AuthOnboardingGate(
                     Spacer(modifier = Modifier.height(8.dp))
 
                     Text(
-                        text = "Signed in as: ${currentUser?.email ?: currentUser?.uid.orEmpty()}",
+                        text = "Signed in as: ${currentUser.email ?: currentUser.uid}",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.secondary,
                         textAlign = TextAlign.Center
@@ -322,6 +493,7 @@ fun AuthOnboardingGate(
                         enabled = !isSavingProfile,
                         modifier = Modifier
                             .fillMaxWidth()
+                            .minimumInteractiveComponentSize()
                             .height(52.dp)
                             .tactilePressScale(enabled = !isSavingProfile)
                             .testTag("onboarding_complete_button"),
@@ -350,13 +522,16 @@ fun AuthOnboardingGate(
                         onClick = {
                             scope.launch {
                                 googleAuthManager.signOut(context)
+                                onContinueInLocalMode()
                             }
                         },
                         enabled = !isSavingProfile,
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .minimumInteractiveComponentSize(),
                         shape = RoundedCornerShape(14.dp)
                     ) {
-                        Text("Use Different Google Account")
+                        Text("Switch to Local Mode")
                     }
                 }
             }

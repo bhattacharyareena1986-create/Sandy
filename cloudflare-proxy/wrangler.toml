@@ -1,0 +1,14 @@
+name = "super-mixed-image-proxy"
+main = "worker.js"
+compatibility_date = "2025-05-01"
+workers_dev = true
+
+[ai]
+binding = "AI"
+
+# Configure required client auth token:
+#   npx wrangler secret put APP_CLIENT_TOKEN
+# Optional upstream LLM secrets for /v1/chat/completions:
+#   npx wrangler secret put GROQ_API_KEY
+#   npx wrangler secret put CEREBRAS_API_KEY
+#   npx wrangler secret put OPENROUTER_API_KEY

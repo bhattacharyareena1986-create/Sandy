@@ -6,19 +6,32 @@ import com.example.models.ModelAvailabilityStatus
 import com.example.orchestration.ModelRegistry
 import com.example.orchestration.ModelUpdateManager
 import com.example.orchestration.QuotaManager
+import com.example.repositories.ConnectionMode
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.onEach
 
 /**
  * Coordinates all configured provider adapters and propagates configuration/status changes.
+ * Supports Dual-Mode routing: Smart Gateway (Cloudflare Workers $0.00 proxy) with seamless
+ * auto-fallback to Direct Local Mode when Error 1027 / 5xx / DNS / timeout occurs.
  */
 class ProviderManager(
     private val adapters: Map<HostingProvider, AIProviderAdapter>,
     private val modelRegistry: ModelRegistry,
     private val quotaManager: QuotaManager,
-    private val modelUpdateManager: ModelUpdateManager
+    private val modelUpdateManager: ModelUpdateManager,
+    val smartGatewayAdapter: SmartGatewayAdapter? = null,
+    private val connectionModeProvider: () -> ConnectionMode = { ConnectionMode.DIRECT_LOCAL },
+    private val autoFallbackToDirectProvider: () -> Boolean = { true },
+    private val onGatewayFallbackNotice: (String) -> Unit = {}
 ) {
     fun refreshConfigurationStates() {
+        val gatewayActive = isSmartGatewayActive()
         adapters.forEach { (provider, adapter) ->
-            val configured = adapter.isConfigured()
+            val configured = adapter.isConfigured() || (gatewayActive && !provider.isCommercialProvider)
             quotaManager.setProviderConfigured(provider, configured)
             if (!provider.isCommercialProvider) {
                 val status = if (configured) {
@@ -31,17 +44,66 @@ class ProviderManager(
         }
     }
 
-    fun getAdapter(provider: HostingProvider): AIProviderAdapter? = adapters[provider]
+    fun isSmartGatewayActive(): Boolean =
+        connectionModeProvider() == ConnectionMode.SMART_GATEWAY && smartGatewayAdapter?.isConfigured() == true
 
-    fun getConfiguredProviders(): Set<HostingProvider> =
-        adapters.filter { (provider, adapter) ->
-            !provider.isCommercialProvider && adapter.isConfigured()
+    fun getAdapter(provider: HostingProvider): AIProviderAdapter? {
+        val direct = adapters[provider]
+        val gateway = smartGatewayAdapter
+        if (provider.isCommercialProvider || gateway == null || !isSmartGatewayActive()) {
+            return direct
+        }
+        return GatewayRoutingAdapter(
+            hostingProvider = provider,
+            gateway = gateway,
+            directAdapter = direct,
+            allowFallback = autoFallbackToDirectProvider,
+            onFallback = onGatewayFallbackNotice
+        )
+    }
+
+    fun getConfiguredProviders(): Set<HostingProvider> {
+        val gatewayActive = isSmartGatewayActive()
+        return adapters.filter { (provider, adapter) ->
+            !provider.isCommercialProvider && (adapter.isConfigured() || gatewayActive)
         }.keys
+    }
 
     fun getConfiguredCommercialProviders(): Set<HostingProvider> =
         adapters.filter { (provider, adapter) ->
             provider.isCommercialProvider && adapter.isConfigured()
         }.keys
+
+    suspend fun testGatewayAndSyncModels(): GatewayHealthResult {
+        val gateway = smartGatewayAdapter ?: return GatewayHealthResult(
+            ok = false,
+            message = "Smart Gateway adapter is not initialized.",
+            latencyMs = 0L
+        )
+        val health = gateway.checkHealth()
+        if (!health.ok) return health
+        val syncResult = syncGatewayModels()
+        return health.copy(
+            syncedModelsCount = syncResult.updatedCount,
+            rejectedPaidCount = syncResult.rejectedPaidCount,
+            message = buildString {
+                val activeCount = health.configuredProviders.count { it.value }
+                append("Online (${health.latencyMs}ms) • $activeCount provider")
+                if (activeCount != 1) append("s")
+                append(" • ${syncResult.updatedCount} free models synced")
+                if (syncResult.rejectedPaidCount > 0) {
+                    append(" • ${syncResult.rejectedPaidCount} paid blocked")
+                }
+            }
+        )
+    }
+
+    suspend fun syncGatewayModels(): ModelRegistry.GatewayModelSyncResult {
+        val gateway = smartGatewayAdapter ?: return ModelRegistry.GatewayModelSyncResult(0, 0, emptySet())
+        val fetched = gateway.fetchRemoteGatewayModels()
+        val list = fetched.getOrNull() ?: return ModelRegistry.GatewayModelSyncResult(0, 0, emptySet())
+        return modelRegistry.syncFromRemoteGateway(list)
+    }
 
     suspend fun testProviderConnection(provider: HostingProvider): ConnectionTestResult {
         val adapter = adapters[provider] ?: return ConnectionTestResult(
@@ -97,3 +159,98 @@ class ProviderManager(
         return modelUpdateManager.checkProviderCatalog(adapter)
     }
 }
+
+/**
+ * Transparent delegating adapter that attempts Smart Gateway first and falls back to
+ * Direct Mode on Error 1027 / 5xx / DNS / timeout when local credentials are configured.
+ */
+class GatewayRoutingAdapter(
+    override val hostingProvider: HostingProvider,
+    private val gateway: SmartGatewayAdapter,
+    private val directAdapter: AIProviderAdapter?,
+    private val allowFallback: () -> Boolean,
+    private val onFallback: (String) -> Unit
+) : AIProviderAdapter {
+
+    override fun isConfigured(): Boolean = gateway.isConfigured() || (directAdapter?.isConfigured() == true)
+
+    override suspend fun testConnection(): ConnectionTestResult = gateway.testConnection()
+
+    override fun streamChat(request: ProviderRequest): Flow<ProviderStreamEvent> = flow {
+        var emittedAnyDelta = false
+        val shouldFallbackOnError: (Throwable) -> Boolean = { err ->
+            !emittedAnyDelta &&
+                allowFallback() &&
+                directAdapter?.isConfigured() == true &&
+                isEligibleGatewayFallbackError(err)
+        }
+        gateway.streamChat(request)
+            .onEach { event ->
+                if (event is ProviderStreamEvent.TextDelta || event is ProviderStreamEvent.ThinkingDelta) {
+                    emittedAnyDelta = true
+                }
+            }
+            .catch { err ->
+                if (shouldFallbackOnError(err)) {
+                    val notice = SmartGatewayAdapter.GATEWAY_BUSY_FALLBACK_NOTICE
+                    onFallback(notice)
+                    directAdapter?.streamChat(request)
+                        ?.onEach { directEvent ->
+                            if (directEvent is ProviderStreamEvent.Completed) {
+                                gateway.recordDirectTelemetry(
+                                    providerName = hostingProvider.displayName,
+                                    modelName = directEvent.result.serverReturnedModelId ?: request.model.modelName,
+                                    latencyMs = directEvent.result.latencyMs,
+                                    promptTokens = directEvent.result.promptTokens,
+                                    completionTokens = directEvent.result.completionTokens,
+                                    fallbackBanner = notice
+                                )
+                            }
+                        }
+                        ?.let { emitAll(it) }
+                } else {
+                    throw err
+                }
+            }
+            .collect { emit(it) }
+    }
+
+    override suspend fun generateChat(request: ProviderRequest): ProviderCompletionResult {
+        return try {
+            gateway.generateChat(request)
+        } catch (err: Throwable) {
+            if (allowFallback() && directAdapter?.isConfigured() == true && isEligibleGatewayFallbackError(err)) {
+                val notice = SmartGatewayAdapter.GATEWAY_BUSY_FALLBACK_NOTICE
+                onFallback(notice)
+                val result = directAdapter.generateChat(request)
+                gateway.recordDirectTelemetry(
+                    providerName = hostingProvider.displayName,
+                    modelName = result.serverReturnedModelId ?: request.model.modelName,
+                    latencyMs = result.latencyMs,
+                    promptTokens = result.promptTokens,
+                    completionTokens = result.completionTokens,
+                    fallbackBanner = notice
+                )
+                result
+            } else {
+                throw err
+            }
+        }
+    }
+
+    override suspend fun fetchModelCatalog(): Result<List<RemoteModelDescriptor>> =
+        gateway.fetchModelCatalog().recoverCatching {
+            directAdapter?.fetchModelCatalog()?.getOrThrow() ?: throw it
+        }
+
+    companion object {
+        fun isEligibleGatewayFallbackError(err: Throwable): Boolean {
+            if (err is ProviderException) {
+                return err.isGatewayFallbackEligible || err.isTransient || (err.httpCode ?: 0) >= 500 ||
+                    err.message.contains("1027")
+            }
+            return err is java.io.IOException || err is java.net.SocketTimeoutException
+        }
+    }
+}
+

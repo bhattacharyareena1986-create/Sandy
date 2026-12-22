@@ -35,9 +35,11 @@ object RequestParameterSanitizer {
 
         val floorTokens = if (isBuildMode) MIN_BUILD_OUTPUT_TOKENS else MIN_CHAT_OUTPUT_TOKENS
         val maxAllowed = if (isBuildMode) spec.maxBuildOutputTokens else spec.maxChatOutputTokens
-        val safeMaxTokens = (requestedMaxTokens ?: maxAllowed)
-            .coerceAtLeast(floorTokens)
-            .coerceAtMost(maxAllowed)
+        val safeMaxTokens = if (requestedMaxTokens != null) {
+            requestedMaxTokens.coerceIn(256, minOf(maxAllowed, MAX_STUDIO_FREE_TOKENS))
+        } else {
+            maxAllowed.coerceAtLeast(floorTokens).coerceAtMost(maxAllowed)
+        }
 
         return when (spec.paramStyle) {
             ReasoningParamStyle.GEMMA4_THINKING_LEVEL -> {
@@ -164,6 +166,35 @@ object RequestParameterSanitizer {
         }
         sanitized.openRouterReasoningEnabled?.let { enabled ->
             payload.put("reasoning", JSONObject().put("enabled", enabled))
+        }
+    }
+
+    const val MIN_TEMPERATURE = 0.0
+    const val DEFAULT_TEMPERATURE = 0.4
+    const val MAX_TEMPERATURE = 1.5
+    const val MAX_STUDIO_FREE_TOKENS = 8192
+
+    fun clampTemperature(value: Double?): Double =
+        (value ?: DEFAULT_TEMPERATURE).coerceIn(MIN_TEMPERATURE, MAX_TEMPERATURE)
+
+    fun clampStudioMaxTokens(requested: Int?, isBuildMode: Boolean, specMax: Int): Int {
+        val effective = requested ?: if (isBuildMode) minOf(specMax, MAX_STUDIO_FREE_TOKENS) else MIN_CHAT_OUTPUT_TOKENS
+        val floor = if (requested != null) 256 else if (isBuildMode) MIN_BUILD_OUTPUT_TOKENS else MIN_CHAT_OUTPUT_TOKENS
+        val ceiling = if (requested != null) minOf(specMax, MAX_STUDIO_FREE_TOKENS) else specMax
+        return effective.coerceIn(minOf(floor, ceiling), maxOf(floor, ceiling))
+    }
+
+    fun applyStudioOverrides(
+        payload: JSONObject,
+        temperature: Double?,
+        supportsJsonMode: Boolean,
+        jsonOutputMode: Boolean
+    ) {
+        payload.put("temperature", clampTemperature(temperature))
+        if (jsonOutputMode && supportsJsonMode) {
+            payload.put("response_format", JSONObject().put("type", "json_object"))
+        } else {
+            payload.remove("response_format")
         }
     }
 }

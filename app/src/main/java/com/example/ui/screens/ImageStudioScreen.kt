@@ -1,0 +1,843 @@
+package com.example.ui.screens
+
+import android.Manifest
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas as AndroidCanvas
+import android.graphics.Paint as AndroidPaint
+import android.graphics.Path as AndroidPath
+import android.os.Build
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Undo
+import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.Brush
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Crop
+import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil.compose.SubcomposeAsyncImage
+import coil.request.ImageRequest
+import com.example.database.MediaJobDao
+import com.example.database.MediaJobEntity
+import com.example.media.ImageAspectRatio
+import com.example.media.ImageStylePreset
+import com.example.media.LuminaImageWorker
+import com.example.media.MediaExportHelper
+import com.example.multimodal.image.LuminaApexXEngine
+import com.example.multimodal.image.VisionQualityRefiner
+import com.example.data.models.ThinkingLevelOption
+import com.example.repositories.ThinkingLevelMode
+import com.example.repositories.ThinkingLevelPreferences
+import com.example.ui.components.DotMatrixLoaderCard
+import com.example.ui.components.EnhancerMode
+import com.example.ui.components.IMAGE_STARTERS
+import com.example.ui.components.MagicEnhanceButton
+import com.example.ui.components.StarterTemplateGrid
+import com.example.ui.components.ThinkingLevelDropdown
+import com.example.ui.components.VoiceInputButton
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.UUID
+
+/**
+ * Mode 2: LUMINA APEX-X Image Generation Studio.
+ * Single unified flagship super-model automatically fusing:
+ *  - Stage 1 Deep-Thinking Visual Architect
+ *  - Stage 2 Multi-Engine Free FLUX/Phoenix + BYOK Nano Banana 3 Routing
+ *  - Stage 3 Vision Quality Auditor ("Enhance with Deep Think")
+ */
+@Composable
+fun ImageStudioScreen(
+    mediaJobDao: MediaJobDao,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val jobs by mediaJobDao.observeJobsByType("IMAGE").collectAsStateWithLifecycle(initialValue = emptyList())
+
+    var prompt by remember { mutableStateOf("") }
+    var aspectRatio by remember { mutableStateOf(ImageAspectRatio.SQUARE) }
+    var stylePreset by remember { mutableStateOf<ImageStylePreset?>(ImageStylePreset.PHOTOREALISTIC) }
+    var thinkingLevel by remember(context) {
+        mutableStateOf(ThinkingLevelPreferences.load(context, ThinkingLevelMode.IMAGES))
+    }
+    var referencePath by remember { mutableStateOf<String?>(null) }
+    var viewerJob by remember { mutableStateOf<MediaJobEntity?>(null) }
+
+    val refPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch(Dispatchers.IO) {
+                val copied = MediaExportHelper.copyUriToPrivateFile(
+                    context,
+                    uri,
+                    MediaExportHelper.imagesDir(context),
+                    "ref"
+                )
+                withContext(Dispatchers.Main) {
+                    referencePath = copied?.absolutePath
+                }
+            }
+        }
+    }
+
+    val notifPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { }
+
+    fun submitImageJob(overridePrompt: String? = null, overrideRefPath: String? = null) {
+        val clean = (overridePrompt ?: prompt).trim()
+        if (clean.isEmpty()) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+            if (!granted) notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        val jobId = UUID.randomUUID().toString()
+        val entity = MediaJobEntity(
+            id = jobId,
+            mediaType = "IMAGE",
+            engineMode = LuminaApexXEngine.ENGINE_ID,
+            prompt = clean,
+            stylePreset = stylePreset?.label.orEmpty(),
+            aspectRatio = aspectRatio.label,
+            status = "DEEP_THINKING",
+            statusMessage = "Lumina Deep Thinking...",
+            progressPercent = 5,
+            referenceImagePath = overrideRefPath ?: referencePath,
+            modelUsed = LuminaApexXEngine.DISPLAY_NAME
+        )
+        if (overridePrompt == null) {
+            prompt = ""
+            referencePath = null
+        }
+        val chosenLevel = thinkingLevel
+        scope.launch(Dispatchers.IO) {
+            mediaJobDao.upsertJob(entity)
+            LuminaImageWorker.enqueue(context, jobId, chosenLevel)
+        }
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .imePadding()
+            .navigationBarsPadding()
+            .testTag("image_studio_screen")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            ThinkingLevelDropdown(
+                selected = thinkingLevel,
+                onSelect = {
+                    thinkingLevel = it
+                    ThinkingLevelPreferences.save(context, ThinkingLevelMode.IMAGES, it)
+                },
+                testTag = "image_thinking_dropdown"
+            )
+            Text(
+                text = LuminaApexXEngine.DISPLAY_NAME,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+
+        if (jobs.isEmpty()) {
+            Box(
+                modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 20.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.AutoAwesome,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(40.dp)
+                    )
+                    Text(
+                        text = LuminaApexXEngine.DISPLAY_NAME,
+                        style = MaterialTheme.typography.headlineSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onBackground
+                    )
+                    Text(
+                        text = "Deep-Thinking Visual Director + Multi-Engine Free FLUX & optional BYOK Nano Banana 3.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
+                    StarterTemplateGrid(
+                        templates = IMAGE_STARTERS,
+                        onSelect = { starter ->
+                            prompt = starter
+                        },
+                        testTagPrefix = "image_starter"
+                    )
+                }
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                items(jobs, key = { it.id }) { job ->
+                    val ratioFloat = ImageAspectRatio.entries.find { it.label == job.aspectRatio }?.ratioFloat ?: 1f
+                    if (job.isActive) {
+                        val parts = job.statusMessage.split("||", limit = 2)
+                        val stageLabel = parts.firstOrNull()?.takeIf { it.isNotBlank() }
+                        val brief = parts.getOrNull(1)?.takeIf { it.isNotBlank() }
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = job.prompt,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onBackground,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            DotMatrixLoaderCard(
+                                progressPercent = job.progressPercent,
+                                aspectRatioFloat = ratioFloat,
+                                statusLabelOverride = stageLabel,
+                                thinkingSummary = brief
+                            )
+                        }
+                    } else if (job.status == "COMPLETED" && !job.outputFilePath.isNullOrBlank()) {
+                        val file = File(job.outputFilePath)
+                        AnimatedVisibility(visible = true, enter = fadeIn()) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.surface,
+                                shape = RoundedCornerShape(18.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(18.dp))
+                                    .clickable { viewerJob = job }
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    val thumbRequest = remember(file.absolutePath) {
+                                        ImageRequest.Builder(context)
+                                            .data(file)
+                                            .size(720)
+                                            .crossfade(true)
+                                            .build()
+                                    }
+                                    SubcomposeAsyncImage(
+                                        model = thumbRequest,
+                                        contentDescription = job.prompt,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .aspectRatio(ratioFloat.coerceIn(0.6f, 1.85f))
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .background(Color(0xFFF1F3F4))
+                                    )
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Text(
+                                                text = job.prompt,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            if (job.modelUsed.isNotBlank()) {
+                                                Text(
+                                                    text = job.modelUsed,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.primary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            if (job.statusMessage.isNotBlank() && job.statusMessage != "COMPLETED") {
+                                                var showVisualThinking by remember(job.id) { mutableStateOf(false) }
+                                                TextButton(
+                                                    onClick = { showVisualThinking = !showVisualThinking },
+                                                    contentPadding = PaddingValues(0.dp),
+                                                    modifier = Modifier.minimumInteractiveComponentSize()
+                                                ) {
+                                                    Text(
+                                                        text = if (showVisualThinking) "Hide Visual Thinking" else "Visual Thinking",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
+                                                AnimatedVisibility(visible = showVisualThinking) {
+                                                    Text(
+                                                        text = job.statusMessage,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        IconButton(
+                                            onClick = {
+                                                val res = MediaExportHelper.saveImageFileToGallery(context, file)
+                                                val msg = if (res.isSuccess) "Saved HD to Pictures/SuperMixedAI" else "Save failed"
+                                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                            },
+                                            modifier = Modifier.minimumInteractiveComponentSize()
+                                        ) {
+                                            Icon(Icons.Outlined.Download, contentDescription = "Download HD")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        Surface(
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(job.prompt, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Text(
+                                    text = job.errorMessage ?: "Image generation failed.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Aspect Ratio & Style Preset chips (Zero manual backend model hunting!)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 12.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            ImageAspectRatio.entries.forEach { ratio ->
+                FilterChip(
+                    selected = aspectRatio == ratio,
+                    onClick = { aspectRatio = ratio },
+                    label = { Text(ratio.label, style = MaterialTheme.typography.labelSmall) },
+                    modifier = Modifier.minimumInteractiveComponentSize()
+                )
+            }
+            ImageStylePreset.entries.forEach { preset ->
+                FilterChip(
+                    selected = stylePreset == preset,
+                    onClick = { stylePreset = if (stylePreset == preset) null else preset },
+                    label = { Text(preset.label, style = MaterialTheme.typography.labelSmall) },
+                    modifier = Modifier.minimumInteractiveComponentSize()
+                )
+            }
+        }
+
+        if (referencePath != null) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Surface(color = MaterialTheme.colorScheme.primaryContainer, shape = RoundedCornerShape(999.dp)) {
+                    Text(
+                        "Reference image attached",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+                TextButton(onClick = { referencePath = null }) { Text("Remove") }
+            }
+        }
+
+        // Pill Composer
+        Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp)) {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                shape = RoundedCornerShape(28.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(28.dp))
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.Bottom
+                ) {
+                    IconButton(
+                        onClick = { refPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+                        modifier = Modifier.minimumInteractiveComponentSize()
+                    ) {
+                        Icon(Icons.Outlined.Add, contentDescription = "Attach reference image")
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 44.dp, max = 140.dp)
+                            .padding(vertical = 12.dp, horizontal = 4.dp),
+                        contentAlignment = Alignment.CenterStart
+                    ) {
+                        if (prompt.isEmpty()) {
+                            Text(
+                                "Describe any image (EN / BN / HI)...",
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        BasicTextField(
+                            value = prompt,
+                            onValueChange = { prompt = it },
+                            textStyle = TextStyle(color = MaterialTheme.colorScheme.onBackground, fontSize = 16.sp),
+                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                            modifier = Modifier.fillMaxWidth().testTag("image_prompt_input")
+                        )
+                    }
+                    MagicEnhanceButton(
+                        currentPrompt = prompt,
+                        mode = EnhancerMode.IMAGE,
+                        onEnhanced = { prompt = it },
+                        testTag = "image_magic_enhance"
+                    )
+                    VoiceInputButton(
+                        onTranscript = { spoken -> prompt = if (prompt.isBlank()) spoken else "$prompt $spoken" },
+                        testTag = "image_mic_button"
+                    )
+                    IconButton(
+                        onClick = { submitImageJob() },
+                        colors = IconButtonDefaults.iconButtonColors(
+                            containerColor = if (prompt.isNotBlank()) MaterialTheme.colorScheme.primary else Color.Transparent,
+                            contentColor = if (prompt.isNotBlank()) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
+                        ),
+                        modifier = Modifier.minimumInteractiveComponentSize().testTag("image_generate_button")
+                    ) {
+                        Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = "Generate image")
+                    }
+                }
+            }
+        }
+    }
+
+    viewerJob?.let { job ->
+        FullScreenImageViewerDialog(
+            job = job,
+            onDismiss = { viewerJob = null },
+            onEditRegenerate = { editPrompt, path ->
+                prompt = editPrompt
+                referencePath = path
+                viewerJob = null
+            },
+            onSuperEnhanceRegenerate = { upgradedPrompt, refPath ->
+                viewerJob = null
+                submitImageJob(overridePrompt = upgradedPrompt, overrideRefPath = refPath)
+            }
+        )
+    }
+}
+
+@Composable
+private fun FullScreenImageViewerDialog(
+    job: MediaJobEntity,
+    onDismiss: () -> Unit,
+    onEditRegenerate: (String, String?) -> Unit,
+    onSuperEnhanceRegenerate: (String, String?) -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val file = remember(job.outputFilePath) { job.outputFilePath?.let { File(it) } }
+    var scale by remember { mutableFloatStateOf(1f) }
+    var offset by remember { mutableStateOf(Offset.Zero) }
+    var markupMode by remember { mutableStateOf(false) }
+    var showCropBar by remember { mutableStateOf(false) }
+    var isAuditing by remember { mutableStateOf(false) }
+    val strokes = remember { mutableStateListOf<List<Offset>>() }
+    var currentStroke by remember { mutableStateOf<List<Offset>>(emptyList()) }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Column(modifier = Modifier.fillMaxSize().background(Color.White)) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = onDismiss, modifier = Modifier.minimumInteractiveComponentSize()) {
+                    Icon(Icons.Outlined.Close, contentDescription = "Close viewer")
+                }
+                Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (markupMode) "Markup Mode" else LuminaApexXEngine.DISPLAY_NAME,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    if (job.modelUsed.isNotBlank() && !markupMode) {
+                        Text(
+                            text = job.modelUsed,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                if (markupMode && strokes.isNotEmpty()) {
+                    IconButton(
+                        onClick = { strokes.removeAt(strokes.lastIndex) },
+                        modifier = Modifier.minimumInteractiveComponentSize()
+                    ) {
+                        Icon(Icons.AutoMirrored.Outlined.Undo, contentDescription = "Undo stroke")
+                    }
+                } else {
+                    Spacer(Modifier.size(48.dp))
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .background(Color(0xFFF8F9FA))
+                    .pointerInput(markupMode) {
+                        if (!markupMode) {
+                            detectTransformGestures { _, pan, zoom, _ ->
+                                scale = (scale * zoom).coerceIn(1f, 4f)
+                                offset = if (scale > 1f) offset + pan else Offset.Zero
+                            }
+                        } else {
+                            detectDragGestures(
+                                onDragStart = { start -> currentStroke = listOf(start) },
+                                onDrag = { change, _ ->
+                                    change.consume()
+                                    currentStroke = currentStroke + change.position
+                                },
+                                onDragEnd = {
+                                    if (currentStroke.size > 1) strokes.add(currentStroke)
+                                    currentStroke = emptyList()
+                                }
+                            )
+                        }
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                if (file != null && file.exists()) {
+                    SubcomposeAsyncImage(
+                        model = file,
+                        contentDescription = job.prompt,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                scaleX = scale
+                                scaleY = scale
+                                translationX = offset.x
+                                translationY = offset.y
+                            }
+                    )
+                }
+                if (strokes.isNotEmpty() || currentStroke.isNotEmpty()) {
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        val allStrokes = if (currentStroke.isNotEmpty()) strokes + listOf(currentStroke) else strokes
+                        allStrokes.forEach { pts ->
+                            if (pts.size < 2) return@forEach
+                            val p = Path().apply {
+                                moveTo(pts.first().x, pts.first().y)
+                                pts.drop(1).forEach { lineTo(it.x, it.y) }
+                            }
+                            drawPath(
+                                path = p,
+                                color = Color(0xFFFF1744),
+                                style = Stroke(width = 8f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Stage 3: 1-Tap "Enhance with Deep Think" pill
+            if (file != null && file.exists() && !markupMode) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable(enabled = !isAuditing) {
+                                isAuditing = true
+                                scope.launch {
+                                    val critique = VisionQualityRefiner(context).critiqueAndUpgrade(file, job.prompt)
+                                    isAuditing = false
+                                    Toast.makeText(
+                                        context,
+                                        "Audited via ${critique.auditorUsed}: enhancing...",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                    onSuperEnhanceRegenerate(critique.upgradedPrompt, file.absolutePath)
+                                }
+                            }
+                            .minimumInteractiveComponentSize()
+                            .testTag("lumina_enhance_button")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (isAuditing) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Outlined.AutoAwesome,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                            Text(
+                                text = if (isAuditing) "Auditing image quality..." else "Enhance with Deep Think",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (showCropBar && file != null && file.exists()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)
+                ) {
+                    listOf("1:1" to 1f, "16:9" to (16f / 9f), "9:16" to (9f / 16f), "4:5" to 0.8f).forEach { (label, ratio) ->
+                        FilterChip(
+                            selected = false,
+                            onClick = {
+                                val cropped = cropBitmapToRatio(file, ratio)
+                                if (cropped != null) {
+                                    val res = MediaExportHelper.saveBitmapToGallery(context, cropped, "SuperMixed_Crop")
+                                    cropped.recycle()
+                                    Toast.makeText(
+                                        context,
+                                        if (res.isSuccess) "Saved $label crop to Pictures/SuperMixedAI" else "Crop save failed",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                                showCropBar = false
+                            },
+                            label = { Text(label) }
+                        )
+                    }
+                }
+            }
+
+            Surface(
+                color = Color.White,
+                modifier = Modifier.fillMaxWidth().border(1.dp, MaterialTheme.colorScheme.outline)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceEvenly
+                ) {
+                    ViewerActionItem(Icons.Outlined.Download, "Download") {
+                        if (file != null && file.exists()) {
+                            val res = if (strokes.isNotEmpty()) {
+                                val painted = flattenMarkupToBitmap(file, strokes)
+                                if (painted != null) {
+                                    val r = MediaExportHelper.saveBitmapToGallery(context, painted, "SuperMixed_Markup")
+                                    painted.recycle()
+                                    r
+                                } else MediaExportHelper.saveImageFileToGallery(context, file)
+                            } else {
+                                MediaExportHelper.saveImageFileToGallery(context, file)
+                            }
+                            Toast.makeText(
+                                context,
+                                if (res.isSuccess) "Saved HD to Pictures/SuperMixedAI" else "Save failed",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                    ViewerActionItem(Icons.Outlined.Share, "Share") {
+                        if (file != null && file.exists()) {
+                            MediaExportHelper.shareFile(context, file, "image/png", "Share AI Image")
+                        }
+                    }
+                    ViewerActionItem(Icons.Outlined.Edit, "Edit") {
+                        onEditRegenerate(job.prompt, file?.absolutePath)
+                    }
+                    ViewerActionItem(Icons.Outlined.Brush, if (markupMode) "Done" else "Markup") {
+                        markupMode = !markupMode
+                    }
+                    ViewerActionItem(Icons.Outlined.Crop, "Resize") {
+                        showCropBar = !showCropBar
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ViewerActionItem(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    onClick: () -> Unit
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier
+            .minimumInteractiveComponentSize()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 6.dp)
+    ) {
+        Icon(icon, contentDescription = label, tint = MaterialTheme.colorScheme.onBackground, modifier = Modifier.size(20.dp))
+        Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+private fun cropBitmapToRatio(file: File, targetRatio: Float): Bitmap? = runCatching {
+    val src = BitmapFactory.decodeFile(file.absolutePath) ?: return null
+    val srcRatio = src.width.toFloat() / src.height.toFloat()
+    val cropW: Int
+    val cropH: Int
+    if (srcRatio > targetRatio) {
+        cropH = src.height
+        cropW = (cropH * targetRatio).toInt().coerceIn(1, src.width)
+    } else {
+        cropW = src.width
+        cropH = (cropW / targetRatio).toInt().coerceIn(1, src.height)
+    }
+    val x = (src.width - cropW) / 2
+    val y = (src.height - cropH) / 2
+    val out = Bitmap.createBitmap(src, x, y, cropW, cropH)
+    if (out !== src) src.recycle()
+    out
+}.getOrNull()
+
+private fun flattenMarkupToBitmap(file: File, strokes: List<List<Offset>>): Bitmap? = runCatching {
+    val src = BitmapFactory.decodeFile(file.absolutePath)?.copy(Bitmap.Config.ARGB_8888, true) ?: return null
+    val canvas = AndroidCanvas(src)
+    val paint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
+        color = android.graphics.Color.parseColor("#FF1744")
+        style = AndroidPaint.Style.STROKE
+        strokeWidth = (src.width.coerceAtLeast(src.height) / 140f).coerceAtLeast(5f)
+        strokeCap = AndroidPaint.Cap.ROUND
+        strokeJoin = AndroidPaint.Join.ROUND
+    }
+    val maxX = strokes.flatten().maxOfOrNull { it.x }?.coerceAtLeast(1f) ?: 1f
+    val maxY = strokes.flatten().maxOfOrNull { it.y }?.coerceAtLeast(1f) ?: 1f
+    val sx = src.width / maxOf(maxX, src.width.toFloat())
+    val sy = src.height / maxOf(maxY, src.height.toFloat())
+    strokes.forEach { pts ->
+        if (pts.size < 2) return@forEach
+        val path = AndroidPath().apply {
+            moveTo(pts.first().x * sx, pts.first().y * sy)
+            pts.drop(1).forEach { lineTo(it.x * sx, it.y * sy) }
+        }
+        canvas.drawPath(path, paint)
+    }
+    src
+}.getOrNull()

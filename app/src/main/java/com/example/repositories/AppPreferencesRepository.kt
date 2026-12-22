@@ -12,17 +12,20 @@ import com.example.data.models.PowerStop
 import com.example.data.models.TargetFramework
 import com.example.data.models.ThinkingMode
 import com.example.orchestration.IntelligentRouter
+import com.example.security.AuthMode
+import com.example.security.LocalUserSession
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
+import java.util.UUID
 
 private val Context.appSettingsDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "super_mixed_settings"
 )
 
 enum class AppThemeMode(val label: String) {
-    DARK("Dark (Default)"),
-    LIGHT("Light"),
+    LIGHT("Light (Default)"),
+    DARK("Dark"),
     SYSTEM("System Default")
 }
 
@@ -32,23 +35,51 @@ enum class NetMode(val label: String, val badgeLabel: String) {
     LIVE("Live (Always)", "Live")
 }
 
+enum class ConnectionMode(val label: String, val badgeLabel: String) {
+    SMART_GATEWAY("Smart Gateway (Cloudflare)", "Gateway"),
+    DIRECT_LOCAL("Direct Mode (Local Keys)", "Direct")
+}
+
 data class AppPreferences(
-    val themeMode: AppThemeMode = AppThemeMode.DARK,
+    val themeMode: AppThemeMode = AppThemeMode.LIGHT,
     val preferredLanguage: String = "Auto-Detect",
     val multiModelCollaborationEnabled: Boolean = true,
     val showRoutingMetadataBadge: Boolean = true,
     val transparentExternalDisclosureAck: Boolean = true,
     val selectedEngineId: String = IntelligentRouter.SUPER_MIXED_ENGINE_ID,
-    val defaultThinkingMode: ThinkingMode = ThinkingMode.CRITICAL,
+    val defaultThinkingMode: ThinkingMode = ThinkingMode.NORMAL,
     val defaultPowerStop: PowerStop = PowerStop.DEFAULT,
     val targetFramework: TargetFramework = TargetFramework.WEB_APP_GAME,
     val defaultNetMode: NetMode = NetMode.AUTO,
-    val webContextBudgetChars: Int = DEFAULT_WEB_CONTEXT_BUDGET_CHARS
+    val webContextBudgetChars: Int = DEFAULT_WEB_CONTEXT_BUDGET_CHARS,
+    val connectionMode: ConnectionMode = ConnectionMode.DIRECT_LOCAL,
+    val gatewayBaseUrl: String = "",
+    val autoFallbackToDirect: Boolean = true,
+    val systemInstructions: String = "",
+    val studioTemperature: Double = DEFAULT_TEMPERATURE,
+    val studioMaxOutputTokens: Int = DEFAULT_MAX_OUTPUT_TOKENS,
+    val studioReasoningEnabled: Boolean = true,
+    val studioJsonOutputMode: Boolean = false
 ) {
     companion object {
         const val WEB_BUDGET_LOW = 2_500
         const val DEFAULT_WEB_CONTEXT_BUDGET_CHARS = 5_500
         const val WEB_BUDGET_DEEP = 9_000
+        const val MIN_TEMPERATURE = 0.0
+        const val DEFAULT_TEMPERATURE = 0.4
+        const val MAX_TEMPERATURE = 1.5
+        const val MIN_OUTPUT_TOKENS = 256
+        const val DEFAULT_MAX_OUTPUT_TOKENS = 4_096
+        const val MAX_FREE_OUTPUT_TOKENS = 8_192
+
+        fun isValidGatewayUrl(raw: String): Boolean {
+            val trimmed = raw.trim().trimEnd('/')
+            if (trimmed.isEmpty() || !trimmed.startsWith("https://", ignoreCase = true)) return false
+            val hostPart = trimmed.substringAfter("https://", "").substringBefore('/').substringBefore('?')
+            return hostPart.contains('.') && !hostPart.contains(' ')
+        }
+
+        fun normalizeGatewayUrl(raw: String): String = raw.trim().trimEnd('/')
     }
 }
 
@@ -66,9 +97,19 @@ class AppPreferencesRepository(private val context: Context) {
         val TARGET_FRAMEWORK = stringPreferencesKey("target_framework")
         val DEFAULT_NET_MODE = stringPreferencesKey("default_net_mode")
         val WEB_CONTEXT_BUDGET_CHARS = intPreferencesKey("web_context_budget_chars")
+        val CONNECTION_MODE = stringPreferencesKey("connection_mode")
+        val GATEWAY_BASE_URL = stringPreferencesKey("gateway_base_url")
+        val AUTO_FALLBACK_TO_DIRECT = booleanPreferencesKey("auto_fallback_to_direct")
+        val SYSTEM_INSTRUCTIONS = stringPreferencesKey("system_instructions")
+        val STUDIO_TEMPERATURE = stringPreferencesKey("studio_temperature")
+        val STUDIO_MAX_OUTPUT_TOKENS = intPreferencesKey("studio_max_output_tokens")
+        val STUDIO_REASONING_ENABLED = booleanPreferencesKey("studio_reasoning_enabled")
+        val STUDIO_JSON_OUTPUT_MODE = booleanPreferencesKey("studio_json_output_mode")
         val USER_NAME = stringPreferencesKey("user_name")
         val USER_EMAIL = stringPreferencesKey("user_email")
         val ONBOARDED_UID = stringPreferencesKey("onboarded_uid")
+        val AUTH_MODE = stringPreferencesKey("auth_mode")
+        val LOCAL_USER_ID = stringPreferencesKey("local_user_id")
     }
 
     val preferencesFlow: Flow<AppPreferences> = context.appSettingsDataStore.data
@@ -77,18 +118,25 @@ class AppPreferencesRepository(private val context: Context) {
             emit(androidx.datastore.preferences.core.emptyPreferences())
         }
         .map { prefs ->
-            val themeStr = prefs[Keys.THEME_MODE] ?: AppThemeMode.DARK.name
-            val theme = runCatching { AppThemeMode.valueOf(themeStr) }.getOrDefault(AppThemeMode.DARK)
-            val thinkingStr = prefs[Keys.DEFAULT_THINKING_MODE] ?: ThinkingMode.CRITICAL.name
-            val thinking = runCatching { ThinkingMode.valueOf(thinkingStr) }.getOrDefault(ThinkingMode.CRITICAL)
+            val themeStr = prefs[Keys.THEME_MODE] ?: AppThemeMode.LIGHT.name
+            val theme = runCatching { AppThemeMode.valueOf(themeStr) }.getOrDefault(AppThemeMode.LIGHT)
+            val thinkingStr = prefs[Keys.DEFAULT_THINKING_MODE] ?: ThinkingMode.NORMAL.name
+            val thinking = runCatching { ThinkingMode.valueOf(thinkingStr) }.getOrDefault(ThinkingMode.NORMAL)
             val powerStr = prefs[Keys.DEFAULT_POWER_STOP] ?: PowerStop.DEFAULT.name
             val power = PowerStop.fromNameOrLegacy(powerStr)
             val fwStr = prefs[Keys.TARGET_FRAMEWORK] ?: TargetFramework.WEB_APP_GAME.name
             val framework = runCatching { TargetFramework.valueOf(fwStr) }.getOrDefault(TargetFramework.WEB_APP_GAME)
             val netStr = prefs[Keys.DEFAULT_NET_MODE] ?: NetMode.AUTO.name
             val netMode = runCatching { NetMode.valueOf(netStr) }.getOrDefault(NetMode.AUTO)
+            val connStr = prefs[Keys.CONNECTION_MODE] ?: ConnectionMode.DIRECT_LOCAL.name
+            val connectionMode = runCatching { ConnectionMode.valueOf(connStr) }.getOrDefault(ConnectionMode.DIRECT_LOCAL)
             val webBudget = (prefs[Keys.WEB_CONTEXT_BUDGET_CHARS] ?: AppPreferences.DEFAULT_WEB_CONTEXT_BUDGET_CHARS)
                 .coerceIn(1_000, 12_000)
+            val temp = prefs[Keys.STUDIO_TEMPERATURE]?.toDoubleOrNull()
+                ?.coerceIn(AppPreferences.MIN_TEMPERATURE, AppPreferences.MAX_TEMPERATURE)
+                ?: AppPreferences.DEFAULT_TEMPERATURE
+            val maxTokens = (prefs[Keys.STUDIO_MAX_OUTPUT_TOKENS] ?: AppPreferences.DEFAULT_MAX_OUTPUT_TOKENS)
+                .coerceIn(AppPreferences.MIN_OUTPUT_TOKENS, AppPreferences.MAX_FREE_OUTPUT_TOKENS)
             AppPreferences(
                 themeMode = theme,
                 preferredLanguage = prefs[Keys.PREFERRED_LANGUAGE] ?: "Auto-Detect",
@@ -100,7 +148,15 @@ class AppPreferencesRepository(private val context: Context) {
                 defaultPowerStop = power,
                 targetFramework = framework,
                 defaultNetMode = netMode,
-                webContextBudgetChars = webBudget
+                webContextBudgetChars = webBudget,
+                connectionMode = connectionMode,
+                gatewayBaseUrl = prefs[Keys.GATEWAY_BASE_URL].orEmpty(),
+                autoFallbackToDirect = prefs[Keys.AUTO_FALLBACK_TO_DIRECT] ?: true,
+                systemInstructions = prefs[Keys.SYSTEM_INSTRUCTIONS].orEmpty(),
+                studioTemperature = temp,
+                studioMaxOutputTokens = maxTokens,
+                studioReasoningEnabled = prefs[Keys.STUDIO_REASONING_ENABLED] ?: true,
+                studioJsonOutputMode = prefs[Keys.STUDIO_JSON_OUTPUT_MODE] ?: false
             )
         }
 
@@ -118,20 +174,100 @@ class AppPreferencesRepository(private val context: Context) {
             if (storedUid == uid && !name.isNullOrBlank()) name else null
         }
 
+    val localSessionFlow: Flow<LocalUserSession> = context.appSettingsDataStore.data
+        .catch { emit(androidx.datastore.preferences.core.emptyPreferences()) }
+        .map { prefs ->
+            val modeStr = prefs[Keys.AUTH_MODE]
+            val mode = modeStr?.let { raw -> runCatching { AuthMode.valueOf(raw) }.getOrNull() }
+            val storedUid = prefs[Keys.LOCAL_USER_ID].orEmpty()
+            val displayName = prefs[Keys.USER_NAME]?.takeIf { it.isNotBlank() }
+                ?: LocalUserSession.DEFAULT_LOCAL_DISPLAY_NAME
+            val email = prefs[Keys.USER_EMAIL]?.takeIf { it.isNotBlank() }
+                ?: LocalUserSession.DEFAULT_LOCAL_EMAIL
+            LocalUserSession(
+                userId = if (mode == AuthMode.GOOGLE_FIREBASE) {
+                    prefs[Keys.ONBOARDED_UID].orEmpty()
+                } else {
+                    storedUid
+                },
+                displayName = displayName,
+                email = email,
+                authMode = mode
+            )
+        }
+
+    suspend fun enterLocalMode(
+        displayName: String = LocalUserSession.DEFAULT_LOCAL_DISPLAY_NAME
+    ): LocalUserSession {
+        var resolvedId = ""
+        val cleanName = displayName.trim().ifBlank { LocalUserSession.DEFAULT_LOCAL_DISPLAY_NAME }
+        runCatching {
+            context.appSettingsDataStore.edit { prefs ->
+                val existing = prefs[Keys.LOCAL_USER_ID]?.takeIf { it.isNotBlank() }
+                resolvedId = existing ?: "${LocalUserSession.LOCAL_UID_PREFIX}${UUID.randomUUID()}"
+                prefs[Keys.LOCAL_USER_ID] = resolvedId
+                prefs[Keys.AUTH_MODE] = AuthMode.LOCAL_OFFLINE.name
+                if (prefs[Keys.USER_NAME].isNullOrBlank()) {
+                    prefs[Keys.USER_NAME] = cleanName
+                }
+                if (prefs[Keys.USER_EMAIL].isNullOrBlank() || prefs[Keys.ONBOARDED_UID].isNullOrBlank()) {
+                    prefs[Keys.USER_EMAIL] = LocalUserSession.DEFAULT_LOCAL_EMAIL
+                }
+            }
+        }
+        if (resolvedId.isBlank()) {
+            resolvedId = "${LocalUserSession.LOCAL_UID_PREFIX}${UUID.randomUUID()}"
+        }
+        return LocalUserSession(
+            userId = resolvedId,
+            displayName = cleanName,
+            email = LocalUserSession.DEFAULT_LOCAL_EMAIL,
+            authMode = AuthMode.LOCAL_OFFLINE
+        )
+    }
+
     suspend fun setUserProfileForUid(uid: String, name: String, email: String) {
         runCatching {
             context.appSettingsDataStore.edit {
                 it[Keys.ONBOARDED_UID] = uid
                 it[Keys.USER_NAME] = name
                 it[Keys.USER_EMAIL] = email
+                it[Keys.AUTH_MODE] = AuthMode.GOOGLE_FIREBASE.name
             }
         }
+    }
+
+    suspend fun clearCloudAndFallbackToLocal(): LocalUserSession {
+        var resolvedId = ""
+        runCatching {
+            context.appSettingsDataStore.edit { prefs ->
+                prefs.remove(Keys.ONBOARDED_UID)
+                val existing = prefs[Keys.LOCAL_USER_ID]?.takeIf { it.isNotBlank() }
+                resolvedId = existing ?: "${LocalUserSession.LOCAL_UID_PREFIX}${UUID.randomUUID()}"
+                prefs[Keys.LOCAL_USER_ID] = resolvedId
+                prefs[Keys.AUTH_MODE] = AuthMode.LOCAL_OFFLINE.name
+                prefs[Keys.USER_EMAIL] = LocalUserSession.DEFAULT_LOCAL_EMAIL
+                if (prefs[Keys.USER_NAME].isNullOrBlank()) {
+                    prefs[Keys.USER_NAME] = LocalUserSession.DEFAULT_LOCAL_DISPLAY_NAME
+                }
+            }
+        }
+        if (resolvedId.isBlank()) {
+            resolvedId = "${LocalUserSession.LOCAL_UID_PREFIX}${UUID.randomUUID()}"
+        }
+        return LocalUserSession(
+            userId = resolvedId,
+            displayName = LocalUserSession.DEFAULT_LOCAL_DISPLAY_NAME,
+            email = LocalUserSession.DEFAULT_LOCAL_EMAIL,
+            authMode = AuthMode.LOCAL_OFFLINE
+        )
     }
 
     suspend fun clearOnboardedSession() {
         runCatching {
             context.appSettingsDataStore.edit {
                 it.remove(Keys.ONBOARDED_UID)
+                it.remove(Keys.AUTH_MODE)
             }
         }
     }
@@ -184,5 +320,40 @@ class AppPreferencesRepository(private val context: Context) {
     suspend fun setWebContextBudgetChars(budgetChars: Int) {
         val safe = budgetChars.coerceIn(1_000, 12_000)
         runCatching { context.appSettingsDataStore.edit { it[Keys.WEB_CONTEXT_BUDGET_CHARS] = safe } }
+    }
+
+    suspend fun setConnectionMode(mode: ConnectionMode) {
+        runCatching { context.appSettingsDataStore.edit { it[Keys.CONNECTION_MODE] = mode.name } }
+    }
+
+    suspend fun setGatewayBaseUrl(rawUrl: String) {
+        val normalized = AppPreferences.normalizeGatewayUrl(rawUrl)
+        runCatching { context.appSettingsDataStore.edit { it[Keys.GATEWAY_BASE_URL] = normalized } }
+    }
+
+    suspend fun setAutoFallbackToDirect(enabled: Boolean) {
+        runCatching { context.appSettingsDataStore.edit { it[Keys.AUTO_FALLBACK_TO_DIRECT] = enabled } }
+    }
+
+    suspend fun setSystemInstructions(instructions: String) {
+        runCatching { context.appSettingsDataStore.edit { it[Keys.SYSTEM_INSTRUCTIONS] = instructions.take(8_000) } }
+    }
+
+    suspend fun setStudioTemperature(temperature: Double) {
+        val safe = temperature.coerceIn(AppPreferences.MIN_TEMPERATURE, AppPreferences.MAX_TEMPERATURE)
+        runCatching { context.appSettingsDataStore.edit { it[Keys.STUDIO_TEMPERATURE] = safe.toString() } }
+    }
+
+    suspend fun setStudioMaxOutputTokens(maxTokens: Int) {
+        val safe = maxTokens.coerceIn(AppPreferences.MIN_OUTPUT_TOKENS, AppPreferences.MAX_FREE_OUTPUT_TOKENS)
+        runCatching { context.appSettingsDataStore.edit { it[Keys.STUDIO_MAX_OUTPUT_TOKENS] = safe } }
+    }
+
+    suspend fun setStudioReasoningEnabled(enabled: Boolean) {
+        runCatching { context.appSettingsDataStore.edit { it[Keys.STUDIO_REASONING_ENABLED] = enabled } }
+    }
+
+    suspend fun setStudioJsonOutputMode(enabled: Boolean) {
+        runCatching { context.appSettingsDataStore.edit { it[Keys.STUDIO_JSON_OUTPUT_MODE] = enabled } }
     }
 }

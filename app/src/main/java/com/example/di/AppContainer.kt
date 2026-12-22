@@ -17,6 +17,7 @@ import com.example.fusion.ContextManagementEngine
 import com.example.fusion.CostGovernanceManager
 import com.example.fusion.ToolExecutionEngine
 import com.example.models.HostingProvider
+import com.example.orchestration.ActiveModelHealthManager
 import com.example.orchestration.BackgroundGenerationRegistry
 import com.example.orchestration.EnsembleCoordinator
 import com.example.orchestration.IntelligentRouter
@@ -40,6 +41,8 @@ import com.example.quota.WorkManagerQuotaResetScheduler
 import com.example.repositories.AppPreferencesRepository
 import com.example.repositories.ConversationRepository
 import com.example.repositories.FirestoreSyncRepository
+import com.example.repositories.UserMemoryRepository
+import com.example.repositories.WorkspaceBackupManager
 import com.example.research.GitHubImportService
 import com.example.research.GoogleDriveImportService
 import com.example.research.SuperMixedResearchEngine
@@ -91,7 +94,8 @@ class AppContainer(context: Context) {
             db = firestore,
             conversationDao = database.conversationDao(),
             projectVersionDao = database.projectVersionDao(),
-            preferencesRepository = preferencesRepository
+            preferencesRepository = preferencesRepository,
+            appContext = appContext
         )
     }
     val googleAuthManager: GoogleAuthManager by lazy {
@@ -99,6 +103,16 @@ class AppContainer(context: Context) {
     }
     val conversationRepository: ConversationRepository by lazy {
         ConversationRepository(database.conversationDao(), firestoreSyncRepository)
+    }
+    val userMemoryRepository: UserMemoryRepository by lazy {
+        UserMemoryRepository(database.userMemoryDao())
+    }
+    val workspaceBackupManager: WorkspaceBackupManager by lazy {
+        WorkspaceBackupManager(
+            conversationDao = database.conversationDao(),
+            projectVersionDao = database.projectVersionDao(),
+            preferencesRepository = preferencesRepository
+        )
     }
 
     val credentialStore: SecureCredentialStore by lazy { SecureCredentialStore(appContext) }
@@ -114,6 +128,9 @@ class AppContainer(context: Context) {
     val toolExecutionEngine: ToolExecutionEngine by lazy { ToolExecutionEngine() }
 
     val modelRegistry: ModelRegistry by lazy { ModelRegistry() }
+    val activeModelHealthManager: ActiveModelHealthManager by lazy {
+        ActiveModelHealthManager(modelRegistry)
+    }
     val modelUpdateManager: ModelUpdateManager by lazy { ModelUpdateManager(modelRegistry) }
     val requestInspector: APIRequestInspector by lazy { APIRequestInspector() }
     val capabilityManager: ModelCapabilityManager by lazy { ModelCapabilityManager(modelRegistry) }
@@ -157,7 +174,7 @@ class AppContainer(context: Context) {
 
     private val adapters: Map<HostingProvider, AIProviderAdapter> by lazy {
         mapOf(
-            HostingProvider.FIREBASE_AI_LOGIC to FirebaseGeminiAdapter(),
+            HostingProvider.FIREBASE_AI_LOGIC to FirebaseGeminiAdapter(appContext),
             HostingProvider.OPENROUTER_FREE to OpenAiCompatibleAdapter(
                 hostingProvider = HostingProvider.OPENROUTER_FREE,
                 apiKeyProvider = { credentialStore.getApiKey(HostingProvider.OPENROUTER_FREE) }
@@ -190,12 +207,33 @@ class AppContainer(context: Context) {
         )
     }
 
+    @Volatile
+    private var latestPreferences: com.example.repositories.AppPreferences = com.example.repositories.AppPreferences()
+    private val _gatewayFallbackNotice = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
+    val gatewayFallbackNotice: kotlinx.coroutines.flow.StateFlow<String?> = _gatewayFallbackNotice
+
+    fun clearGatewayFallbackNotice() {
+        _gatewayFallbackNotice.value = null
+        smartGatewayAdapter.clearFallbackBanner()
+    }
+
+    val smartGatewayAdapter: com.example.providers.SmartGatewayAdapter by lazy {
+        com.example.providers.SmartGatewayAdapter(
+            baseUrlProvider = { latestPreferences.gatewayBaseUrl },
+            clientTokenProvider = { credentialStore.getGatewayClientToken() }
+        )
+    }
+
     val providerManager: ProviderManager by lazy {
         ProviderManager(
             adapters = adapters,
             modelRegistry = modelRegistry,
             quotaManager = quotaManager,
-            modelUpdateManager = modelUpdateManager
+            modelUpdateManager = modelUpdateManager,
+            smartGatewayAdapter = smartGatewayAdapter,
+            connectionModeProvider = { latestPreferences.connectionMode },
+            autoFallbackToDirectProvider = { latestPreferences.autoFallbackToDirect },
+            onGatewayFallbackNotice = { notice -> _gatewayFallbackNotice.value = notice }
         )
     }
 
@@ -265,7 +303,8 @@ class AppContainer(context: Context) {
             quotaRecoveryManager = quotaRecoveryManager,
             modelCooldownRegistry = modelCooldownRegistry,
             costGovernanceManager = costGovernanceManager,
-            contextEngine = contextEngine
+            contextEngine = contextEngine,
+            activeModelHealthManager = activeModelHealthManager
         )
     }
 
@@ -287,7 +326,8 @@ class AppContainer(context: Context) {
             quotaManager = quotaManager,
             apiKeyVaultRouter = apiKeyVaultRouter,
             costGovernanceManager = costGovernanceManager,
-            contextEngine = contextEngine
+            contextEngine = contextEngine,
+            userMemoryRepository = userMemoryRepository
         )
     }
 
@@ -316,6 +356,18 @@ class AppContainer(context: Context) {
         runCatching { quotaRecoveryManager.recomputeUnifiedAvailability(providerManager.getConfiguredProviders()) }
         runCatching { powerAuditEngine.refreshStaticSnapshot() }
         ioScope.launch {
+            runCatching {
+                preferencesRepository.preferencesFlow.collect { prefs ->
+                    val modeChanged = latestPreferences.connectionMode != prefs.connectionMode ||
+                        latestPreferences.gatewayBaseUrl != prefs.gatewayBaseUrl
+                    latestPreferences = prefs
+                    if (modeChanged) {
+                        runCatching { providerManager.refreshConfigurationStates() }
+                    }
+                }
+            }.onFailure { android.util.Log.e("AppContainer", "preferencesFlow observer failed", it) }
+        }
+        ioScope.launch {
             runCatching { deferredQueue.refreshFromStorage() }
                 .onFailure { android.util.Log.e("AppContainer", "deferredQueue refresh failed", it) }
             runCatching {
@@ -332,6 +384,11 @@ class AppContainer(context: Context) {
                     )
                 }
             }.onFailure { android.util.Log.e("AppContainer", "usage seeding failed", it) }
+            runCatching {
+                if (activeModelHealthManager.shouldRefreshOpenRouterDiscovery()) {
+                    activeModelHealthManager.discoverOpenRouterFreeModels()
+                }
+            }.onFailure { android.util.Log.w("AppContainer", "OpenRouter :free discovery skipped", it) }
         }
     }
 

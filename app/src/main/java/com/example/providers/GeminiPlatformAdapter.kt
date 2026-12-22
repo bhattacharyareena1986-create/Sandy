@@ -8,10 +8,13 @@ import com.example.models.HostingProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -22,8 +25,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.IOException
-import java.net.SocketTimeoutException
+import java.io.InterruptedIOException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Direct Google Gemini Platform REST/SSE adapter for authorized billing keys
@@ -41,7 +45,8 @@ import java.util.concurrent.TimeUnit
 class GeminiPlatformAdapter(
     private val apiKeyProvider: () -> String?,
     private val baseUrl: String = HostingProvider.GEMINI_PLATFORM_DIRECT.defaultBaseUrl,
-    private val baseClient: OkHttpClient = OpenAiCompatibleAdapter.defaultOkHttpClient()
+    private val baseClient: OkHttpClient = OpenAiCompatibleAdapter.defaultOkHttpClient(),
+    private val ttftWatchdogMs: Long = OpenAiCompatibleAdapter.DEFAULT_TTFT_WATCHDOG_MS
 ) : AIProviderAdapter {
 
     override val hostingProvider: HostingProvider = HostingProvider.GEMINI_PLATFORM_DIRECT
@@ -53,11 +58,47 @@ class GeminiPlatformAdapter(
     private fun normalizedBaseUrl(): String =
         if (baseUrl.endsWith("/")) baseUrl.dropLast(1) else baseUrl
 
+    fun resolveTimeouts(request: ProviderRequest): OpenAiCompatibleAdapter.ResolvedTimeouts {
+        if (request.timeoutMs < 15_000L) {
+            val clamped = request.timeoutMs.coerceAtLeast(50L)
+            return OpenAiCompatibleAdapter.ResolvedTimeouts(
+                connectMs = minOf(clamped, 8_000L),
+                readMs = clamped,
+                callMs = clamped
+            )
+        }
+        val isFastChat = !request.isBuildMode &&
+            request.thinkingMode == ThinkingMode.NORMAL &&
+            request.powerStop == PowerStop.DEFAULT
+        return if (isFastChat) {
+            OpenAiCompatibleAdapter.ResolvedTimeouts(
+                connectMs = 8_000L,
+                readMs = 15_000L,
+                callMs = minOf(request.timeoutMs, 30_000L).coerceAtLeast(20_000L)
+            )
+        } else {
+            OpenAiCompatibleAdapter.ResolvedTimeouts(
+                connectMs = 10_000L,
+                readMs = 35_000L,
+                callMs = request.timeoutMs.coerceIn(75_000L, 120_000L)
+            )
+        }
+    }
+
     private fun buildClient(timeoutMs: Long): OkHttpClient =
         baseClient.newBuilder()
-            .connectTimeout(15_000L, TimeUnit.MILLISECONDS)
-            .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
+            .connectTimeout(minOf(timeoutMs, 10_000L).coerceAtLeast(50L), TimeUnit.MILLISECONDS)
+            .readTimeout(timeoutMs.coerceAtLeast(50L), TimeUnit.MILLISECONDS)
             .writeTimeout(15_000L, TimeUnit.MILLISECONDS)
+            .callTimeout(timeoutMs.coerceAtLeast(50L), TimeUnit.MILLISECONDS)
+            .build()
+
+    private fun buildClient(timeouts: OpenAiCompatibleAdapter.ResolvedTimeouts): OkHttpClient =
+        baseClient.newBuilder()
+            .connectTimeout(timeouts.connectMs, TimeUnit.MILLISECONDS)
+            .readTimeout(timeouts.readMs, TimeUnit.MILLISECONDS)
+            .writeTimeout(15_000L, TimeUnit.MILLISECONDS)
+            .callTimeout(timeouts.callMs, TimeUnit.MILLISECONDS)
             .build()
 
     override suspend fun testConnection(): ConnectionTestResult = withContext(Dispatchers.IO) {
@@ -190,104 +231,146 @@ class GeminiPlatformAdapter(
             .header("Accept", "text/event-stream")
             .build()
 
-        val call = buildClient(request.timeoutMs).newCall(httpRequest)
+        val timeouts = resolveTimeouts(request)
+        val call = buildClient(timeouts).newCall(httpRequest)
         val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
-            if (cause is CancellationException) {
+            if (cause != null) {
                 call.cancel()
             }
         }
+        val receivedFirstToken = AtomicBoolean(false)
+        val ttftTimedOut = AtomicBoolean(false)
+        val effectiveTtftMs = minOf(ttftWatchdogMs, timeouts.callMs).coerceAtLeast(50L)
 
         try {
-            call.execute().use { response ->
-                if (!response.isSuccessful) {
-                    val errBody = response.body?.string().orEmpty()
-                    throw mapHttpFailure(response.code, response.headers, errBody)
+            coroutineScope {
+                val watchdogJob = launch(Dispatchers.IO) {
+                    delay(effectiveTtftMs)
+                    if (!receivedFirstToken.get()) {
+                        ttftTimedOut.set(true)
+                        call.cancel()
+                    }
                 }
-                val body = response.body ?: throw ProviderException(
-                    httpCode = 500,
-                    isTransient = true,
-                    message = "Google Gemini Platform returned an empty response body."
-                )
-
-                val contentType = response.header("Content-Type").orEmpty().lowercase()
-                val textBuffer = StringBuilder()
-                var promptTokens: Int? = null
-                var completionTokens: Int? = null
-                var returnedModelVersion: String? = null
-
-                if ("text/event-stream" in contentType || "stream" in contentType) {
-                    val source: BufferedSource = body.source()
-                    while (!source.exhausted()) {
-                        val line = source.readUtf8Line() ?: break
-                        val trimmed = line.trim()
-                        if (!trimmed.startsWith("data:")) continue
-                        val dataPayload = trimmed.removePrefix("data:").trim()
-                        if (dataPayload.isEmpty() || dataPayload == "[DONE]") continue
-
-                        val chunkJson = runCatching { JSONObject(dataPayload) }.getOrNull() ?: continue
-                        val parsed = parseGenerateContentChunk(chunkJson)
-                        parsed.promptTokens?.let { promptTokens = it }
-                        parsed.completionTokens?.let { completionTokens = it }
-                        parsed.modelVersion?.let { returnedModelVersion = it }
-                        if (parsed.thoughtText.isNotEmpty()) {
-                            emit(ProviderStreamEvent.ThinkingDelta(parsed.thoughtText))
+                try {
+                    call.execute().use { response ->
+                        if (!response.isSuccessful) {
+                            watchdogJob.cancel()
+                            val errBody = response.body?.string().orEmpty()
+                            throw mapHttpFailure(response.code, response.headers, errBody)
                         }
-                        if (parsed.text.isNotEmpty()) {
-                            textBuffer.append(parsed.text)
-                            emit(ProviderStreamEvent.TextDelta(parsed.text))
+                        val body = response.body ?: run {
+                            watchdogJob.cancel()
+                            throw ProviderException(
+                                httpCode = 500,
+                                isTransient = true,
+                                message = "Google Gemini Platform returned an empty response body."
+                            )
                         }
-                    }
-                } else {
-                    val parsed = parseGenerateContentChunk(JSONObject(body.string()))
-                    promptTokens = parsed.promptTokens
-                    completionTokens = parsed.completionTokens
-                    returnedModelVersion = parsed.modelVersion
-                    if (parsed.thoughtText.isNotEmpty()) {
-                        emit(ProviderStreamEvent.ThinkingDelta(parsed.thoughtText))
-                    }
-                    if (parsed.text.isNotEmpty()) {
-                        textBuffer.append(parsed.text)
-                        emit(ProviderStreamEvent.TextDelta(parsed.text))
-                    }
-                }
 
-                val finalText = textBuffer.toString()
-                if (finalText.isBlank()) {
-                    throw ProviderException(
-                        httpCode = 500,
-                        isTransient = true,
-                        message = "Google Gemini Platform completed without generating text."
-                    )
-                }
+                        val contentType = response.header("Content-Type").orEmpty().lowercase()
+                        val textBuffer = StringBuilder()
+                        var promptTokens: Int? = null
+                        var completionTokens: Int? = null
+                        var returnedModelVersion: String? = null
 
-                emit(
-                    ProviderStreamEvent.Completed(
-                        ProviderCompletionResult(
-                            text = finalText,
-                            promptTokens = promptTokens,
-                            completionTokens = completionTokens,
-                            quotaNote = QUOTA_UNAVAILABLE_MSG,
-                            latencyMs = System.currentTimeMillis() - start,
-                            appliedReasoningConfig = appliedCfg,
-                            serverReturnedModelId = returnedModelVersion ?: modelId,
-                            rawServerModelId = returnedModelVersion
+                        if ("text/event-stream" in contentType || "stream" in contentType) {
+                            val source: BufferedSource = body.source()
+                            while (!source.exhausted()) {
+                                val line = source.readUtf8Line() ?: break
+                                val trimmed = line.trim()
+                                if (!trimmed.startsWith("data:")) continue
+                                val dataPayload = trimmed.removePrefix("data:").trim()
+                                if (dataPayload.isEmpty() || dataPayload == "[DONE]") continue
+
+                                val chunkJson = runCatching { JSONObject(dataPayload) }.getOrNull() ?: continue
+                                val parsed = parseGenerateContentChunk(chunkJson)
+                                parsed.promptTokens?.let { promptTokens = it }
+                                parsed.completionTokens?.let { completionTokens = it }
+                                parsed.modelVersion?.let { returnedModelVersion = it }
+                                if (parsed.thoughtText.isNotEmpty()) {
+                                    if (receivedFirstToken.compareAndSet(false, true)) {
+                                        watchdogJob.cancel()
+                                    }
+                                    emit(ProviderStreamEvent.ThinkingDelta(parsed.thoughtText))
+                                }
+                                if (parsed.text.isNotEmpty()) {
+                                    if (receivedFirstToken.compareAndSet(false, true)) {
+                                        watchdogJob.cancel()
+                                    }
+                                    textBuffer.append(parsed.text)
+                                    emit(ProviderStreamEvent.TextDelta(parsed.text))
+                                }
+                            }
+                        } else {
+                            val parsed = parseGenerateContentChunk(JSONObject(body.string()))
+                            promptTokens = parsed.promptTokens
+                            completionTokens = parsed.completionTokens
+                            returnedModelVersion = parsed.modelVersion
+                            if (parsed.thoughtText.isNotEmpty()) {
+                                if (receivedFirstToken.compareAndSet(false, true)) {
+                                    watchdogJob.cancel()
+                                }
+                                emit(ProviderStreamEvent.ThinkingDelta(parsed.thoughtText))
+                            }
+                            if (parsed.text.isNotEmpty()) {
+                                if (receivedFirstToken.compareAndSet(false, true)) {
+                                    watchdogJob.cancel()
+                                }
+                                textBuffer.append(parsed.text)
+                                emit(ProviderStreamEvent.TextDelta(parsed.text))
+                            }
+                        }
+
+                        watchdogJob.cancel()
+                        val finalText = textBuffer.toString()
+                        if (finalText.isBlank()) {
+                            throw ProviderException(
+                                httpCode = 500,
+                                isTransient = true,
+                                message = "Google Gemini Platform completed without generating text."
+                            )
+                        }
+
+                        emit(
+                            ProviderStreamEvent.Completed(
+                                ProviderCompletionResult(
+                                    text = finalText,
+                                    promptTokens = promptTokens,
+                                    completionTokens = completionTokens,
+                                    quotaNote = QUOTA_UNAVAILABLE_MSG,
+                                    latencyMs = System.currentTimeMillis() - start,
+                                    appliedReasoningConfig = appliedCfg,
+                                    serverReturnedModelId = returnedModelVersion ?: modelId,
+                                    rawServerModelId = returnedModelVersion
+                                )
+                            )
                         )
-                    )
-                )
+                    }
+                } finally {
+                    watchdogJob.cancel()
+                }
             }
         } catch (e: CancellationException) {
             call.cancel()
             throw e
         } catch (e: ProviderException) {
             throw e
-        } catch (e: SocketTimeoutException) {
+        } catch (e: InterruptedIOException) {
             throw ProviderException(
                 httpCode = 504,
                 isTransient = true,
-                message = "Google Gemini Platform timed out after ${request.timeoutMs}ms.",
+                message = "Google Gemini Platform timed out after ${timeouts.callMs}ms.",
                 cause = e
             )
         } catch (e: IOException) {
+            if (ttftTimedOut.get()) {
+                throw ProviderException(
+                    httpCode = 504,
+                    isTransient = true,
+                    message = "Google Gemini Platform stalled before first token (${effectiveTtftMs}ms TTFT watchdog).",
+                    cause = e
+                )
+            }
             throw ProviderException(
                 httpCode = 503,
                 isTransient = true,
@@ -322,7 +405,12 @@ class GeminiPlatformAdapter(
                 .header("content-type", "application/json")
                 .build()
 
-            val call = buildClient(request.timeoutMs).newCall(httpRequest)
+            val call = buildClient(resolveTimeouts(request)).newCall(httpRequest)
+            val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion { cause ->
+                if (cause != null) {
+                    call.cancel()
+                }
+            }
             try {
                 call.execute().use { response ->
                     val bodyStr = response.body?.string().orEmpty()
@@ -353,7 +441,7 @@ class GeminiPlatformAdapter(
                 throw e
             } catch (e: ProviderException) {
                 throw e
-            } catch (e: SocketTimeoutException) {
+            } catch (e: InterruptedIOException) {
                 throw ProviderException(
                     httpCode = 504,
                     isTransient = true,
@@ -367,6 +455,8 @@ class GeminiPlatformAdapter(
                     message = "Network error communicating with Google Gemini Platform.",
                     cause = e
                 )
+            } finally {
+                cancelHandle?.dispose()
             }
         }
 

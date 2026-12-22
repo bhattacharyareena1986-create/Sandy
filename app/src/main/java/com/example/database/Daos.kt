@@ -22,6 +22,9 @@ interface ConversationDao {
     )
     fun searchConversations(query: String): Flow<List<ConversationEntity>>
 
+    @Query("SELECT * FROM conversations ORDER BY updatedAt DESC")
+    suspend fun getAllConversationsOnce(): List<ConversationEntity>
+
     @Query("SELECT * FROM conversations WHERE id = :conversationId LIMIT 1")
     suspend fun getConversationById(conversationId: String): ConversationEntity?
 
@@ -43,6 +46,9 @@ interface ConversationDao {
 
     @Query("SELECT * FROM messages WHERE conversationId = :conversationId ORDER BY timestamp ASC")
     suspend fun getMessagesForConversationOnce(conversationId: String): List<MessageEntity>
+
+    @Query("SELECT * FROM messages ORDER BY timestamp ASC")
+    suspend fun getAllMessagesOnce(): List<MessageEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertMessage(message: MessageEntity)
@@ -138,6 +144,9 @@ interface ProjectVersionDao {
 
     @Query("SELECT * FROM project_versions WHERE conversationId = :conversationId ORDER BY versionNumber DESC")
     suspend fun getVersionsForConversationOnce(conversationId: String): List<ProjectVersionEntity>
+
+    @Query("SELECT * FROM project_versions ORDER BY createdAtEpochMs ASC")
+    suspend fun getAllProjectVersionsOnce(): List<ProjectVersionEntity>
 
     @Query("SELECT COALESCE(MAX(versionNumber), 0) FROM project_versions WHERE conversationId = :conversationId")
     suspend fun getMaxVersionNumber(conversationId: String): Int

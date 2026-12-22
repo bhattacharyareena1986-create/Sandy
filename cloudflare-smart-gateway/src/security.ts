@@ -1,0 +1,132 @@
+/**
+ * Security, constant-time bearer auth, redaction, CORS, and $0.00 Free-Only enforcement.
+ */
+
+export const MAX_ALLOWED_OUTPUT_TOKENS = 16_384;
+export const DEFAULT_OUTPUT_TOKENS = 4_096;
+
+export interface FreeGuardResult {
+  allowed: boolean;
+  reason?: string;
+}
+
+/**
+ * Constant-time UTF-8 string comparison to prevent timing attacks on client tokens.
+ */
+export function constantTimeEqual(a: string, b: string): boolean {
+  const encoder = new TextEncoder();
+  const bufA = encoder.encode(a);
+  const bufB = encoder.encode(b);
+  const maxLen = Math.max(bufA.length, bufB.length);
+  let diff = bufA.length ^ bufB.length;
+  for (let i = 0; i < maxLen; i++) {
+    diff |= (bufA[i] ?? 0) ^ (bufB[i] ?? 0);
+  }
+  return diff === 0;
+}
+
+/**
+ * Verifies Authorization: Bearer <GATEWAY_CLIENT_TOKEN> strictly.
+ */
+export function verifyBearerToken(
+  authHeader: string | null,
+  expectedToken: string | undefined
+): boolean {
+  const cleanExpected = expectedToken?.trim() ?? "";
+  if (!cleanExpected || !authHeader) return false;
+  const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
+  if (!match) return false;
+  const presented = match[1].trim();
+  if (!presented) return false;
+  return constantTimeEqual(presented, cleanExpected);
+}
+
+/**
+ * Enforces the server-side $0.00 Free-Only spending invariant.
+ * Rejects any OpenRouter model slug that does not end with `:free` (or equal `openrouter/free`).
+ */
+export function validateFreeOnlyModel(
+  providerId: string,
+  modelId: string
+): FreeGuardResult {
+  const cleanProvider = providerId.trim().toLowerCase();
+  const cleanModel = modelId.trim();
+  if (!cleanModel) {
+    return { allowed: false, reason: "Model ID must not be empty." };
+  }
+  if (cleanProvider === "openrouter") {
+    if (!cleanModel.endsWith(":free") && cleanModel !== "openrouter/free") {
+      return {
+        allowed: false,
+        reason: `Rejected paid/non-free OpenRouter model '${cleanModel}'. Slug must end with ':free'.`
+      };
+    }
+  }
+  if (
+    cleanProvider === "openai" ||
+    cleanProvider === "anthropic" ||
+    cleanProvider === "openai_direct" ||
+    cleanProvider === "anthropic_direct"
+  ) {
+    return {
+      allowed: false,
+      reason: `Provider '${providerId}' is paid-only and blocked by the $0.00 Free-Only server guard.`
+    };
+  }
+  return { allowed: true };
+}
+
+/**
+ * Clamps max_tokens safely within free-tier Worker/upstream ceilings.
+ */
+export function clampMaxTokens(raw: unknown): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) {
+    return DEFAULT_OUTPUT_TOKENS;
+  }
+  return Math.max(1, Math.min(Math.floor(raw), MAX_ALLOWED_OUTPUT_TOKENS));
+}
+
+/**
+ * Strips any secret keys, bearer tokens, or sensitive header fragments before returning errors.
+ */
+export function redactSecrets(message: string, secrets: string[]): string {
+  let out = message || "Upstream request failed.";
+  out = out.replace(/Bearer\s+[A-Za-z0-9._\-]+/gi, "Bearer [REDACTED]");
+  out = out.replace(/x-goog-api-key['":\s=]+[A-Za-z0-9._\-]+/gi, "x-goog-api-key: [REDACTED]");
+  out = out.replace(/\b(gsk_|sk-or-|sk-|nvapi-|csk-|AIza)[A-Za-z0-9._\-]{6,}\b/g, "[REDACTED_KEY]");
+  for (const rawSecret of secrets) {
+    const secret = rawSecret.trim();
+    if (secret.length >= 6 && out.includes(secret)) {
+      out = out.split(secret).join("[REDACTED]");
+    }
+  }
+  return out.slice(0, 500);
+}
+
+/**
+ * Standard CORS headers for optional web/PWA testing against the gateway.
+ */
+export function buildCorsHeaders(): Record<string, string> {
+  return {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Authorization, Content-Type, X-Requested-With",
+    "Access-Control-Expose-Headers":
+      "X-Gateway-Provider, X-Gateway-Model, X-Gateway-Fallback-Count, X-Gateway-Cache-Status, X-Gateway-Latency-Ms"
+  };
+}
+
+export function jsonResponse(
+  body: unknown,
+  status = 200,
+  extraHeaders: Record<string, string> = {}
+): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      ...buildCorsHeaders(),
+      ...extraHeaders
+    }
+  });
+}

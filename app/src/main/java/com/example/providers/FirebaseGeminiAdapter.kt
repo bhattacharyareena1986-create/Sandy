@@ -1,9 +1,11 @@
 package com.example.providers
 
+import android.content.Context
 import android.util.Log
 import com.example.models.HostingProvider
 import com.example.thinking.NativeThinkingAdapter
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.Content
@@ -27,13 +29,20 @@ private const val TAG = "FirebaseGeminiAdapter"
  * Native Firebase AI Logic adapter for Google Gemini free-tier models.
  * Secured via Firebase App Check (no API key embedded in APK).
  */
-class FirebaseGeminiAdapter : AIProviderAdapter {
+class FirebaseGeminiAdapter(
+    private val appContext: Context? = null
+) : AIProviderAdapter {
 
     override val hostingProvider: HostingProvider = HostingProvider.FIREBASE_AI_LOGIC
 
     private val modelCache = ConcurrentHashMap<String, GenerativeModel>()
 
-    override fun isConfigured(): Boolean = true
+    override fun isConfigured(): Boolean = runCatching {
+        val ctx = appContext?.applicationContext ?: appContext ?: return@runCatching false
+        val app = FirebaseApp.getApps(ctx).firstOrNull() ?: return@runCatching false
+        val options = app.options
+        options.apiKey.isNotBlank() && options.applicationId.isNotBlank()
+    }.getOrDefault(false)
 
     private fun defaultThinkingLevelFor(modelId: String): ThinkingLevel = when {
         modelId.contains("gemma", ignoreCase = true) -> ThinkingLevel.MINIMAL

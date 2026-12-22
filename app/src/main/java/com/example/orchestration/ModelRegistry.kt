@@ -105,6 +105,68 @@ class ModelRegistry {
         models[model.internalId] = model
     }
 
+    data class RemoteGatewayModel(
+        val id: String,
+        val provider: String,
+        val modelId: String,
+        val displayName: String,
+        val isFree: Boolean = true,
+        val contextWindow: Int = 131_072,
+        val supportsVision: Boolean = false,
+        val supportsJson: Boolean = false
+    )
+
+    data class GatewayModelSyncResult(
+        val updatedCount: Int,
+        val rejectedPaidCount: Int,
+        val syncedProviderKeys: Set<String>
+    )
+
+    fun syncFromRemoteGateway(entries: List<RemoteGatewayModel>): GatewayModelSyncResult {
+        var updated = 0
+        var rejectedPaid = 0
+        val syncedProviders = linkedSetOf<String>()
+
+        for (entry in entries) {
+            if (!entry.isFree ||
+                (entry.provider.equals("openrouter", ignoreCase = true) &&
+                    !entry.modelId.endsWith(":free") &&
+                    entry.modelId != "openrouter/free")
+            ) {
+                rejectedPaid++
+                continue
+            }
+            val hosting = when (entry.provider.lowercase()) {
+                "groq" -> HostingProvider.GROQ
+                "gemini", "google" -> HostingProvider.FIREBASE_AI_LOGIC
+                "cerebras" -> HostingProvider.CEREBRAS
+                "openrouter" -> HostingProvider.OPENROUTER_FREE
+                "mistral" -> HostingProvider.MISTRAL_DIRECT
+                "nvidia", "nvidia_nim" -> HostingProvider.NVIDIA_NIM
+                else -> continue
+            }
+            syncedProviders.add(entry.provider.lowercase())
+            val existing = models.values.firstOrNull {
+                it.hostingProvider == hosting && it.officialModelId.equals(entry.modelId, ignoreCase = true)
+            }
+            if (existing != null) {
+                if (existing.freeTierEligibility != FreeTierEligibility.PAID_ONLY) {
+                    models[existing.internalId] = existing.copy(
+                        availabilityStatus = ModelAvailabilityStatus.FREE_API_AVAILABLE,
+                        isRetired = false,
+                        contextWindow = maxOf(existing.contextWindow, entry.contextWindow)
+                    )
+                    updated++
+                }
+            }
+        }
+        return GatewayModelSyncResult(
+            updatedCount = updated,
+            rejectedPaidCount = rejectedPaid,
+            syncedProviderKeys = syncedProviders
+        )
+    }
+
     companion object {
         private const val VERIFIED_TS = "2026-12-16T00:00:00Z"
 

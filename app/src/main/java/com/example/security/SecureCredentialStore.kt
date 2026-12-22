@@ -146,11 +146,14 @@ class SecureCredentialStore(
         return buildConfigFallbackKey(provider)
     }
 
-    private fun buildConfigFallbackKey(provider: HostingProvider): String? {
+    internal fun buildConfigFallbackKey(provider: HostingProvider): String? {
         val candidate = when (provider) {
             HostingProvider.OPENROUTER_FREE -> BuildConfig.OPENROUTER_API_KEY
             HostingProvider.NVIDIA_NIM -> BuildConfig.NVIDIA_API_KEY
             HostingProvider.GROQ -> BuildConfig.GROQ_API_KEY
+            HostingProvider.MISTRAL_DIRECT -> BuildConfig.MISTRAL_API_KEY
+            HostingProvider.CEREBRAS -> BuildConfig.CEREBRAS_API_KEY
+            HostingProvider.GEMINI_PLATFORM_DIRECT -> BuildConfig.GEMINI_API_KEY
             else -> ""
         }.trim()
         return candidate.takeIf {
@@ -176,6 +179,15 @@ class SecureCredentialStore(
                 val ok = trimmed.startsWith("gsk_")
                 ok to if (ok) "" else "Wrong key format detected — expected gsk_..."
             }
+            HostingProvider.MISTRAL_DIRECT -> {
+                val ok = trimmed.startsWith("sk-") ||
+                    (trimmed.length >= 12 && trimmed.all { it.isLetterOrDigit() || it == '-' || it == '_' })
+                ok to if (ok) "" else "Wrong key format detected — expected a valid Mistral API key."
+            }
+            HostingProvider.CEREBRAS -> {
+                val ok = trimmed.startsWith("csk-")
+                ok to if (ok) "" else "Wrong key format detected — expected csk-..."
+            }
             HostingProvider.FIREBASE_AI_LOGIC -> {
                 val ok = trimmed.startsWith("AIza") || trimmed.length > 10
                 ok to if (ok) "" else "Wrong key format detected — expected AIza..."
@@ -196,8 +208,68 @@ class SecureCredentialStore(
         editor.remove(PAID_GEMINI_KEY)
         editor.remove(GITHUB_TOKEN_KEY)
         editor.remove(GOOGLE_DRIVE_TOKEN_KEY)
+        editor.remove(GATEWAY_CLIENT_TOKEN_KEY)
         editor.apply()
     }
+
+    fun saveGatewayClientToken(rawToken: String) {
+        val trimmed = rawToken.trim()
+        if (trimmed.isEmpty()) {
+            clearGatewayClientToken()
+            return
+        }
+        prefs.edit().putString(GATEWAY_CLIENT_TOKEN_KEY, cipher.encrypt(trimmed)).apply()
+    }
+
+    fun getGatewayClientToken(): String? {
+        val stored = prefs.getString(GATEWAY_CLIENT_TOKEN_KEY, null) ?: return null
+        return cipher.decrypt(stored)?.takeIf { it.isNotBlank() }
+    }
+
+    fun hasGatewayClientToken(): Boolean = !getGatewayClientToken().isNullOrBlank()
+
+    fun clearGatewayClientToken() {
+        prefs.edit().remove(GATEWAY_CLIENT_TOKEN_KEY).apply()
+    }
+
+    fun saveCloudflareAccountId(accountId: String) {
+        val trimmed = accountId.trim()
+        if (trimmed.isEmpty()) prefs.edit().remove(CF_ACCOUNT_ID_KEY).apply()
+        else prefs.edit().putString(CF_ACCOUNT_ID_KEY, cipher.encrypt(trimmed)).apply()
+    }
+
+    fun getCloudflareAccountId(): String? =
+        prefs.getString(CF_ACCOUNT_ID_KEY, null)?.let { cipher.decrypt(it) }?.takeIf { it.isNotBlank() }
+
+    fun saveCloudflareAiToken(token: String) {
+        val trimmed = token.trim()
+        if (trimmed.isEmpty()) prefs.edit().remove(CF_AI_TOKEN_KEY).apply()
+        else prefs.edit().putString(CF_AI_TOKEN_KEY, cipher.encrypt(trimmed)).apply()
+    }
+
+    fun getCloudflareAiToken(): String? =
+        prefs.getString(CF_AI_TOKEN_KEY, null)?.let { cipher.decrypt(it) }?.takeIf { it.isNotBlank() }
+
+    fun saveByokVideoEndpoint(endpoint: String) {
+        val trimmed = endpoint.trim().trimEnd('/')
+        if (trimmed.isEmpty()) prefs.edit().remove(BYOK_VIDEO_ENDPOINT_KEY).apply()
+        else prefs.edit().putString(BYOK_VIDEO_ENDPOINT_KEY, cipher.encrypt(trimmed)).apply()
+    }
+
+    fun getByokVideoEndpoint(): String? =
+        prefs.getString(BYOK_VIDEO_ENDPOINT_KEY, null)?.let { cipher.decrypt(it) }?.takeIf { it.isNotBlank() }
+
+    fun saveByokVideoKey(rawKey: String) {
+        val trimmed = rawKey.trim()
+        if (trimmed.isEmpty()) prefs.edit().remove(BYOK_VIDEO_API_KEY).apply()
+        else prefs.edit().putString(BYOK_VIDEO_API_KEY, cipher.encrypt(trimmed)).apply()
+    }
+
+    fun getByokVideoKey(): String? =
+        prefs.getString(BYOK_VIDEO_API_KEY, null)?.let { cipher.decrypt(it) }?.takeIf { it.isNotBlank() }
+
+    fun hasByokVideoConfig(): Boolean =
+        !getByokVideoKey().isNullOrBlank() && !getByokVideoEndpoint().isNullOrBlank()
 
     fun savePaidGeminiKey(rawKey: String) {
         val trimmed = rawKey.trim()
@@ -277,6 +349,11 @@ class SecureCredentialStore(
         private const val PAID_GEMINI_KEY = "enc_paid_gemini_billing_key"
         private const val GITHUB_TOKEN_KEY = "enc_github_pat_token"
         private const val GOOGLE_DRIVE_TOKEN_KEY = "enc_google_drive_oauth_token"
+        private const val GATEWAY_CLIENT_TOKEN_KEY = "enc_cloudflare_gateway_client_token"
+        private const val CF_ACCOUNT_ID_KEY = "enc_cloudflare_account_id"
+        private const val CF_AI_TOKEN_KEY = "enc_cloudflare_ai_api_token"
+        private const val BYOK_VIDEO_ENDPOINT_KEY = "enc_byok_video_endpoint"
+        private const val BYOK_VIDEO_API_KEY = "enc_byok_video_api_key"
     }
 }
 

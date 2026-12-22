@@ -1,0 +1,25 @@
+name = "super-mixed-smart-gateway"
+main = "src/index.ts"
+compatibility_date = "2025-05-01"
+workers_dev = true
+
+# Cloudflare Workers AI binding ($0.00 Free Tier — 10,000 daily Neurons)
+[ai]
+binding = "AI"
+
+# Optional Cloudflare AI Gateway integration (set via dashboard vars or uncomment below).
+# When BOTH CF_ACCOUNT_ID and CF_GATEWAY_ID are set, supported providers route through:
+# https://gateway.ai.cloudflare.com/v1/{CF_ACCOUNT_ID}/{CF_GATEWAY_ID}/{provider}/...
+#
+# [vars]
+# CF_ACCOUNT_ID = ""
+# CF_GATEWAY_ID = ""
+#
+# NEVER commit secrets here! Configure them via `npx wrangler secret put <NAME>`:
+#   GATEWAY_CLIENT_TOKEN
+#   GROQ_API_KEYS          (comma-separated backup keys allowed)
+#   GEMINI_API_KEYS
+#   OPENROUTER_API_KEYS
+#   MISTRAL_API_KEYS
+#   CEREBRAS_API_KEYS
+#   NVIDIA_NIM_API_KEYS

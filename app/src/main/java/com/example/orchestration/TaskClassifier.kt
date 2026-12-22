@@ -62,20 +62,52 @@ object TaskClassifier {
         "deeply", "multi-step", "strategy", "complex"
     )
 
-    private val CASUAL_GREETINGS = setOf(
-        "hi", "hello", "hey", "hola", "namaste", "thanks", "thank you", "thx", "good morning",
-        "good afternoon", "good evening", "how are you", "who are you", "what's up", "whats up",
-        "sup", "yo", "kemon acho", "kemono acho", "bhalo achi", "dhonnobad", "hi there", "hello there"
+    private val CREATIVE_NON_FAST_WORDS = listOf(
+        "কবিতা", "গল্প", "উপন্যাস", "রচনা", "নাটক", "গান", "ছড়া",
+        "कविता", "कहानी", "निबंध", "shayari"
     )
+    private val NON_CONVERSATIONAL_VERB_TARGET_REGEX = Regex(
+        "\\b(build|create|make|generate|design|scaffold|code|write|debug|refactor|implement|prove|derive|solve|analyze|analyse|compare|calculate|compute|architect|optimize)\\b.{0,40}\\b(app|web\\s*app|website|webpage|page|game|html|html5|canvas|3d|2d|ui|widget|dashboard|calculator|todo|arcade|shooter|puzzle|clone|tool|project|screen|layout|component|code|function|class|script|algorithm|theorem|proof|equation|integral|derivative|story|poem|essay|architecture|system|api|sql|query)\\b",
+        RegexOption.IGNORE_CASE
+    )
+    private val FAST_CHAT_SELF_INTRO_OR_SOCIAL_PREFIXES = listOf(
+        "my name is", "i am ", "i'm ", "call me ", "amar nam", "amar naam",
+        "tomake amar", "amar tomake", "amar khub bhalo", "তোমাকে আমার",
+        "আমার নাম", "আমি ", "আমার ", "mera naam", "mera nam", "main ", "मैं ", "मेरा नाम",
+        "nice to meet", "glad to meet", "pleased to meet", "good to meet",
+        "who made you", "who created you", "who built you", "what can you do",
+        "what is your name", "whats your name", "what's your name",
+        "tell me about yourself", "tell me a joke", "how are you",
+        "what is the capital of", "what's the capital of", "whats the capital of"
+    )
+
+    private val CASUAL_GREETINGS = setOf(
+        "hi", "hello", "hey", "hola", "namaste", "namaskar", "nomoshkar", "salam",
+        "assalamualaikum", "thanks", "thank you", "thx", "good morning", "good afternoon",
+        "good evening", "good night", "how are you", "how are you doing", "who are you",
+        "what's up", "whats up", "sup", "yo", "ok", "okay", "cool", "great", "awesome",
+        "nice", "kemon acho", "kemono acho", "bhalo achi", "dhonnobad", "hi there",
+        "hello there", "hey there", "bhalo legeche", "khub bhalo"
+    )
+
+    private fun containsAnyKeyword(textLower: String, keywords: List<String>): Boolean =
+        keywords.any { kw ->
+            val hasNonAscii = kw.any { it.code > 127 }
+            if (hasNonAscii || ' ' in kw) {
+                kw in textLower
+            } else {
+                Regex("\\b${Regex.escape(kw)}\\b").containsMatchIn(textLower)
+            }
+        }
 
     fun isTrivialCasualGreeting(prompt: String): Boolean {
         val clean = prompt.trim().lowercase().replace(Regex("[!?,.]"), "")
         if (clean in CASUAL_GREETINGS) return true
         val words = clean.split(Regex("\\s+")).filter { it.isNotBlank() }
         if (words.size <= 4) {
-            val hasCodeOrTech = APP_BUILDER_KEYWORDS.any { it in clean } ||
-                DEBUG_KEYWORDS.any { it in clean } ||
-                PROGRAMMING_KEYWORDS.any { it in clean } ||
+            val hasCodeOrTech = containsAnyKeyword(clean, APP_BUILDER_KEYWORDS) ||
+                containsAnyKeyword(clean, DEBUG_KEYWORDS) ||
+                containsAnyKeyword(clean, PROGRAMMING_KEYWORDS) ||
                 MATH_EXPRESSION_REGEX.containsMatchIn(clean) ||
                 CODE_BLOCK_OR_SYNTAX_REGEX.containsMatchIn(clean)
             if (!hasCodeOrTech && words.any { it in CASUAL_GREETINGS || it in listOf("hi", "hello", "hey", "thanks", "help", "greet", "test") }) {
@@ -83,6 +115,36 @@ object TaskClassifier {
             }
         }
         return false
+    }
+
+    fun isConversationalFastChat(prompt: String): Boolean {
+        val trimmed = prompt.trim()
+        if (trimmed.isEmpty()) return true
+        if (isTrivialCasualGreeting(trimmed)) return true
+
+        val lower = trimmed.lowercase()
+        val hasTechnicalOrDeepSignal = containsAnyKeyword(lower, APP_BUILDER_KEYWORDS) ||
+            containsAnyKeyword(lower, DEBUG_KEYWORDS) ||
+            containsAnyKeyword(lower, PROGRAMMING_KEYWORDS) ||
+            MATH_EXPRESSION_REGEX.containsMatchIn(trimmed) ||
+            CODE_BLOCK_OR_SYNTAX_REGEX.containsMatchIn(trimmed) ||
+            containsAnyKeyword(lower, LOGIC_KEYWORDS) ||
+            containsAnyKeyword(lower, SCIENCE_KEYWORDS) ||
+            containsAnyKeyword(lower, RESEARCH_KEYWORDS) ||
+            containsAnyKeyword(lower, DEEP_REASONING_KEYWORDS) ||
+            containsAnyKeyword(lower, CREATIVE_KEYWORDS) ||
+            containsAnyKeyword(lower, CREATIVE_NON_FAST_WORDS) ||
+            containsAnyKeyword(lower, TRANSLATION_KEYWORDS) ||
+            NON_CONVERSATIONAL_VERB_TARGET_REGEX.containsMatchIn(trimmed)
+        if (hasTechnicalOrDeepSignal) return false
+
+        val clean = lower.replace(Regex("[!?,.]"), " ").trim()
+        if (FAST_CHAT_SELF_INTRO_OR_SOCIAL_PREFIXES.any { clean.startsWith(it) || clean.contains(it) }) {
+            return true
+        }
+
+        val words = clean.split(Regex("\\s+")).filter { it.isNotBlank() }
+        return words.size <= 25
     }
 
     fun classify(prompt: String, hasImageAttachment: Boolean = false): ClassificationResult {
@@ -112,27 +174,31 @@ object TaskClassifier {
 
         val hasBengaliScript = BENGALI_SCRIPT_REGEX.containsMatchIn(trimmed)
         val hasDevanagari = DEVANAGARI_SCRIPT_REGEX.containsMatchIn(trimmed)
-        val hasBanglish = BANGLISH_KEYWORDS.any { it in lower }
+        val hasBanglish = containsAnyKeyword(lower, BANGLISH_KEYWORDS)
 
         val category = when {
-            TRANSLATION_KEYWORDS.any { it in lower } -> TaskCategory.TRANSLATION
+            containsAnyKeyword(lower, TRANSLATION_KEYWORDS) -> TaskCategory.TRANSLATION
             hasBengaliScript || hasBanglish || hasDevanagari -> TaskCategory.BENGALI_MULTILINGUAL
-            APP_BUILDER_KEYWORDS.any { it in lower } -> TaskCategory.APP_BUILDER
-            DEBUG_KEYWORDS.any { it in lower } -> TaskCategory.CODE_DEBUGGING
+            containsAnyKeyword(lower, APP_BUILDER_KEYWORDS) -> TaskCategory.APP_BUILDER
+            containsAnyKeyword(lower, DEBUG_KEYWORDS) -> TaskCategory.CODE_DEBUGGING
             CODE_BLOCK_OR_SYNTAX_REGEX.containsMatchIn(trimmed) ||
-                PROGRAMMING_KEYWORDS.any { it in lower } -> TaskCategory.PROGRAMMING
+                containsAnyKeyword(lower, PROGRAMMING_KEYWORDS) -> TaskCategory.PROGRAMMING
             MATH_EXPRESSION_REGEX.containsMatchIn(trimmed) -> TaskCategory.MATHEMATICS
-            LOGIC_KEYWORDS.any { it in lower } -> TaskCategory.LOGICAL_ANALYSIS
-            SCIENCE_KEYWORDS.any { it in lower } -> TaskCategory.SCIENCE
-            SUMMARY_KEYWORDS.any { it in lower } -> TaskCategory.SUMMARISATION
-            CREATIVE_KEYWORDS.any { it in lower } -> TaskCategory.CREATIVE_WRITING
-            RESEARCH_KEYWORDS.any { it in lower } -> TaskCategory.RESEARCH
-            DEEP_REASONING_KEYWORDS.any { it in lower } -> TaskCategory.DEEP_REASONING
+            containsAnyKeyword(lower, LOGIC_KEYWORDS) -> TaskCategory.LOGICAL_ANALYSIS
+            containsAnyKeyword(lower, SCIENCE_KEYWORDS) -> TaskCategory.SCIENCE
+            containsAnyKeyword(lower, SUMMARY_KEYWORDS) -> TaskCategory.SUMMARISATION
+            containsAnyKeyword(lower, CREATIVE_KEYWORDS) || containsAnyKeyword(lower, CREATIVE_NON_FAST_WORDS) -> TaskCategory.CREATIVE_WRITING
+            containsAnyKeyword(lower, RESEARCH_KEYWORDS) -> TaskCategory.RESEARCH
+            containsAnyKeyword(lower, DEEP_REASONING_KEYWORDS) -> TaskCategory.DEEP_REASONING
             else -> TaskCategory.GENERAL_CHAT
         }
 
+        val isFastConversational = isConversationalFastChat(trimmed) &&
+            (category == TaskCategory.GENERAL_CHAT || category == TaskCategory.BENGALI_MULTILINGUAL)
+
         val wordCount = trimmed.split(Regex("\\s+")).count { it.isNotBlank() }
         val complexity = when {
+            isFastConversational -> TaskComplexity.SIMPLE
             category in setOf(
                 TaskCategory.APP_BUILDER,
                 TaskCategory.DEEP_REASONING,
@@ -151,7 +217,12 @@ object TaskClassifier {
             complexity = complexity,
             requiresVision = false,
             detectedLanguageHint = detectLanguageHint(trimmed),
-            confidenceReason = "Classified as ${category.displayName} (${complexity.name.lowercase()})"
+            confidenceReason = if (isFastConversational) {
+                "Conversational fast-chat query (${category.displayName})"
+            } else {
+                "Classified as ${category.displayName} (${complexity.name.lowercase()})"
+            },
+            isCasualGreeting = isFastConversational
         )
     }
 

@@ -32,6 +32,9 @@
 -keepclassmembers class com.example.ui.components.PreviewJsErrorBridge {
     @android.webkit.JavascriptInterface public <methods>;
 }
+-keepclassmembers class com.example.ui.components.PreviewErrorBridge {
+    @android.webkit.JavascriptInterface public <methods>;
+}
 -keepclassmembers class com.example.audit.** {
     @android.webkit.JavascriptInterface public <methods>;
 }
@@ -44,6 +47,12 @@
     @com.google.firebase.firestore.IgnoreExtraProperties <fields>;
 }
 -keep class com.google.firebase.** { *; }
+-keep class com.google.firebase.auth.** { *; }
+-keep class androidx.credentials.** { *; }
+-keep class com.google.android.libraries.identity.googleid.** { *; }
+-keep class com.example.security.** { *; }
+-keep class com.example.repositories.WorkspaceBackupSummary { *; }
+-keep class com.example.repositories.ParsedWorkspaceBackup { *; }
 -dontwarn com.google.firebase.**
 -dontwarn androidx.credentials.**
 -dontwarn com.google.android.libraries.identity.googleid.**

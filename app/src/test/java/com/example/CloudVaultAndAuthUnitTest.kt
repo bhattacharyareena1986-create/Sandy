@@ -80,7 +80,7 @@ class CloudVaultAndAuthUnitTest {
         val msg = CloudMessageDoc()
         val version = CloudProjectVersionDoc()
 
-        assertEquals("DARK", profile.themeMode)
+        assertEquals("LIGHT", profile.themeMode)
         assertEquals("CRITICAL", profile.defaultThinkingMode)
         assertEquals(0L, conv.messageCount)
         assertFalse(msg.errorFlag)

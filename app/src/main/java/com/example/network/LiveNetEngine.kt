@@ -14,8 +14,11 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.URLEncoder
+import java.net.UnknownServiceException
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -285,7 +288,7 @@ class LiveNetEngine(
         }
     }
 
-    private suspend fun readDirectUrl(url: String, budgetChars: Int): LiveNetSource? {
+    internal suspend fun readDirectUrl(url: String, budgetChars: Int): LiveNetSource? {
         val parsed = url.toHttpUrlOrNull() ?: return null
         val req = Request.Builder()
             .url(parsed)
@@ -299,7 +302,11 @@ class LiveNetEngine(
                 if (!resp.isSuccessful) {
                     throw IOException("HTTP ${resp.code}")
                 }
-                val rawBody = resp.body?.string().orEmpty()
+                val contentType = resp.header("Content-Type")?.lowercase()?.trim().orEmpty()
+                if (!isSupportedTextContentType(contentType)) {
+                    return@executeCancellable null
+                }
+                val rawBody = readBoundedBodyUtf8(resp, MAX_DIRECT_URL_BYTES)
                 val latency = (nowMsProvider() - start).coerceAtLeast(0L)
                 val (title, readable) = extractReadableTextFromHtml(rawBody, fallbackTitle = parsed.host)
                 val snippet = readable.take(budgetChars.coerceAtLeast(400))
@@ -465,7 +472,35 @@ class LiveNetEngine(
         const val MAX_SOURCES = 5
         const val MAX_CACHE_ENTRIES = 24
         const val CACHE_TTL_MS = 5L * 60L * 1000L
+        const val MAX_DIRECT_URL_BYTES = 512 * 1024
         private const val USER_AGENT = "SuperMixedMultiModel/1.0 (Android; $0.00 LiveNet)"
+
+        internal fun isSupportedTextContentType(rawHeader: String): Boolean {
+            if (rawHeader.isBlank()) return true
+            val mediaType = rawHeader.substringBefore(';').trim().lowercase()
+            return mediaType.startsWith("text/") ||
+                mediaType == "application/json" ||
+                mediaType == "application/xhtml+xml"
+        }
+
+        internal fun readBoundedBodyUtf8(resp: Response, maxBytes: Int): String {
+            val body = resp.body ?: return ""
+            val safeLimit = maxBytes.coerceAtLeast(1)
+            val buffer = ByteArray(8 * 1024)
+            val out = ByteArrayOutputStream(minOf(safeLimit, 64 * 1024))
+            body.byteStream().use { input ->
+                var totalRead = 0
+                while (totalRead < safeLimit) {
+                    val remaining = safeLimit - totalRead
+                    val toRead = minOf(buffer.size, remaining)
+                    val read = input.read(buffer, 0, toRead)
+                    if (read <= 0) break
+                    out.write(buffer, 0, read)
+                    totalRead += read
+                }
+            }
+            return String(out.toByteArray(), StandardCharsets.UTF_8)
+        }
 
         private val URL_REGEX = Regex("""https?://[^\s<>"']+""", RegexOption.IGNORE_CASE)
         private val TITLE_REGEX = Regex("""<title[^>]*>(.*?)</title>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
@@ -574,6 +609,8 @@ class LiveNetEngine(
         private fun formatShortError(err: Throwable): String {
             val msg = err.message.orEmpty()
             return when {
+                err is UnknownServiceException || "cleartext" in msg.lowercase() ->
+                    "Cleartext HTTP blocked (use https://)"
                 "403" in msg -> "HTTP 403 blocked"
                 "429" in msg -> "HTTP 429 rate-limited"
                 msg.isNotBlank() -> msg.take(60)
