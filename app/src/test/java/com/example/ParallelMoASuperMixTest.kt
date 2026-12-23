@@ -13,6 +13,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToKey
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.room.Room
@@ -433,8 +434,11 @@ class ParallelMoASuperMixTest {
         composeRule.onNodeWithTag("super_mixed_active_fused_card").assertIsDisplayed()
         composeRule.onNodeWithText("SUPER MIXED MULTI MODEL — Active Fused Models (", substring = true).assertIsDisplayed()
         composeRule.onNodeWithTag("refresh_active_free_models_button").assertIsDisplayed()
-        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasText("1. AI Provider Connections ($0.00 Free-Only)"))
-        composeRule.onNodeWithText("1. AI Provider Connections ($0.00 Free-Only)").assertIsDisplayed()
+        composeRule.onNodeWithTag("settings_list").performScrollToKey("section_providers_compact")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("AI Providers & API Keys (", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithTag("smart_paste_any_key_card").assertIsDisplayed()
+        composeRule.onNodeWithText("1. AI Provider Connections ($0.00 Free-Only)").assertDoesNotExist()
         composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("refresh_active_free_models_button"))
 
         composeRule.onNodeWithTag("refresh_active_free_models_button").performClick()

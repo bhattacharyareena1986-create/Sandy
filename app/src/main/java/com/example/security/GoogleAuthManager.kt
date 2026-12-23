@@ -71,6 +71,13 @@ class GoogleAuthManager(
     }
 
     /**
+     * Fetches a fresh Firebase ID Token (RS256 JWT) for dual-auth Cloudflare Smart Gateway requests.
+     */
+    suspend fun getFreshFirebaseIdToken(forceRefresh: Boolean = false): String? {
+        return coordinator.getFreshFirebaseIdToken(forceRefresh)
+    }
+
+    /**
      * Safe sign-out clearing Credential Manager state and Firebase Auth without deleting local Room DB data.
      */
     suspend fun signOut(activityContext: Context = appContext) {

@@ -1234,8 +1234,22 @@ class EnsembleCoordinator(
         adapterConfigured: Boolean,
         promptText: String
     ): Pair<Boolean, String?> {
-        if (!model.hostingProvider.isCommercialProvider) {
-            return when (val decision = FreeTierGuard.validate(model, adapterConfigured)) {
+        if (!model.hostingProvider.isCommercialProvider ||
+            (model.hostingProvider == HostingProvider.GEMINI_PLATFORM_DIRECT &&
+                model.inputPricePer1M == 0.0 &&
+                model.outputPricePer1M == 0.0)
+        ) {
+            val allowGeminiDirect = model.hostingProvider == HostingProvider.GEMINI_PLATFORM_DIRECT &&
+                adapterConfigured &&
+                model.inputPricePer1M == 0.0 &&
+                model.outputPricePer1M == 0.0
+            return when (
+                val decision = FreeTierGuard.validate(
+                    model,
+                    adapterConfigured,
+                    allowDirectGeminiFallback = allowGeminiDirect
+                )
+            ) {
                 is GuardDecision.Allowed -> true to null
                 is GuardDecision.Rejected -> false to decision.reason
             }

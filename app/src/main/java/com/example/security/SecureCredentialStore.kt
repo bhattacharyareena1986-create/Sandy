@@ -136,15 +136,42 @@ class SecureCredentialStore(
             return
         }
         val encrypted = cipher.encrypt(trimmed)
-        prefs.edit().putString(keyPref(provider), encrypted).apply()
+        val editor = prefs.edit().putString(keyPref(provider), encrypted)
+        if (provider == HostingProvider.FIREBASE_AI_LOGIC || provider == HostingProvider.GEMINI_PLATFORM_DIRECT) {
+            editor.putString(keyPref(HostingProvider.FIREBASE_AI_LOGIC), encrypted)
+            editor.putString(keyPref(HostingProvider.GEMINI_PLATFORM_DIRECT), encrypted)
+            editor.putString(PAID_GEMINI_KEY, encrypted)
+        }
+        editor.apply()
     }
 
     fun getApiKey(provider: HostingProvider): String? {
         val stored = prefs.getString(keyPref(provider), null)
         val decrypted = stored?.let { cipher.decrypt(it) }?.takeIf { it.isNotBlank() }
         if (decrypted != null) return decrypted
+        if (provider == HostingProvider.FIREBASE_AI_LOGIC || provider == HostingProvider.GEMINI_PLATFORM_DIRECT) {
+            val paid = prefs.getString(PAID_GEMINI_KEY, null)
+                ?.let { cipher.decrypt(it) }
+                ?.takeIf { it.isNotBlank() }
+            if (paid != null) return paid
+            val direct = prefs.getString(keyPref(HostingProvider.GEMINI_PLATFORM_DIRECT), null)
+                ?.let { cipher.decrypt(it) }
+                ?.takeIf { it.isNotBlank() }
+            if (direct != null) return direct
+            val fb = prefs.getString(keyPref(HostingProvider.FIREBASE_AI_LOGIC), null)
+                ?.let { cipher.decrypt(it) }
+                ?.takeIf { it.isNotBlank() }
+            if (fb != null) return fb
+            return buildConfigFallbackKey(HostingProvider.GEMINI_PLATFORM_DIRECT)
+        }
         return buildConfigFallbackKey(provider)
     }
+
+    fun saveGeminiApiKey(rawKey: String) {
+        saveApiKey(HostingProvider.GEMINI_PLATFORM_DIRECT, rawKey)
+    }
+
+    fun hasGeminiApiKey(): Boolean = !getPaidGeminiKey().isNullOrBlank()
 
     internal fun buildConfigFallbackKey(provider: HostingProvider): String? {
         val candidate = when (provider) {
@@ -237,7 +264,13 @@ class SecureCredentialStore(
     fun hasApiKey(provider: HostingProvider): Boolean = !getApiKey(provider).isNullOrBlank()
 
     fun clearApiKey(provider: HostingProvider) {
-        prefs.edit().remove(keyPref(provider)).apply()
+        val editor = prefs.edit().remove(keyPref(provider))
+        if (provider == HostingProvider.FIREBASE_AI_LOGIC || provider == HostingProvider.GEMINI_PLATFORM_DIRECT) {
+            editor.remove(keyPref(HostingProvider.FIREBASE_AI_LOGIC))
+            editor.remove(keyPref(HostingProvider.GEMINI_PLATFORM_DIRECT))
+            editor.remove(PAID_GEMINI_KEY)
+        }
+        editor.apply()
     }
 
     fun clearAllProviderKeys() {
@@ -248,6 +281,43 @@ class SecureCredentialStore(
         editor.remove(GOOGLE_DRIVE_TOKEN_KEY)
         editor.remove(GATEWAY_CLIENT_TOKEN_KEY)
         editor.apply()
+    }
+
+    /**
+     * Returns all non-blank provider API keys currently persisted in encrypted SharedPreferences
+     * (excluding empty or unset BuildConfig placeholders). Deduplicates the unified Gemini key
+     * under [HostingProvider.GEMINI_PLATFORM_DIRECT].
+     */
+    fun exportSavedProviderKeys(): Map<HostingProvider, String> {
+        val exported = linkedMapOf<HostingProvider, String>()
+        val geminiKey = listOf(
+            prefs.getString(PAID_GEMINI_KEY, null),
+            prefs.getString(keyPref(HostingProvider.GEMINI_PLATFORM_DIRECT), null),
+            prefs.getString(keyPref(HostingProvider.FIREBASE_AI_LOGIC), null)
+        ).firstNotNullOfOrNull { stored ->
+            stored?.let { cipher.decrypt(it) }?.takeIf { it.isNotBlank() }
+        }
+        if (geminiKey != null) {
+            exported[HostingProvider.GEMINI_PLATFORM_DIRECT] = geminiKey
+        }
+        val otherProviders = listOf(
+            HostingProvider.GROQ,
+            HostingProvider.OPENROUTER_FREE,
+            HostingProvider.NVIDIA_NIM,
+            HostingProvider.MISTRAL_DIRECT,
+            HostingProvider.CEREBRAS,
+            HostingProvider.OPENAI_DIRECT,
+            HostingProvider.ANTHROPIC_DIRECT
+        )
+        for (provider in otherProviders) {
+            val saved = prefs.getString(keyPref(provider), null)
+                ?.let { cipher.decrypt(it) }
+                ?.takeIf { it.isNotBlank() }
+            if (saved != null) {
+                exported[provider] = saved
+            }
+        }
+        return exported
     }
 
     fun saveGatewayClientToken(rawToken: String) {
@@ -309,24 +379,53 @@ class SecureCredentialStore(
     fun hasByokVideoConfig(): Boolean =
         !getByokVideoKey().isNullOrBlank() && !getByokVideoEndpoint().isNullOrBlank()
 
+    fun savePollinationsApiKey(rawKey: String) {
+        val trimmed = rawKey.trim()
+        if (trimmed.isEmpty()) prefs.edit().remove(POLLINATIONS_API_KEY).apply()
+        else prefs.edit().putString(POLLINATIONS_API_KEY, cipher.encrypt(trimmed)).apply()
+    }
+
+    fun getPollinationsApiKey(): String? =
+        prefs.getString(POLLINATIONS_API_KEY, null)?.let { cipher.decrypt(it) }?.takeIf { it.isNotBlank() }
+
     fun savePaidGeminiKey(rawKey: String) {
         val trimmed = rawKey.trim()
         if (trimmed.isEmpty()) {
             clearPaidGeminiKey()
             return
         }
-        prefs.edit().putString(PAID_GEMINI_KEY, cipher.encrypt(trimmed)).apply()
+        val encrypted = cipher.encrypt(trimmed)
+        prefs.edit()
+            .putString(PAID_GEMINI_KEY, encrypted)
+            .putString(keyPref(HostingProvider.GEMINI_PLATFORM_DIRECT), encrypted)
+            .putString(keyPref(HostingProvider.FIREBASE_AI_LOGIC), encrypted)
+            .apply()
     }
 
     fun getPaidGeminiKey(): String? {
-        val stored = prefs.getString(PAID_GEMINI_KEY, null) ?: return null
-        return cipher.decrypt(stored)?.takeIf { it.isNotBlank() }
+        val stored = prefs.getString(PAID_GEMINI_KEY, null)
+            ?.let { cipher.decrypt(it) }
+            ?.takeIf { it.isNotBlank() }
+        if (stored != null) return stored
+        val direct = prefs.getString(keyPref(HostingProvider.GEMINI_PLATFORM_DIRECT), null)
+            ?.let { cipher.decrypt(it) }
+            ?.takeIf { it.isNotBlank() }
+        if (direct != null) return direct
+        val fb = prefs.getString(keyPref(HostingProvider.FIREBASE_AI_LOGIC), null)
+            ?.let { cipher.decrypt(it) }
+            ?.takeIf { it.isNotBlank() }
+        if (fb != null) return fb
+        return buildConfigFallbackKey(HostingProvider.GEMINI_PLATFORM_DIRECT)
     }
 
     fun hasPaidGeminiBillingKey(): Boolean = !getPaidGeminiKey().isNullOrBlank()
 
     fun clearPaidGeminiKey() {
-        prefs.edit().remove(PAID_GEMINI_KEY).apply()
+        prefs.edit()
+            .remove(PAID_GEMINI_KEY)
+            .remove(keyPref(HostingProvider.GEMINI_PLATFORM_DIRECT))
+            .remove(keyPref(HostingProvider.FIREBASE_AI_LOGIC))
+            .apply()
     }
 
     fun saveGitHubToken(rawToken: String) {
@@ -392,6 +491,7 @@ class SecureCredentialStore(
         private const val CF_AI_TOKEN_KEY = "enc_cloudflare_ai_api_token"
         private const val BYOK_VIDEO_ENDPOINT_KEY = "enc_byok_video_endpoint"
         private const val BYOK_VIDEO_API_KEY = "enc_byok_video_api_key"
+        private const val POLLINATIONS_API_KEY = "enc_pollinations_api_key"
     }
 }
 

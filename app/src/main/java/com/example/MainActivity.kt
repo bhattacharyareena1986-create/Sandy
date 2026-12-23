@@ -142,8 +142,11 @@ class MainActivity : ComponentActivity() {
                     if (container != null) {
                         val currentUser by container.googleAuthManager.authStateFlow()
                             .collectAsStateWithLifecycle(initialValue = container.googleAuthManager.currentUser)
+                        val initialLocalSession = remember(container) {
+                            container.preferencesRepository.readCachedLocalSession()
+                        }
                         val localSession by container.preferencesRepository.localSessionFlow
-                            .collectAsStateWithLifecycle(initialValue = LocalUserSession())
+                            .collectAsStateWithLifecycle(initialValue = initialLocalSession)
                         val bypassAuthInPreview = remember {
                             PreviewRuntimeEnvironment.shouldBypassGoogleAuthInPreview() || safeModeActive
                         }
@@ -163,6 +166,9 @@ class MainActivity : ComponentActivity() {
                                     preferences = preferences,
                                     onContinueInLocalMode = {
                                         container.preferencesRepository.clearCloudAndFallbackToLocal()
+                                    },
+                                    onGoogleSignInActivated = {
+                                        container.activateSmartGatewayAfterSignIn()
                                     },
                                     onOnboardingComplete = { completedUid, name, email ->
                                         container.preferencesRepository.setUserProfileForUid(completedUid, name, email)
@@ -220,6 +226,9 @@ class MainActivity : ComponentActivity() {
                                 preferences = preferences,
                                 onContinueInLocalMode = {
                                     container.preferencesRepository.enterLocalMode()
+                                },
+                                onGoogleSignInActivated = {
+                                    container.activateSmartGatewayAfterSignIn()
                                 },
                                 onOnboardingComplete = { uid, name, email ->
                                     container.preferencesRepository.setUserProfileForUid(uid, name, email)
@@ -368,7 +377,8 @@ fun SuperMixedAppRoot(
                 modelVerificationRunner = appContainer.modelVerificationRunner,
                 networkMonitor = appContainer.networkMonitor,
                 liveNetEngine = appContainer.liveNetEngine,
-                workspaceBackupManager = appContainer.workspaceBackupManager
+                workspaceBackupManager = appContainer.workspaceBackupManager,
+                preferencesSyncUpdater = { transform -> appContainer.applyPreferencesSynchronously(transform) }
             )
         }
     )
@@ -396,8 +406,11 @@ fun SuperMixedAppRoot(
         if (!isAuthBusy) {
             isAuthBusy = true
             uiScope.launch {
-                val outcome = appContainer.googleAuthManager.signInInteractive(context)
-                isAuthBusy = false
+                val outcome = try {
+                    appContainer.googleAuthManager.signInInteractive(context)
+                } finally {
+                    isAuthBusy = false
+                }
                 when (outcome) {
                     is GoogleSignInOutcome.Success -> {
                         val u = outcome.user
@@ -406,6 +419,9 @@ fun SuperMixedAppRoot(
                             u.displayName ?: "Google User",
                             u.email.orEmpty()
                         )
+                        uiScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                            runCatching { appContainer.activateSmartGatewayAfterSignIn() }
+                        }
                         Toast.makeText(context, "Signed in as ${u.displayName ?: u.email}", Toast.LENGTH_SHORT).show()
                     }
                     is GoogleSignInOutcome.Cancelled -> {

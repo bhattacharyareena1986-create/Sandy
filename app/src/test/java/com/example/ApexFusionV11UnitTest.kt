@@ -356,15 +356,16 @@ class ApexFusionV11UnitTest {
 
         val configured = pm.getConfiguredProviders()
         assertTrue("Groq should be usable through Smart Gateway", HostingProvider.GROQ in configured)
-        assertFalse("Cerebras MUST stay locked without BYOK key", HostingProvider.CEREBRAS in configured)
+        assertTrue("Cerebras should be usable through Smart Gateway server pool", HostingProvider.CEREBRAS in configured)
         assertEquals(
-            ModelAvailabilityStatus.NOT_CONFIGURED,
+            ModelAvailabilityStatus.FREE_API_AVAILABLE,
             registry.getModelById("cerebras_llama_3_3_70b")?.availabilityStatus
         )
         assertEquals(
-            ModelAvailabilityStatus.NOT_CONFIGURED,
+            ModelAvailabilityStatus.FREE_API_AVAILABLE,
             registry.getModelById("cerebras_qwen_3_32b")?.availabilityStatus
         )
+        registry.updateProviderAvailability(HostingProvider.CEREBRAS, ModelAvailabilityStatus.NOT_CONFIGURED)
 
         val syncResult = registry.syncFromRemoteGateway(
             listOf(

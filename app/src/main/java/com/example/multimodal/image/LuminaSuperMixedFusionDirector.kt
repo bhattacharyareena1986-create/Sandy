@@ -8,6 +8,11 @@ enum class LuminaAestheticGenre(
     val styleLockTokens: String,
     val preferredCloudflareModel: String
 ) {
+    AUTO(
+        displayLabel = "Auto",
+        styleLockTokens = "",
+        preferredCloudflareModel = ImageProviderRouter.CF_FLUX_2_DEV
+    ),
     PHOTOREALISTIC_CINEMA(
         displayLabel = "Cinematic Photo",
         styleLockTokens = "photorealistic 35mm cinema still, anamorphic bokeh, volumetric rim lighting, natural skin and PBR micro-textures, filmic color grading",
@@ -67,27 +72,32 @@ class LuminaSuperMixedFusionDirector(
         hasReferenceImage: Boolean = false,
         thinkingLevel: ThinkingLevelOption = ThinkingLevelOption.AUTO_3_GEAR
     ): LuminaFusedDirection {
-        val genre = detectGenre(rawPrompt, styleHint)
-        val fusedHint = listOfNotNull(styleHint?.takeIf { it.isNotBlank() }, genre.styleLockTokens)
-            .joinToString(", ")
+        val exactAuto = isAutoExactMode(styleHint)
+        val genre = detectGenre(rawPrompt, if (exactAuto) null else styleHint)
+        val explicitStyle = resolveExplicitStyleHint(styleHint, genre)
 
         val baseBlueprint = promptDirector.direct(
-            rawPrompt = rawPrompt,
-            styleHint = fusedHint,
+            rawPrompt = rawPrompt.trim().take(MAX_USER_PROMPT_CHARS),
+            styleHint = explicitStyle,
             aspectRatioLabel = aspectRatioLabel,
             hasReferenceImage = hasReferenceImage,
             thinkingLevel = thinkingLevel
         )
 
-        val enrichedPrompt = if (baseBlueprint.masterPromptEn.contains(genre.displayLabel.take(6), ignoreCase = true)) {
-            baseBlueprint.masterPromptEn
-        } else {
-            "${baseBlueprint.masterPromptEn}, ${genre.styleLockTokens}"
-        }.take(1_800)
+        val enrichedPrompt = buildEnrichedPrompt(
+            baseMasterPrompt = baseBlueprint.masterPromptEn,
+            rawPrompt = rawPrompt,
+            styleHint = styleHint,
+            genre = genre
+        )
 
         val enrichedBlueprint = baseBlueprint.copy(
             masterPromptEn = enrichedPrompt,
-            thinkingSummary = "[${genre.displayLabel}] ${baseBlueprint.thinkingSummary}".take(200)
+            thinkingSummary = if (exactAuto) {
+                baseBlueprint.thinkingSummary.take(200)
+            } else {
+                "[${genre.displayLabel}] ${baseBlueprint.thinkingSummary}".take(200)
+            }
         )
 
         val routingOrder = selectModelOrder(
@@ -104,20 +114,96 @@ class LuminaSuperMixedFusionDirector(
     }
 
     companion object {
-        private val ANIME_TOKENS = listOf("anime", "manga", "sakuga", "studio ghibli", "ghibli", "2d animation", "অ্যানিমে", "এনিমে", "cartoon")
-        private val THREE_D_TOKENS = listOf("3d", "pixar", "disney", "blender", "unreal engine", "octane", "stylized 3d")
-        private val CYBERPUNK_TOKENS = listOf("cyberpunk", "sci-fi", "scifi", "neon", "futuristic", "vfx", "spaceship", "hologram", "mecha", "সাই-ফাই")
-        private val FANTASY_TOKENS = listOf("fantasy", "dragon", "castle", "magic", "wizard", "mythical", "concept art", "poster", "ফ্যান্টাসি")
-        private val PORTRAIT_TOKENS = listOf("portrait", "headshot", "close-up face", "selfie", "fashion model", "পোর্ট্রেট")
+        const val MAX_USER_PROMPT_CHARS = 1_800
+
+        private val ANIME_REGEX = Regex(
+            """(?i)\b(?:anime|manga|sakuga|studio\s+ghibli|ghibli|2d\s+animation|cartoon)\b|অ্যানিমে|এনিমে"""
+        )
+        private val THREE_D_STRONG_REGEX = Regex(
+            """(?i)\b(?:pixar|disney|blender|unreal\s+engine|octane|stylized\s+3d|3d\s+animation|3d\s+animated|3d\s+cartoon|3d\s+character|3d\s+movie)\b"""
+        )
+        private val THREE_D_WORD_REGEX = Regex("""(?i)(?<![a-z0-9])3d(?![a-z0-9])""")
+        private val THREE_D_NEGATION_BEFORE = Regex(
+            """(?i)\b(?:no|not|without|non-?|zero|realistic|photorealistic|hyperrealistic|detailed|natural|real|lifelike)\s+$"""
+        )
+        private val THREE_D_SURFACE_AFTER = Regex(
+            """(?i)^\s+(?:fur|hair|texture|textures|depth|detail|details|surface|skin|shading|lighting|effect|volume|realism)\b"""
+        )
+        private val PHOTOREALISTIC_STRONG_REGEX = Regex(
+            """(?i)\b(?:photorealistic|realistic|hyperrealistic|photograph|photo|wildlife|dslr|35mm|85mm|national\s+geographic|documentary|lifelike|raw\s+photo)\b"""
+        )
+        private val CYBERPUNK_REGEX = Regex(
+            """(?i)\b(?:cyberpunk|sci-fi|scifi|neon|futuristic|vfx|spaceship|hologram|mecha)\b|সাই-ফাই"""
+        )
+        private val FANTASY_REGEX = Regex(
+            """(?i)\b(?:fantasy|dragon|castle|magic|wizard|mythical|concept\s+art|poster)\b|ফ্যান্টাসি"""
+        )
+        private val PORTRAIT_REGEX = Regex(
+            """(?i)\b(?:portrait|headshot|close-up\s+face|selfie|fashion\s+model)\b|পোর্ট্রেট"""
+        )
+
+        fun isAutoExactMode(styleHint: String?): Boolean {
+            val clean = styleHint?.trim().orEmpty()
+            return clean.isEmpty() ||
+                clean.equals("Auto (Exact Prompt)", ignoreCase = true) ||
+                clean.equals("Auto", ignoreCase = true)
+        }
+
+        fun resolveExplicitStyleHint(styleHint: String?, genre: LuminaAestheticGenre): String? {
+            if (isAutoExactMode(styleHint)) return null
+            val clean = styleHint!!.trim()
+            return listOf(clean, genre.styleLockTokens)
+                .filter { it.isNotBlank() }
+                .distinct()
+                .joinToString(", ")
+        }
+
+        fun buildEnrichedPrompt(
+            baseMasterPrompt: String,
+            rawPrompt: String,
+            styleHint: String?,
+            genre: LuminaAestheticGenre
+        ): String {
+            if (isAutoExactMode(styleHint)) {
+                val chosen = baseMasterPrompt.trim().ifBlank { rawPrompt.trim() }
+                return chosen.take(MAX_USER_PROMPT_CHARS)
+            }
+            if (genre == LuminaAestheticGenre.AUTO || genre.styleLockTokens.isBlank()) {
+                return baseMasterPrompt.trim().ifBlank { rawPrompt.trim() }.take(MAX_USER_PROMPT_CHARS)
+            }
+            // Keep user subject details FIRST in masterPromptEn
+            val base = baseMasterPrompt.trim().ifBlank { rawPrompt.trim() }
+            return if (base.contains(genre.displayLabel.take(6), ignoreCase = true)) {
+                base
+            } else {
+                "$base, ${genre.styleLockTokens}"
+            }.take(MAX_USER_PROMPT_CHARS)
+        }
+
+        private fun hasGenuineThreeDAnimationIntent(text: String): Boolean {
+            if (THREE_D_STRONG_REGEX.containsMatchIn(text)) return true
+            val match = THREE_D_WORD_REGEX.find(text) ?: return false
+            val before = text.substring(0, match.range.first)
+            val after = text.substring(match.range.last + 1)
+            val negatedBefore = THREE_D_NEGATION_BEFORE.containsMatchIn(before)
+            val surfaceAfter = THREE_D_SURFACE_AFTER.containsMatchIn(after)
+            if (negatedBefore || surfaceAfter) return false
+            if (PHOTOREALISTIC_STRONG_REGEX.containsMatchIn(text)) return false
+            return true
+        }
 
         fun detectGenre(prompt: String, styleHint: String? = null): LuminaAestheticGenre {
-            val combined = "${styleHint.orEmpty()} ${prompt.trim()}".lowercase()
+            val cleanHint = if (isAutoExactMode(styleHint)) "" else styleHint.orEmpty()
+            val combined = "$cleanHint ${prompt.trim()}".trim()
+            if (combined.isBlank()) return LuminaAestheticGenre.PHOTOREALISTIC_CINEMA
+            val lower = combined.lowercase()
             return when {
-                ANIME_TOKENS.any { combined.contains(it) } -> LuminaAestheticGenre.ANIME_SAKUGA
-                THREE_D_TOKENS.any { combined.contains(it) } -> LuminaAestheticGenre.THREE_D_ANIMATION
-                CYBERPUNK_TOKENS.any { combined.contains(it) } -> LuminaAestheticGenre.VFX_CYBERPUNK
-                FANTASY_TOKENS.any { combined.contains(it) } -> LuminaAestheticGenre.FANTASY_CONCEPT
-                PORTRAIT_TOKENS.any { combined.contains(it) } -> LuminaAestheticGenre.ULTRA_PORTRAIT
+                ANIME_REGEX.containsMatchIn(lower) -> LuminaAestheticGenre.ANIME_SAKUGA
+                hasGenuineThreeDAnimationIntent(lower) -> LuminaAestheticGenre.THREE_D_ANIMATION
+                CYBERPUNK_REGEX.containsMatchIn(lower) -> LuminaAestheticGenre.VFX_CYBERPUNK
+                FANTASY_REGEX.containsMatchIn(lower) -> LuminaAestheticGenre.FANTASY_CONCEPT
+                PORTRAIT_REGEX.containsMatchIn(lower) -> LuminaAestheticGenre.ULTRA_PORTRAIT
+                PHOTOREALISTIC_STRONG_REGEX.containsMatchIn(lower) -> LuminaAestheticGenre.PHOTOREALISTIC_CINEMA
                 else -> LuminaAestheticGenre.PHOTOREALISTIC_CINEMA
             }
         }

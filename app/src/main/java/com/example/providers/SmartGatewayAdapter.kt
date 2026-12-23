@@ -1,13 +1,17 @@
 package com.example.providers
 
-import android.util.Base64
 import android.graphics.Bitmap
+import android.util.Base64
+import com.example.data.models.PowerStop
+import com.example.data.models.ThinkingMode
 import com.example.models.HostingProvider
 import com.example.models.ModelModality
 import com.example.orchestration.FreeTierGuard
 import com.example.orchestration.GuardDecision
 import com.example.orchestration.ModelRegistry
 import com.example.repositories.AppPreferences
+import com.example.thinking.ReasoningParamStyle
+import com.example.thinking.RequestParameterSanitizer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
@@ -28,14 +32,62 @@ import java.io.IOException
 import java.io.InputStreamReader
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
+
+data class GatewayAuthCredential(
+    val token: String,
+    val authMode: String // "master_token" or "firebase_jwt"
+)
+
+data class GatewayStageResult(
+    val stage: Int,
+    val name: String,
+    val passed: Boolean,
+    val latencyMs: Long = 0L,
+    val detail: String = ""
+)
+
+data class GatewayLiveProbeResult(
+    val provider: String,
+    val ok: Boolean,
+    val httpStatus: Int,
+    val latencyMs: Long,
+    val workingKeys: Int,
+    val totalKeys: Int
+)
+
+data class GatewayVerificationResult(
+    val ok: Boolean,
+    val verified: Boolean = false,
+    val stagesPassed: Int = 0,
+    val stages: List<GatewayStageResult> = emptyList(),
+    val authMode: String? = null,
+    val uid: String? = null,
+    val uidHash: String? = null,
+    val serverNonceEcho: String? = null,
+    val serverTimestampUtc: String? = null,
+    val unlimitedFreeAccess: Boolean = false,
+    val activeProviders: List<String> = emptyList(),
+    val activeProviderCount: Int = 0,
+    val liveProbeResults: List<GatewayLiveProbeResult> = emptyList(),
+    val failedStage: Int? = null,
+    val stageName: String? = null,
+    val message: String,
+    val httpCode: Int? = null,
+    val latencyMs: Long = 0L
+)
 
 data class GatewayTelemetryHeaders(
     val provider: String? = null,
     val model: String? = null,
     val fallbackCount: Int = 0,
     val cacheStatus: String? = null,
-    val latencyMs: Long = 0L
+    val latencyMs: Long = 0L,
+    val authStage: String? = null,
+    val authMode: String? = null,
+    val reasoningApplied: String? = null,
+    val maxTokens: Int? = null
 )
 
 data class GatewayHealthResult(
@@ -45,6 +97,7 @@ data class GatewayHealthResult(
     val httpCode: Int? = null,
     val configuredProviders: Map<String, Boolean> = emptyMap(),
     val freeTierOnly: Boolean = true,
+    val unlimitedFreeAccess: Boolean = true,
     val syncedModelsCount: Int = 0,
     val rejectedPaidCount: Int = 0
 )
@@ -58,32 +111,137 @@ data class ProviderTelemetrySnapshot(
     val lastCacheStatus: String? = null,
     val lastPromptTokens: Int? = null,
     val lastCompletionTokens: Int? = null,
+    val lastAuthStage: String? = null,
+    val lastAuthMode: String? = null,
+    val lastReasoningApplied: String? = null,
+    val lastMaxTokens: Int? = null,
     val fallbackBanner: String? = null,
     val updatedAtMs: Long = 0L
 )
 
 /**
+ * Splits inline `<think>...</think>` blocks safely across arbitrary streaming chunk boundaries.
+ */
+internal class InlineThinkStreamSplitter {
+    private var inThink = false
+    private val pending = StringBuilder()
+
+    data class SplitPiece(val thinking: String, val text: String)
+
+    fun process(chunk: String): SplitPiece {
+        if (chunk.isEmpty()) return SplitPiece("", "")
+        pending.append(chunk)
+        val thinkOut = StringBuilder()
+        val textOut = StringBuilder()
+
+        while (pending.isNotEmpty()) {
+            val current = pending.toString()
+            val tag = if (inThink) "</think>" else "<think>"
+            val idx = current.indexOf(tag, ignoreCase = true)
+            if (idx >= 0) {
+                val before = current.substring(0, idx)
+                if (inThink) thinkOut.append(before) else textOut.append(before)
+                pending.delete(0, idx + tag.length)
+                inThink = !inThink
+                continue
+            }
+            // Hold back a potential partial tag prefix at the end of the buffer.
+            val holdBack = partialTagSuffixLength(current, tag)
+            val safeLen = current.length - holdBack
+            if (safeLen > 0) {
+                val safe = current.substring(0, safeLen)
+                if (inThink) thinkOut.append(safe) else textOut.append(safe)
+                pending.delete(0, safeLen)
+            }
+            break
+        }
+        return SplitPiece(thinkOut.toString(), textOut.toString())
+    }
+
+    fun flush(): SplitPiece {
+        if (pending.isEmpty()) return SplitPiece("", "")
+        val leftover = pending.toString()
+        pending.clear()
+        return if (inThink) SplitPiece(leftover, "") else SplitPiece("", leftover)
+    }
+
+    private fun partialTagSuffixLength(text: String, tag: String): Int {
+        val maxCheck = minOf(text.length, tag.length - 1)
+        for (len in maxCheck downTo 1) {
+            if (text.endsWith(tag.substring(0, len), ignoreCase = true)) {
+                return len
+            }
+        }
+        return 0
+    }
+}
+
+/**
  * Dual-mode adapter for the self-hosted $0.00 Cloudflare Workers Smart AI Proxy & Failover Server.
- * Preserves zero-buffering SSE streaming, strict https:// URL enforcement, $0.00 model verification,
- * X-Gateway-* telemetry parsing, and automatic fallback eligibility on Error 1027 / 5xx / DNS / timeouts.
+ * Preserves full-power model IDs, Thinking/Reasoning parameters, deep-thinking streaming timeouts,
+ * anti-replay nonce verification, live upstream canary probing, and dual-auth 401 token refresh.
  */
 open class SmartGatewayAdapter(
     private val baseUrlProvider: () -> String,
     private val clientTokenProvider: () -> String?,
     override val hostingProvider: HostingProvider = HostingProvider.OPENROUTER_FREE,
-    private val client: OkHttpClient = defaultGatewayClient()
+    private val client: OkHttpClient = defaultGatewayClient(),
+    private val authCredentialProvider: (suspend (forceRefresh: Boolean) -> GatewayAuthCredential?)? = null,
+    private val hasFirebaseSessionProvider: () -> Boolean = { false },
+    private val appPackageName: String = DEFAULT_APP_PACKAGE,
+    private val appVersionName: String = com.example.BuildConfig.VERSION_NAME
 ) : AIProviderAdapter {
 
     private val _telemetryFlow = MutableStateFlow(ProviderTelemetrySnapshot())
     val telemetryFlow: StateFlow<ProviderTelemetrySnapshot> = _telemetryFlow.asStateFlow()
 
+    private val _verificationFlow = MutableStateFlow<GatewayVerificationResult?>(null)
+    val verificationFlow: StateFlow<GatewayVerificationResult?> = _verificationFlow.asStateFlow()
+
     override fun isConfigured(): Boolean {
         val base = normalizedBaseUrl()
-        val token = clientTokenProvider()?.trim().orEmpty()
-        return AppPreferences.isValidGatewayUrl(base) && token.isNotEmpty()
+        val hasMasterToken = clientTokenProvider()?.trim()?.isNotEmpty() == true
+        val hasFirebaseUser = hasFirebaseSessionProvider()
+        return AppPreferences.isValidGatewayUrl(base) && (hasMasterToken || hasFirebaseUser)
     }
 
     fun normalizedBaseUrl(): String = AppPreferences.normalizeGatewayUrl(baseUrlProvider())
+
+    fun hasAnyGatewayCredential(): Boolean {
+        val hasMasterToken = clientTokenProvider()?.trim()?.isNotEmpty() == true
+        return hasMasterToken || hasFirebaseSessionProvider()
+    }
+
+    suspend fun resolveCredential(forceRefresh: Boolean = false): GatewayAuthCredential? {
+        if (authCredentialProvider != null) {
+            return authCredentialProvider.invoke(forceRefresh)?.takeIf { it.token.isNotBlank() }
+        }
+        val token = clientTokenProvider()?.trim().orEmpty()
+        return if (token.isNotEmpty()) {
+            GatewayAuthCredential(token = token, authMode = AUTH_MODE_MASTER_TOKEN)
+        } else {
+            null
+        }
+    }
+
+    private fun Request.Builder.applyGatewayHeaders(
+        token: String,
+        accept: String,
+        verifyNonce: String? = null
+    ): Request.Builder = this
+        .header("Authorization", "Bearer $token")
+        .header("Accept", accept)
+        .header("X-App-Package", appPackageName)
+        .header("X-App-Version", appVersionName.ifBlank { "1.0" })
+        .apply {
+            if (!verifyNonce.isNullOrBlank()) {
+                header("X-Verify-Nonce", verifyNonce)
+            }
+        }
+
+    fun clearVerificationStatus() {
+        _verificationFlow.value = null
+    }
 
     fun recordDirectTelemetry(
         providerName: String,
@@ -112,6 +270,28 @@ open class SmartGatewayAdapter(
         if (current.fallbackBanner != null) {
             _telemetryFlow.value = current.copy(fallbackBanner = null)
         }
+    }
+
+    internal fun buildStreamingClientFor(request: ProviderRequest): OkHttpClient {
+        val explicitShortTestTimeout = request.timeoutMs in 50L..14_999L
+        val connectSec = STREAM_CONNECT_TIMEOUT_SECONDS
+        val writeSec = STREAM_WRITE_TIMEOUT_SECONDS
+        val readMs = if (explicitShortTestTimeout) {
+            request.timeoutMs
+        } else {
+            maxOf(STREAM_READ_TIMEOUT_SECONDS * 1_000L, request.timeoutMs)
+        }
+        val callMs = if (explicitShortTestTimeout) {
+            request.timeoutMs
+        } else {
+            maxOf(STREAM_CALL_TIMEOUT_SECONDS * 1_000L, readMs + 60_000L)
+        }
+        return client.newBuilder()
+            .connectTimeout(connectSec, TimeUnit.SECONDS)
+            .writeTimeout(writeSec, TimeUnit.SECONDS)
+            .readTimeout(readMs, TimeUnit.MILLISECONDS)
+            .callTimeout(callMs, TimeUnit.MILLISECONDS)
+            .build()
     }
 
     override suspend fun testConnection(): ConnectionTestResult {
@@ -168,13 +348,15 @@ open class SmartGatewayAdapter(
                     }
                 }
                 val freeOnly = json?.optBoolean("free_tier_only", true) ?: true
+                val unlimitedFree = json?.optBoolean("unlimited_free_access", true) ?: true
                 GatewayHealthResult(
                     ok = true,
                     message = "Healthy (${configuredMap.count { it.value }} providers configured)",
                     latencyMs = latency,
                     httpCode = resp.code,
                     configuredProviders = configuredMap,
-                    freeTierOnly = freeOnly
+                    freeTierOnly = freeOnly,
+                    unlimitedFreeAccess = unlimitedFree
                 )
             }
         } catch (err: Exception) {
@@ -186,63 +368,211 @@ open class SmartGatewayAdapter(
         }
     }
 
+    /**
+     * Executes the anti-fake 5-stage verification check with a fresh random `X-Verify-Nonce`.
+     * Rejects any cached/spoofed response where `server_nonce_echo != sentNonce` or `stages_passed < 5`.
+     * When [liveProbe] is true, calls `POST /v1/auth/verify?live_probe=true` to test real upstream keys.
+     */
+    suspend fun verifyFiveStageGatewayAccess(
+        liveProbe: Boolean = false
+    ): GatewayVerificationResult = withContext(Dispatchers.IO) {
+        val base = normalizedBaseUrl()
+        if (!AppPreferences.isValidGatewayUrl(base)) {
+            return@withContext GatewayVerificationResult(
+                ok = false,
+                message = "Gateway URL must start with https:// (e.g., https://my-gw.workers.dev)."
+            ).also { _verificationFlow.value = it }
+        }
+        val initialCred = resolveCredential(forceRefresh = false)
+            ?: return@withContext GatewayVerificationResult(
+                ok = false,
+                message = "Sign in with Google or configure a Gateway Client Token first."
+            ).also { _verificationFlow.value = it }
+
+        val sentNonce = generateVerifyNonce()
+        val start = System.currentTimeMillis()
+        var currentCred: GatewayAuthCredential = initialCred
+        var retried = false
+        val verifyUrl = if (liveProbe) "$base/v1/auth/verify?live_probe=true" else "$base/v1/auth/verify"
+        val probeClient = if (liveProbe) {
+            client.newBuilder()
+                .readTimeout(25, TimeUnit.SECONDS)
+                .callTimeout(35, TimeUnit.SECONDS)
+                .build()
+        } else {
+            client
+        }
+
+        try {
+            while (true) {
+                val builder = Request.Builder()
+                    .url(verifyUrl)
+                    .applyGatewayHeaders(currentCred.token, accept = "application/json", verifyNonce = sentNonce)
+                val request = if (liveProbe) {
+                    builder
+                        .header("Content-Type", "application/json")
+                        .post(JSONObject().put("live_probe", true).toString().toRequestBody(JSON_MEDIA_TYPE))
+                        .build()
+                } else {
+                    builder.get().build()
+                }
+
+                probeClient.newCall(request).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    val latency = System.currentTimeMillis() - start
+                    if (resp.code == 401 && !retried && currentCred.authMode == AUTH_MODE_FIREBASE_JWT) {
+                        val refreshed = resolveCredential(forceRefresh = true)
+                        if (refreshed != null && refreshed.token != currentCred.token) {
+                            currentCred = refreshed
+                            retried = true
+                            return@use
+                        }
+                    }
+                    val json = runCatching { JSONObject(raw) }.getOrNull()
+                    val stagesList = parseStagesJson(json?.optJSONArray("stages"))
+                    if (!resp.isSuccessful) {
+                        val errObj = json?.optJSONObject("error")
+                        val failedStage = errObj?.takeIf { it.has("failed_stage") }?.optInt("failed_stage")
+                        val stageName = errObj?.optString("stage_name")?.takeIf { it.isNotBlank() }
+                        val errMsg = errObj?.optString("message")?.takeIf { it.isNotBlank() }
+                            ?: describeGatewayFailure(resp.code, raw)
+                        return@withContext GatewayVerificationResult(
+                            ok = false,
+                            verified = false,
+                            stagesPassed = ((failedStage ?: 1) - 1).coerceAtLeast(0),
+                            stages = stagesList,
+                            authMode = currentCred.authMode,
+                            failedStage = failedStage,
+                            stageName = stageName,
+                            message = errMsg,
+                            httpCode = resp.code,
+                            latencyMs = latency
+                        ).also { _verificationFlow.value = it }
+                    }
+
+                    val providersArr = json?.optJSONArray("active_providers") ?: JSONArray()
+                    val providersList = buildList {
+                        for (i in 0 until providersArr.length()) {
+                            val item = providersArr.optString(i).trim()
+                            if (item.isNotEmpty()) add(item)
+                        }
+                    }
+                    val liveProbes = parseLiveProbesJson(json?.optJSONArray("live_probe"))
+                    val verified = json?.optBoolean("verified", false) ?: false
+                    val stagesPassed = json?.optInt("stages_passed", 0) ?: 0
+                    val echoedNonce = json?.optString("server_nonce_echo")?.takeIf { it.isNotBlank() }
+                        ?: resp.header("X-Verify-Nonce-Echo")?.takeIf { it.isNotBlank() }
+                    val authMode = json?.optString("auth_mode")?.takeIf { it.isNotBlank() } ?: currentCred.authMode
+                    val uid = json?.optString("uid")?.takeIf { it.isNotBlank() }
+                    val uidHash = json?.optString("uid_hash")?.takeIf { it.isNotBlank() }
+                    val serverTs = json?.optString("server_timestamp_utc")?.takeIf { it.isNotBlank() }
+                    val unlimited = json?.optBoolean("unlimited_free_access", false) ?: false
+                    val count = json?.optInt("active_provider_count", providersList.size) ?: providersList.size
+
+                    val nonceValid = echoedNonce != null && echoedNonce == sentNonce
+                    val liveProbeOk = !liveProbe || liveProbes.any { it.ok }
+                    val passedAll = verified && stagesPassed >= 5 && nonceValid && liveProbeOk
+
+                    val msg = when {
+                        !nonceValid -> "Anti-fake check failed: server_nonce_echo missing or mismatched."
+                        !verified || stagesPassed < 5 -> "Gateway verification incomplete ($stagesPassed/5 stages)."
+                        !liveProbeOk -> "Stage 4 canary failed: 0/${liveProbes.size} live upstream providers responded OK."
+                        liveProbe && liveProbes.isNotEmpty() -> {
+                            val liveOk = liveProbes.count { it.ok }
+                            "Verified 5/5 • $liveOk/${liveProbes.size} live providers OK • Unlimited Free Access"
+                        }
+                        else -> "Verified 5/5 • Full-Power Cloud Models Active • Unlimited Free Access"
+                    }
+
+                    return@withContext GatewayVerificationResult(
+                        ok = passedAll,
+                        verified = passedAll,
+                        stagesPassed = when {
+                            !nonceValid -> 0
+                            !liveProbeOk -> minOf(stagesPassed, 3)
+                            else -> stagesPassed
+                        },
+                        stages = stagesList,
+                        authMode = authMode,
+                        uid = uid,
+                        uidHash = uidHash,
+                        serverNonceEcho = echoedNonce,
+                        serverTimestampUtc = serverTs,
+                        unlimitedFreeAccess = unlimited,
+                        activeProviders = providersList,
+                        activeProviderCount = count,
+                        liveProbeResults = liveProbes,
+                        failedStage = when {
+                            !nonceValid -> 1
+                            !liveProbeOk -> 4
+                            !passedAll -> (stagesPassed + 1).coerceIn(1, 5)
+                            else -> null
+                        },
+                        stageName = when {
+                            !nonceValid -> "NONCE_ECHO_MISMATCH"
+                            !liveProbeOk -> "LIVE_UPSTREAM_CANARY_PROBE"
+                            else -> null
+                        },
+                        message = msg,
+                        httpCode = resp.code,
+                        latencyMs = latency
+                    ).also { _verificationFlow.value = it }
+                }
+            }
+        } catch (err: Exception) {
+            return@withContext GatewayVerificationResult(
+                ok = false,
+                message = err.localizedMessage ?: "Network error verifying Smart Gateway.",
+                latencyMs = System.currentTimeMillis() - start
+            ).also { _verificationFlow.value = it }
+        }
+        @Suppress("UNREACHABLE_CODE")
+        GatewayVerificationResult(ok = false, message = "Verification aborted.")
+    }
+
     suspend fun fetchRemoteGatewayModels(): Result<List<ModelRegistry.RemoteGatewayModel>> =
         withContext(Dispatchers.IO) {
             val base = normalizedBaseUrl()
-            val token = clientTokenProvider()?.trim().orEmpty()
+            val initialCred = resolveCredential(forceRefresh = false)
             if (!AppPreferences.isValidGatewayUrl(base)) {
                 return@withContext Result.failure(IllegalArgumentException("Invalid https:// Gateway URL."))
             }
-            if (token.isEmpty()) {
-                return@withContext Result.failure(IllegalStateException("Gateway Client Token is missing."))
+            if (initialCred == null) {
+                return@withContext Result.failure(IllegalStateException("Sign in with Google or provide a Gateway Client Token."))
             }
-            val request = Request.Builder()
-                .url("$base/v1/models")
-                .get()
-                .header("Authorization", "Bearer $token")
-                .header("Accept", "application/json")
-                .build()
+            var currentCred: GatewayAuthCredential = initialCred
+            var retried = false
             runCatching {
-                client.newCall(request).execute().use { resp ->
-                    val raw = resp.body?.string().orEmpty()
-                    if (!resp.isSuccessful) {
-                        throw ProviderException(
-                            httpCode = resp.code,
-                            isAuthFailure = resp.code == 401 || resp.code == 403,
-                            isTransient = resp.code >= 500 || resp.code == 429,
-                            isGatewayFallbackEligible = isFallbackEligibleStatus(resp.code, raw),
-                            message = describeGatewayFailure(resp.code, raw)
-                        )
-                    }
-                    val json = JSONObject(raw)
-                    val arr = json.optJSONArray("data") ?: JSONArray()
-                    val parsed = mutableListOf<ModelRegistry.RemoteGatewayModel>()
-                    for (i in 0 until arr.length()) {
-                        val obj = arr.optJSONObject(i) ?: continue
-                        val id = obj.optString("id").trim()
-                        if (id.isEmpty()) continue
-                        val provider = obj.optString("provider").ifBlank {
-                            id.substringBefore('/', "")
+                while (true) {
+                    val request = Request.Builder()
+                        .url("$base/v1/models")
+                        .get()
+                        .applyGatewayHeaders(currentCred.token, accept = "application/json")
+                        .build()
+                    val result = client.newCall(request).execute().use { resp ->
+                        val raw = resp.body?.string().orEmpty()
+                        if (resp.code == 401 && !retried && currentCred.authMode == AUTH_MODE_FIREBASE_JWT) {
+                            val refreshed = resolveCredential(forceRefresh = true)
+                            if (refreshed != null && refreshed.token != currentCred.token) {
+                                currentCred = refreshed
+                                retried = true
+                                return@use null
+                            }
                         }
-                        val modelId = obj.optString("model_id").ifBlank {
-                            if (id.contains('/')) id.substringAfter('/') else id
-                        }
-                        val isFree = obj.optBoolean("free_tier", true)
-                        parsed.add(
-                            ModelRegistry.RemoteGatewayModel(
-                                id = id,
-                                provider = provider,
-                                modelId = modelId,
-                                displayName = obj.optString("name").ifBlank { id },
-                                isFree = isFree,
-                                contextWindow = obj.optInt("context_window", 131_072),
-                                supportsVision = obj.optBoolean("supports_vision", false),
-                                supportsJson = obj.optBoolean("supports_json", false)
+                        if (!resp.isSuccessful) {
+                            throw ProviderException(
+                                httpCode = resp.code,
+                                isAuthFailure = resp.code == 401 || resp.code == 403,
+                                isTransient = resp.code >= 500 || resp.code == 429,
+                                isGatewayFallbackEligible = isFallbackEligibleStatus(resp.code, raw),
+                                message = describeGatewayFailure(resp.code, raw)
                             )
-                        )
+                        }
+                        parseRemoteModelsJson(raw)
                     }
-                    parsed
+                    if (result != null) return@runCatching result
                 }
+                emptyList()
             }
         }
 
@@ -262,19 +592,23 @@ open class SmartGatewayAdapter(
     override fun streamChat(request: ProviderRequest): Flow<ProviderStreamEvent> = callbackFlow {
         val startMs = System.currentTimeMillis()
         val base = normalizedBaseUrl()
-        val token = clientTokenProvider()?.trim().orEmpty()
-        if (!AppPreferences.isValidGatewayUrl(base) || token.isEmpty()) {
+        val initialCred = resolveCredential(forceRefresh = false)
+        if (!AppPreferences.isValidGatewayUrl(base) || initialCred == null) {
             close(
                 ProviderException(
                     httpCode = null,
                     isAuthFailure = true,
                     isGatewayFallbackEligible = true,
-                    message = "Smart Gateway is not configured (valid https:// URL and Client Token required)."
+                    message = "Smart Gateway is not configured (valid https:// URL and Google Sign-In or Client Token required)."
                 )
             )
             return@callbackFlow
         }
-        val guardDecision = FreeTierGuard.validate(request.model, isProviderConfigured = true)
+        val guardDecision = FreeTierGuard.validate(
+            request.model,
+            isProviderConfigured = true,
+            allowDirectGeminiFallback = request.model.hostingProvider == HostingProvider.GEMINI_PLATFORM_DIRECT
+        )
         if (guardDecision is GuardDecision.Rejected) {
             close(
                 ProviderException(
@@ -287,132 +621,155 @@ open class SmartGatewayAdapter(
         }
 
         val payload = buildGatewayPayload(request, stream = true)
-        val isFast = !request.isBuildMode &&
-            request.thinkingMode == com.example.data.models.ThinkingMode.NORMAL &&
-            request.powerStop == com.example.data.models.PowerStop.DEFAULT
-        val readMs = when {
-            request.timeoutMs < 15_000L -> request.timeoutMs.coerceAtLeast(50L)
-            isFast -> 15_000L
-            else -> request.timeoutMs.coerceIn(35_000L, 90_000L)
-        }
-        val callMs = when {
-            request.timeoutMs < 15_000L -> request.timeoutMs.coerceAtLeast(50L)
-            isFast -> 30_000L
-            else -> (request.timeoutMs + 15_000L).coerceIn(75_000L, 120_000L)
-        }
-        val okClient = client.newBuilder()
-            .connectTimeout(if (isFast) 8_000L else 10_000L, TimeUnit.MILLISECONDS)
-            .readTimeout(readMs, TimeUnit.MILLISECONDS)
-            .callTimeout(callMs, TimeUnit.MILLISECONDS)
-            .build()
+        val okClient = buildStreamingClientFor(request)
 
-        val httpRequest = Request.Builder()
-            .url("$base/v1/chat/completions")
-            .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
-            .header("Authorization", "Bearer $token")
-            .header("Accept", "text/event-stream")
-            .header("Content-Type", "application/json")
-            .build()
-
-        val call = okClient.newCall(httpRequest)
+        var currentCred: GatewayAuthCredential = initialCred
+        var retriedAuth = false
+        var activeCall: okhttp3.Call? = null
         try {
-            call.execute().use { resp ->
-                val headers = parseTelemetryHeaders(resp.headers::get, System.currentTimeMillis() - startMs)
-                if (!resp.isSuccessful) {
-                    val errBody = resp.body?.string().orEmpty()
-                    throw ProviderException(
+            while (true) {
+                val httpRequest = Request.Builder()
+                    .url("$base/v1/chat/completions")
+                    .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+                    .applyGatewayHeaders(currentCred.token, accept = "text/event-stream")
+                    .header("Content-Type", "application/json")
+                    .build()
+
+                val call = okClient.newCall(httpRequest)
+                activeCall = call
+                val completed = call.execute().use { resp ->
+                    val headers = parseTelemetryHeaders(resp.headers::get, System.currentTimeMillis() - startMs)
+                    if (!resp.isSuccessful) {
+                        val errBody = resp.body?.string().orEmpty()
+                        if (resp.code == 401 && !retriedAuth && currentCred.authMode == AUTH_MODE_FIREBASE_JWT) {
+                            val refreshed = resolveCredential(forceRefresh = true)
+                            if (refreshed != null && refreshed.token != currentCred.token) {
+                                currentCred = refreshed
+                                retriedAuth = true
+                                return@use false
+                            }
+                        }
+                        throw ProviderException(
+                            httpCode = resp.code,
+                            isRateLimit = resp.code == 429,
+                            isAuthFailure = resp.code == 401 || resp.code == 403,
+                            isTransient = resp.code >= 500 || resp.code == 429,
+                            isGatewayFallbackEligible = isFallbackEligibleStatus(resp.code, errBody),
+                            message = describeGatewayFailure(resp.code, errBody)
+                        )
+                    }
+                    val body = resp.body ?: throw ProviderException(
                         httpCode = resp.code,
-                        isRateLimit = resp.code == 429,
-                        isAuthFailure = resp.code == 401 || resp.code == 403,
-                        isTransient = resp.code >= 500 || resp.code == 429,
-                        isGatewayFallbackEligible = isFallbackEligibleStatus(resp.code, errBody),
-                        message = describeGatewayFailure(resp.code, errBody)
+                        isTransient = true,
+                        isGatewayFallbackEligible = true,
+                        message = "Empty SSE response from Smart Gateway."
                     )
-                }
-                val body = resp.body ?: throw ProviderException(
-                    httpCode = resp.code,
-                    isTransient = true,
-                    isGatewayFallbackEligible = true,
-                    message = "Empty SSE response from Smart Gateway."
-                )
 
-                val fullText = StringBuilder()
-                var promptTokens: Int? = null
-                var completionTokens: Int? = null
-                var returnedModel: String? = headers.model
+                    val fullText = StringBuilder()
+                    val thinkSplitter = InlineThinkStreamSplitter()
+                    var promptTokens: Int? = null
+                    var completionTokens: Int? = null
+                    var returnedModel: String? = headers.model
 
-                BufferedReader(InputStreamReader(body.byteStream(), Charsets.UTF_8)).use { reader ->
-                    var line = reader.readLine()
-                    while (line != null) {
-                        val trimmed = line.trim()
-                        if (trimmed.startsWith("data:")) {
-                            val data = trimmed.removePrefix("data:").trim()
-                            if (data == "[DONE]") break
-                            if (data.startsWith("{")) {
-                                val chunk = runCatching { JSONObject(data) }.getOrNull()
-                                if (chunk != null) {
-                                    if (returnedModel.isNullOrBlank()) {
-                                        returnedModel = chunk.optString("model").takeIf { it.isNotBlank() }
-                                    }
-                                    val usage = chunk.optJSONObject("usage")
-                                    if (usage != null) {
-                                        if (usage.has("prompt_tokens")) promptTokens = usage.optInt("prompt_tokens")
-                                        if (usage.has("completion_tokens")) completionTokens = usage.optInt("completion_tokens")
-                                    }
-                                    val choices = chunk.optJSONArray("choices")
-                                    val delta = choices?.optJSONObject(0)?.optJSONObject("delta")
-                                    val reasoningDelta = delta?.optString("reasoning_content")?.takeIf { it.isNotEmpty() }
-                                        ?: delta?.optString("reasoning")?.takeIf { it.isNotEmpty() }
-                                    if (reasoningDelta != null) {
-                                        trySend(ProviderStreamEvent.ThinkingDelta(reasoningDelta))
-                                    }
-                                    val contentDelta = delta?.optString("content")?.takeIf { it.isNotEmpty() }
-                                    if (contentDelta != null) {
-                                        fullText.append(contentDelta)
-                                        trySend(ProviderStreamEvent.TextDelta(contentDelta))
+                    BufferedReader(InputStreamReader(body.byteStream(), Charsets.UTF_8)).use { reader ->
+                        var line = reader.readLine()
+                        while (line != null) {
+                            val trimmed = line.trim()
+                            if (trimmed.startsWith("data:")) {
+                                val data = trimmed.removePrefix("data:").trim()
+                                if (data == "[DONE]") break
+                                if (data.startsWith("{")) {
+                                    val chunk = runCatching { JSONObject(data) }.getOrNull()
+                                    if (chunk != null) {
+                                        if (returnedModel.isNullOrBlank()) {
+                                            returnedModel = chunk.optString("model").takeIf { it.isNotBlank() }
+                                        }
+                                        val usage = chunk.optJSONObject("usage")
+                                        if (usage != null) {
+                                            if (usage.has("prompt_tokens")) promptTokens = usage.optInt("prompt_tokens")
+                                            if (usage.has("completion_tokens")) completionTokens = usage.optInt("completion_tokens")
+                                        }
+                                        val choices = chunk.optJSONArray("choices")
+                                        val delta = choices?.optJSONObject(0)?.optJSONObject("delta")
+                                        val explicitReasoning = extractReasoningText(delta)
+                                        if (explicitReasoning.isNotEmpty()) {
+                                            trySend(ProviderStreamEvent.ThinkingDelta(explicitReasoning))
+                                        }
+                                        val rawContent = delta?.optString("content").orEmpty()
+                                        if (rawContent.isNotEmpty()) {
+                                            val piece = thinkSplitter.process(rawContent)
+                                            if (piece.thinking.isNotEmpty()) {
+                                                trySend(ProviderStreamEvent.ThinkingDelta(piece.thinking))
+                                            }
+                                            if (piece.text.isNotEmpty()) {
+                                                fullText.append(piece.text)
+                                                trySend(ProviderStreamEvent.TextDelta(piece.text))
+                                            }
+                                        }
                                     }
                                 }
                             }
+                            line = reader.readLine()
                         }
-                        line = reader.readLine()
                     }
-                }
 
-                val totalLatency = if (headers.latencyMs > 0L) headers.latencyMs else (System.currentTimeMillis() - startMs)
-                val estPrompt = promptTokens ?: estimateTokens(request.prompt + (request.systemInstruction.orEmpty()))
-                val estCompletion = completionTokens ?: estimateTokens(fullText.toString())
-                _telemetryFlow.value = ProviderTelemetrySnapshot(
-                    activeMode = "Gateway",
-                    activeProvider = headers.provider ?: "smart-gateway",
-                    activeModel = headers.model ?: returnedModel ?: request.model.officialModelId,
-                    lastLatencyMs = totalLatency,
-                    lastFallbackCount = headers.fallbackCount,
-                    lastCacheStatus = headers.cacheStatus,
-                    lastPromptTokens = estPrompt,
-                    lastCompletionTokens = estCompletion,
-                    fallbackBanner = null,
-                    updatedAtMs = System.currentTimeMillis()
-                )
-                trySend(
-                    ProviderStreamEvent.Completed(
-                        ProviderCompletionResult(
-                            text = fullText.toString(),
-                            promptTokens = estPrompt,
-                            completionTokens = estCompletion,
-                            quotaNote = "Smart Gateway Free Pool (\$0.00)",
-                            latencyMs = totalLatency,
-                            appliedReasoningConfig = if (request.reasoningEnabled == false) "Reasoning Off" else request.thinkingMode.name,
-                            serverReturnedModelId = headers.model ?: returnedModel,
-                            rawServerModelId = returnedModel,
-                            gatewayProvider = headers.provider,
-                            gatewayModel = headers.model,
-                            gatewayFallbackCount = headers.fallbackCount,
-                            gatewayCacheStatus = headers.cacheStatus,
-                            viaSmartGateway = true
+                    val tail = thinkSplitter.flush()
+                    if (tail.thinking.isNotEmpty()) {
+                        trySend(ProviderStreamEvent.ThinkingDelta(tail.thinking))
+                    }
+                    if (tail.text.isNotEmpty()) {
+                        fullText.append(tail.text)
+                        trySend(ProviderStreamEvent.TextDelta(tail.text))
+                    }
+
+                    val totalLatency = if (headers.latencyMs > 0L) headers.latencyMs else (System.currentTimeMillis() - startMs)
+                    val estPrompt = promptTokens ?: estimateTokens(request.prompt + (request.systemInstruction.orEmpty()))
+                    val estCompletion = completionTokens ?: estimateTokens(fullText.toString())
+                    val appliedReasoning = headers.reasoningApplied
+                        ?: if (request.reasoningEnabled == false) "off" else resolveRequestedEffort(request)
+                    _telemetryFlow.value = ProviderTelemetrySnapshot(
+                        activeMode = "Gateway",
+                        activeProvider = headers.provider ?: "smart-gateway",
+                        activeModel = headers.model ?: returnedModel ?: request.model.officialModelId,
+                        lastLatencyMs = totalLatency,
+                        lastFallbackCount = headers.fallbackCount,
+                        lastCacheStatus = headers.cacheStatus,
+                        lastPromptTokens = estPrompt,
+                        lastCompletionTokens = estCompletion,
+                        lastAuthStage = headers.authStage,
+                        lastAuthMode = headers.authMode,
+                        lastReasoningApplied = appliedReasoning,
+                        lastMaxTokens = headers.maxTokens,
+                        fallbackBanner = null,
+                        updatedAtMs = System.currentTimeMillis()
+                    )
+                    trySend(
+                        ProviderStreamEvent.Completed(
+                            ProviderCompletionResult(
+                                text = fullText.toString(),
+                                promptTokens = estPrompt,
+                                completionTokens = estCompletion,
+                                quotaNote = "Smart Gateway Free Pool (\$0.00)",
+                                latencyMs = totalLatency,
+                                appliedReasoningConfig = appliedReasoning,
+                                serverReturnedModelId = headers.model ?: returnedModel,
+                                rawServerModelId = returnedModel,
+                                gatewayProvider = headers.provider,
+                                gatewayModel = headers.model,
+                                gatewayFallbackCount = headers.fallbackCount,
+                                gatewayCacheStatus = headers.cacheStatus,
+                                viaSmartGateway = true,
+                                gatewayAuthStage = headers.authStage,
+                                gatewayAuthMode = headers.authMode,
+                                gatewayReasoningApplied = headers.reasoningApplied,
+                                gatewayMaxTokens = headers.maxTokens
+                            )
                         )
                     )
-                )
-                close()
+                    close()
+                    true
+                }
+                if (completed) break
             }
         } catch (err: ProviderException) {
             close(err)
@@ -420,15 +777,15 @@ open class SmartGatewayAdapter(
             close(wrapNetworkException(err))
         }
 
-        awaitClose { call.cancel() }
+        awaitClose { activeCall?.cancel() }
     }
 
     override suspend fun generateChat(request: ProviderRequest): ProviderCompletionResult =
         withContext(Dispatchers.IO) {
             val startMs = System.currentTimeMillis()
             val base = normalizedBaseUrl()
-            val token = clientTokenProvider()?.trim().orEmpty()
-            if (!AppPreferences.isValidGatewayUrl(base) || token.isEmpty()) {
+            val initialCred = resolveCredential(forceRefresh = false)
+            if (!AppPreferences.isValidGatewayUrl(base) || initialCred == null) {
                 throw ProviderException(
                     httpCode = null,
                     isAuthFailure = true,
@@ -436,7 +793,11 @@ open class SmartGatewayAdapter(
                     message = "Smart Gateway is not configured."
                 )
             }
-            val guardDecision = FreeTierGuard.validate(request.model, isProviderConfigured = true)
+            val guardDecision = FreeTierGuard.validate(
+                request.model,
+                isProviderConfigured = true,
+                allowDirectGeminiFallback = request.model.hostingProvider == HostingProvider.GEMINI_PLATFORM_DIRECT
+            )
             if (guardDecision is GuardDecision.Rejected) {
                 throw ProviderException(
                     httpCode = 403,
@@ -446,87 +807,99 @@ open class SmartGatewayAdapter(
             }
 
             val payload = buildGatewayPayload(request, stream = false)
-            val isFast = !request.isBuildMode &&
-                request.thinkingMode == com.example.data.models.ThinkingMode.NORMAL &&
-                request.powerStop == com.example.data.models.PowerStop.DEFAULT
-            val readMs = when {
-                request.timeoutMs < 15_000L -> request.timeoutMs.coerceAtLeast(50L)
-                isFast -> 15_000L
-                else -> request.timeoutMs.coerceIn(35_000L, 90_000L)
-            }
-            val callMs = when {
-                request.timeoutMs < 15_000L -> request.timeoutMs.coerceAtLeast(50L)
-                isFast -> 30_000L
-                else -> (request.timeoutMs + 15_000L).coerceIn(75_000L, 120_000L)
-            }
-            val okClient = client.newBuilder()
-                .connectTimeout(if (isFast) 8_000L else 10_000L, TimeUnit.MILLISECONDS)
-                .readTimeout(readMs, TimeUnit.MILLISECONDS)
-                .callTimeout(callMs, TimeUnit.MILLISECONDS)
-                .build()
-            val httpRequest = Request.Builder()
-                .url("$base/v1/chat/completions")
-                .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
-                .header("Authorization", "Bearer $token")
-                .header("Accept", "application/json")
-                .header("Content-Type", "application/json")
-                .build()
+            val okClient = buildStreamingClientFor(request)
 
+            var currentCred: GatewayAuthCredential = initialCred
+            var retriedAuth = false
             try {
-                okClient.newCall(httpRequest).execute().use { resp ->
-                    val raw = resp.body?.string().orEmpty()
-                    val headers = parseTelemetryHeaders(resp.headers::get, System.currentTimeMillis() - startMs)
-                    if (!resp.isSuccessful) {
-                        throw ProviderException(
-                            httpCode = resp.code,
-                            isRateLimit = resp.code == 429,
-                            isAuthFailure = resp.code == 401 || resp.code == 403,
-                            isTransient = resp.code >= 500 || resp.code == 429,
-                            isGatewayFallbackEligible = isFallbackEligibleStatus(resp.code, raw),
-                            message = describeGatewayFailure(resp.code, raw)
+                while (true) {
+                    val httpRequest = Request.Builder()
+                        .url("$base/v1/chat/completions")
+                        .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+                        .applyGatewayHeaders(currentCred.token, accept = "application/json")
+                        .header("Content-Type", "application/json")
+                        .build()
+
+                    val completion = okClient.newCall(httpRequest).execute().use { resp ->
+                        val raw = resp.body?.string().orEmpty()
+                        val headers = parseTelemetryHeaders(resp.headers::get, System.currentTimeMillis() - startMs)
+                        if (!resp.isSuccessful) {
+                            if (resp.code == 401 && !retriedAuth && currentCred.authMode == AUTH_MODE_FIREBASE_JWT) {
+                                val refreshed = resolveCredential(forceRefresh = true)
+                                if (refreshed != null && refreshed.token != currentCred.token) {
+                                    currentCred = refreshed
+                                    retriedAuth = true
+                                    return@use null
+                                }
+                            }
+                            throw ProviderException(
+                                httpCode = resp.code,
+                                isRateLimit = resp.code == 429,
+                                isAuthFailure = resp.code == 401 || resp.code == 403,
+                                isTransient = resp.code >= 500 || resp.code == 429,
+                                isGatewayFallbackEligible = isFallbackEligibleStatus(resp.code, raw),
+                                message = describeGatewayFailure(resp.code, raw)
+                            )
+                        }
+                        val json = JSONObject(raw)
+                        val choices = json.optJSONArray("choices")
+                        val message = choices?.optJSONObject(0)?.optJSONObject("message")
+                        val rawText = message?.optString("content").orEmpty()
+                        val splitter = InlineThinkStreamSplitter()
+                        val piece = splitter.process(rawText)
+                        val tail = splitter.flush()
+                        val text = piece.text + tail.text
+
+                        val usage = json.optJSONObject("usage")
+                        val promptTokens = usage?.takeIf { it.has("prompt_tokens") }?.optInt("prompt_tokens")
+                            ?: estimateTokens(request.prompt + request.systemInstruction.orEmpty())
+                        val completionTokens = usage?.takeIf { it.has("completion_tokens") }?.optInt("completion_tokens")
+                            ?: estimateTokens(text)
+                        val returnedModel = json.optString("model").takeIf { it.isNotBlank() }
+                        val totalLatency = if (headers.latencyMs > 0L) headers.latencyMs else (System.currentTimeMillis() - startMs)
+                        val appliedReasoning = headers.reasoningApplied
+                            ?: if (request.reasoningEnabled == false) "off" else resolveRequestedEffort(request)
+
+                        _telemetryFlow.value = ProviderTelemetrySnapshot(
+                            activeMode = "Gateway",
+                            activeProvider = headers.provider ?: "smart-gateway",
+                            activeModel = headers.model ?: returnedModel ?: request.model.officialModelId,
+                            lastLatencyMs = totalLatency,
+                            lastFallbackCount = headers.fallbackCount,
+                            lastCacheStatus = headers.cacheStatus,
+                            lastPromptTokens = promptTokens,
+                            lastCompletionTokens = completionTokens,
+                            lastAuthStage = headers.authStage,
+                            lastAuthMode = headers.authMode,
+                            lastReasoningApplied = appliedReasoning,
+                            lastMaxTokens = headers.maxTokens,
+                            fallbackBanner = null,
+                            updatedAtMs = System.currentTimeMillis()
+                        )
+
+                        ProviderCompletionResult(
+                            text = text,
+                            promptTokens = promptTokens,
+                            completionTokens = completionTokens,
+                            quotaNote = "Smart Gateway Free Pool (\$0.00)",
+                            latencyMs = totalLatency,
+                            appliedReasoningConfig = appliedReasoning,
+                            serverReturnedModelId = headers.model ?: returnedModel,
+                            rawServerModelId = returnedModel,
+                            gatewayProvider = headers.provider,
+                            gatewayModel = headers.model,
+                            gatewayFallbackCount = headers.fallbackCount,
+                            gatewayCacheStatus = headers.cacheStatus,
+                            viaSmartGateway = true,
+                            gatewayAuthStage = headers.authStage,
+                            gatewayAuthMode = headers.authMode,
+                            gatewayReasoningApplied = headers.reasoningApplied,
+                            gatewayMaxTokens = headers.maxTokens
                         )
                     }
-                    val json = JSONObject(raw)
-                    val choices = json.optJSONArray("choices")
-                    val message = choices?.optJSONObject(0)?.optJSONObject("message")
-                    val text = message?.optString("content").orEmpty()
-                    val usage = json.optJSONObject("usage")
-                    val promptTokens = usage?.takeIf { it.has("prompt_tokens") }?.optInt("prompt_tokens")
-                        ?: estimateTokens(request.prompt + request.systemInstruction.orEmpty())
-                    val completionTokens = usage?.takeIf { it.has("completion_tokens") }?.optInt("completion_tokens")
-                        ?: estimateTokens(text)
-                    val returnedModel = json.optString("model").takeIf { it.isNotBlank() }
-                    val totalLatency = if (headers.latencyMs > 0L) headers.latencyMs else (System.currentTimeMillis() - startMs)
-
-                    _telemetryFlow.value = ProviderTelemetrySnapshot(
-                        activeMode = "Gateway",
-                        activeProvider = headers.provider ?: "smart-gateway",
-                        activeModel = headers.model ?: returnedModel ?: request.model.officialModelId,
-                        lastLatencyMs = totalLatency,
-                        lastFallbackCount = headers.fallbackCount,
-                        lastCacheStatus = headers.cacheStatus,
-                        lastPromptTokens = promptTokens,
-                        lastCompletionTokens = completionTokens,
-                        fallbackBanner = null,
-                        updatedAtMs = System.currentTimeMillis()
-                    )
-
-                    ProviderCompletionResult(
-                        text = text,
-                        promptTokens = promptTokens,
-                        completionTokens = completionTokens,
-                        quotaNote = "Smart Gateway Free Pool (\$0.00)",
-                        latencyMs = totalLatency,
-                        appliedReasoningConfig = if (request.reasoningEnabled == false) "Reasoning Off" else request.thinkingMode.name,
-                        serverReturnedModelId = headers.model ?: returnedModel,
-                        rawServerModelId = returnedModel,
-                        gatewayProvider = headers.provider,
-                        gatewayModel = headers.model,
-                        gatewayFallbackCount = headers.fallbackCount,
-                        gatewayCacheStatus = headers.cacheStatus,
-                        viaSmartGateway = true
-                    )
+                    if (completion != null) return@withContext completion
                 }
+                throw ProviderException(httpCode = null, message = "Smart Gateway request exited without response.")
             } catch (err: ProviderException) {
                 throw err
             } catch (err: Exception) {
@@ -556,11 +929,16 @@ open class SmartGatewayAdapter(
             messages.put(JSONObject().put("role", "user").put("content", request.prompt))
         }
 
-        val routedModel = when {
-            request.imageBitmap != null -> "vision"
-            request.isBuildMode -> "coding"
-            else -> "auto"
-        }
+        val routedModel = resolveGatewayModelSlug(request)
+        val requestedEffort = resolveRequestedEffort(request)
+        val sanitized = RequestParameterSanitizer.sanitize(
+            provider = request.model.hostingProvider,
+            officialModelId = request.model.officialModelId,
+            requestedEffort = requestedEffort,
+            isBuildMode = request.isBuildMode,
+            jsonModeOrToolsEnabled = request.jsonOutputMode,
+            requestedMaxTokens = request.maxOutputTokens
+        )
 
         val payload = JSONObject()
             .put("model", routedModel)
@@ -571,15 +949,45 @@ open class SmartGatewayAdapter(
             .coerceIn(AppPreferences.MIN_TEMPERATURE, AppPreferences.MAX_TEMPERATURE)
         payload.put("temperature", safeTemp)
 
-        val safeMaxTokens = (request.maxOutputTokens ?: AppPreferences.DEFAULT_MAX_OUTPUT_TOKENS)
-            .coerceIn(AppPreferences.MIN_OUTPUT_TOKENS, AppPreferences.MAX_FREE_OUTPUT_TOKENS)
-        payload.put("max_tokens", safeMaxTokens)
+        // Preserve full reasoning/build output budgets up to Worker ceiling (32,768).
+        val requestedTokens = request.maxOutputTokens
+            ?: if (request.isBuildMode || request.powerStop != PowerStop.DEFAULT) {
+                maxOf(sanitized.maxOutputTokens, DEFAULT_REASONING_MAX_TOKENS)
+            } else {
+                maxOf(sanitized.maxOutputTokens, DEFAULT_GATEWAY_MAX_TOKENS)
+            }
+        payload.put("max_tokens", requestedTokens.coerceIn(AppPreferences.MIN_OUTPUT_TOKENS, MAX_GATEWAY_OUTPUT_TOKENS))
 
         if (request.jsonOutputMode && request.model.supportedModalities.contains(ModelModality.JSON_MODE)) {
             payload.put("response_format", JSONObject().put("type", "json_object"))
         }
+
+        // Complete Thinking / Reasoning Pass-Through (never silently stripped).
         if (request.reasoningEnabled == false) {
-            payload.put("include_reasoning", false)
+            payload.put("reasoning", JSONObject().put("exclude", true))
+            payload.put("reasoning_effort", "none")
+        } else {
+            val effectiveEffort = sanitized.reasoningEffort
+                ?: sanitized.thinkingLevel
+                ?: requestedEffort
+            payload.put("reasoning_effort", effectiveEffort)
+            payload.put(
+                "reasoning",
+                JSONObject()
+                    .put("enabled", true)
+                    .put("effort", effectiveEffort)
+            )
+            if (sanitized.thinkingLevel != null ||
+                sanitized.spec.paramStyle == ReasoningParamStyle.GEMINI_THINKING_LEVEL ||
+                sanitized.spec.paramStyle == ReasoningParamStyle.GEMMA4_THINKING_LEVEL
+            ) {
+                payload.put("thinking_level", sanitized.thinkingLevel ?: effectiveEffort)
+            }
+            if (!sanitized.groqReasoningFormat.isNullOrBlank()) {
+                payload.put("reasoning_format", sanitized.groqReasoningFormat)
+            } else if (request.model.hostingProvider == HostingProvider.GROQ) {
+                payload.put("reasoning_format", "parsed")
+            }
         }
         return payload
     }
@@ -608,7 +1016,181 @@ open class SmartGatewayAdapter(
 
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
+        private val secureRandom = SecureRandom()
+        const val DEFAULT_APP_PACKAGE = "com.aistudio.supermixed.qxmkzv"
+        const val AUTH_MODE_MASTER_TOKEN = "master_token"
+        const val AUTH_MODE_FIREBASE_JWT = "firebase_jwt"
         const val GATEWAY_BUSY_FALLBACK_NOTICE = "Gateway busy — switched to Direct Mode"
+        const val STREAM_CONNECT_TIMEOUT_SECONDS = 15L
+        const val STREAM_READ_TIMEOUT_SECONDS = 120L
+        const val STREAM_WRITE_TIMEOUT_SECONDS = 30L
+        const val STREAM_CALL_TIMEOUT_SECONDS = 300L
+        const val DEFAULT_GATEWAY_MAX_TOKENS = 8_192
+        const val DEFAULT_REASONING_MAX_TOKENS = 16_384
+        const val MAX_GATEWAY_OUTPUT_TOKENS = 32_768
+        private val VIRTUAL_ROUTING_SLUGS = setOf("auto", "coding", "fast", "vision", "super-mixed")
+
+        fun generateVerifyNonce(): String {
+            val bytes = ByteArray(16)
+            secureRandom.nextBytes(bytes)
+            return bytes.joinToString("") { "%02x".format(it) }
+        }
+
+        fun resolveRequestedEffort(request: ProviderRequest): String {
+            if (request.reasoningEnabled == false) return "none"
+            return when (request.thinkingMode) {
+                ThinkingMode.SUPER_EXTREME -> "xhigh"
+                ThinkingMode.CRITICAL -> "high"
+                ThinkingMode.HIGH -> if (request.powerStop == PowerStop.ULTIMATE_MAX_POWER) "xhigh" else "high"
+                ThinkingMode.NORMAL -> when (request.powerStop) {
+                    PowerStop.ULTIMATE_MAX_POWER -> "high"
+                    PowerStop.MAXIMUM_POWER -> "medium"
+                    PowerStop.DEFAULT -> if (request.isBuildMode) "high" else "low"
+                }
+            }
+        }
+
+        /**
+         * Extracts upstream reasoning text across all standard formats:
+         * `reasoning_content`, `reasoning`, and `reasoning_details` (`summary` / `text`).
+         */
+        fun extractReasoningText(obj: JSONObject?): String {
+            if (obj == null) return ""
+            val direct = obj.optString("reasoning_content").takeIf { it.isNotEmpty() && it != "null" }
+                ?: obj.optString("reasoning").takeIf { it.isNotEmpty() && it != "null" }
+            if (direct != null) return direct
+
+            val details = obj.optJSONArray("reasoning_details") ?: return ""
+            val sb = StringBuilder()
+            for (i in 0 until details.length()) {
+                val item = details.optJSONObject(i) ?: continue
+                val text = item.optString("text").takeIf { it.isNotEmpty() && it != "null" }
+                    ?: item.optString("summary").takeIf { it.isNotEmpty() && it != "null" }
+                if (text != null) {
+                    if (sb.isNotEmpty()) sb.append("\n")
+                    sb.append(text)
+                }
+            }
+            return sb.toString()
+        }
+
+        private fun parseStagesJson(arr: JSONArray?): List<GatewayStageResult> {
+            if (arr == null) return emptyList()
+            val list = mutableListOf<GatewayStageResult>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                list.add(
+                    GatewayStageResult(
+                        stage = obj.optInt("stage", i + 1),
+                        name = obj.optString("name", "STAGE_${i + 1}"),
+                        passed = obj.optBoolean("passed", false),
+                        latencyMs = obj.optLong("latency_ms", 0L),
+                        detail = obj.optString("detail", "")
+                    )
+                )
+            }
+            return list
+        }
+
+        private fun parseLiveProbesJson(arr: JSONArray?): List<GatewayLiveProbeResult> {
+            if (arr == null) return emptyList()
+            val list = mutableListOf<GatewayLiveProbeResult>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val provider = obj.optString("provider").trim()
+                if (provider.isEmpty()) continue
+                list.add(
+                    GatewayLiveProbeResult(
+                        provider = provider,
+                        ok = obj.optBoolean("ok", false),
+                        httpStatus = obj.optInt("http_status", 0),
+                        latencyMs = obj.optLong("latency_ms", 0L),
+                        workingKeys = obj.optInt("working_keys", 0),
+                        totalKeys = obj.optInt("total_keys", 0)
+                    )
+                )
+            }
+            return list
+        }
+
+        fun resolveGatewayModelSlug(request: ProviderRequest): String {
+            if (request.imageBitmap != null) return "vision"
+            val official = request.model.officialModelId.trim()
+            if (official.isNotEmpty() && official.lowercase() !in VIRTUAL_ROUTING_SLUGS) {
+                val providerSlug = when (request.model.hostingProvider) {
+                    HostingProvider.GROQ -> "groq"
+                    HostingProvider.FIREBASE_AI_LOGIC,
+                    HostingProvider.GEMINI_PLATFORM_DIRECT -> "gemini"
+                    HostingProvider.CEREBRAS -> "cerebras"
+                    HostingProvider.OPENROUTER_FREE -> "openrouter"
+                    HostingProvider.MISTRAL_DIRECT -> "mistral"
+                    HostingProvider.NVIDIA_NIM -> "nvidia_nim"
+                    else -> null
+                }
+                if (providerSlug != null) {
+                    if (providerSlug == "openrouter" && official.equals("openrouter/free", ignoreCase = true)) {
+                        return "openrouter/free"
+                    }
+                    return if (official.startsWith("$providerSlug/", ignoreCase = true)) {
+                        official
+                    } else {
+                        "$providerSlug/$official"
+                    }
+                }
+                return official
+            }
+            return if (request.isBuildMode) "coding" else "auto"
+        }
+
+        fun parseRemoteModelsJson(raw: String): List<ModelRegistry.RemoteGatewayModel> {
+            val json = JSONObject(raw)
+            val arr = json.optJSONArray("data") ?: JSONArray()
+            val parsed = mutableListOf<ModelRegistry.RemoteGatewayModel>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                if (obj.has("available") && !obj.optBoolean("available", true)) continue
+                val id = obj.optString("id").trim()
+                if (id.isEmpty()) continue
+                val provider = obj.optString("provider").ifBlank {
+                    id.substringBefore('/', "")
+                }
+                val modelId = obj.optString("model_id").ifBlank {
+                    if (id.contains('/') && id.substringBefore('/').lowercase() == provider.lowercase()) {
+                        id.substringAfter('/')
+                    } else {
+                        id
+                    }
+                }
+                val isFree = obj.optBoolean("free_tier", true)
+                val capsArr = obj.optJSONArray("capabilities")
+                val caps = mutableSetOf<String>()
+                if (capsArr != null) {
+                    for (j in 0 until capsArr.length()) {
+                        val c = capsArr.optString(j).trim().lowercase()
+                        if (c.isNotEmpty()) caps.add(c)
+                    }
+                }
+                val supportsVision = obj.optBoolean("supports_vision", false) || ("vision" in caps)
+                val supportsJson = obj.optBoolean("supports_json", false) ||
+                    ("json" in caps) || ("json_mode" in caps)
+                val displayName = obj.optString("display_name")
+                    .ifBlank { obj.optString("name") }
+                    .ifBlank { id }
+                parsed.add(
+                    ModelRegistry.RemoteGatewayModel(
+                        id = id,
+                        provider = provider,
+                        modelId = modelId,
+                        displayName = displayName,
+                        isFree = isFree,
+                        contextWindow = obj.optInt("context_window", 131_072),
+                        supportsVision = supportsVision,
+                        supportsJson = supportsJson
+                    )
+                )
+            }
+            return parsed
+        }
 
         fun defaultGatewayClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(10, TimeUnit.SECONDS)
@@ -622,17 +1204,30 @@ open class SmartGatewayAdapter(
             headerLookup: (String) -> String?,
             fallbackLatencyMs: Long = 0L
         ): GatewayTelemetryHeaders {
-            val provider = headerLookup("X-Gateway-Provider")?.trim()?.takeIf { it.isNotEmpty() }
-            val model = headerLookup("X-Gateway-Model")?.trim()?.takeIf { it.isNotEmpty() }
+            val provider = headerLookup("X-Upstream-Provider")?.trim()?.takeIf { it.isNotEmpty() }
+                ?: headerLookup("X-Gateway-Provider")?.trim()?.takeIf { it.isNotEmpty() }
+            val model = headerLookup("X-Upstream-Model")?.trim()?.takeIf { it.isNotEmpty() }
+                ?: headerLookup("X-Gateway-Model")?.trim()?.takeIf { it.isNotEmpty() }
             val fallbackCount = headerLookup("X-Gateway-Fallback-Count")?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0
             val cacheStatus = headerLookup("X-Gateway-Cache-Status")?.trim()?.takeIf { it.isNotEmpty() }
             val latencyMs = headerLookup("X-Gateway-Latency-Ms")?.trim()?.toLongOrNull()?.coerceAtLeast(0L) ?: fallbackLatencyMs
+            val authStage = headerLookup("X-Gateway-Auth-Stage")?.trim()?.takeIf { it.isNotEmpty() }
+                ?: headerLookup("X-Gateway-Verified")?.trim()?.takeIf { it.isNotEmpty() }
+            val authMode = headerLookup("X-Gateway-Auth-Mode")?.trim()?.takeIf { it.isNotEmpty() }
+            val reasoningApplied = headerLookup("X-Reasoning-Effort")?.trim()?.takeIf { it.isNotEmpty() }
+                ?: headerLookup("X-Gateway-Reasoning-Applied")?.trim()?.takeIf { it.isNotEmpty() }
+            val maxTokens = headerLookup("X-Max-Tokens-Applied")?.trim()?.toIntOrNull()?.takeIf { it > 0 }
+                ?: headerLookup("X-Gateway-Max-Tokens")?.trim()?.toIntOrNull()?.takeIf { it > 0 }
             return GatewayTelemetryHeaders(
                 provider = provider,
                 model = model,
                 fallbackCount = fallbackCount,
                 cacheStatus = cacheStatus,
-                latencyMs = latencyMs
+                latencyMs = latencyMs,
+                authStage = authStage,
+                authMode = authMode,
+                reasoningApplied = reasoningApplied,
+                maxTokens = maxTokens
             )
         }
 
@@ -646,8 +1241,8 @@ open class SmartGatewayAdapter(
                 return "Cloudflare Worker free request limit reached (Error 1027)."
             }
             return when (httpCode) {
-                401 -> "Gateway rejected Client Token (HTTP 401)."
-                403 -> "Gateway blocked request (HTTP 403 — check \$0.00 free-tier policy or token)."
+                401 -> "Gateway rejected credentials (HTTP 401)."
+                403 -> "Gateway blocked request (HTTP 403 — check \$0.00 free-tier policy or auth)."
                 429 -> "Smart Gateway rate limited (HTTP 429)."
                 in 500..599 -> "Smart Gateway error (HTTP $httpCode)."
                 else -> "Smart Gateway returned HTTP $httpCode."

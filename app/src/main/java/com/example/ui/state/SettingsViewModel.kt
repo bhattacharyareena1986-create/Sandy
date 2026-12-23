@@ -56,6 +56,7 @@ import com.example.repositories.ConversationRepository
 import com.example.repositories.FirestoreSyncRepository
 import com.example.repositories.NetMode
 import com.example.providers.GatewayHealthResult
+import com.example.providers.GatewayVerificationResult
 import com.example.repositories.WorkspaceBackupManager
 import com.example.security.FirebaseReadiness
 import com.example.security.GoogleAuthManager
@@ -168,7 +169,8 @@ data class SettingsUiState(
     val isGatewayTokenSaved: Boolean = false,
     val gatewayTokenMaskedPreview: String? = null,
     val isTestingGateway: Boolean = false,
-    val gatewayHealthResult: GatewayHealthResult? = null
+    val gatewayHealthResult: GatewayHealthResult? = null,
+    val gatewayVerification: GatewayVerificationResult? = null
 )
 
 class SettingsViewModel(
@@ -195,7 +197,8 @@ class SettingsViewModel(
     private val gitHubApkBuilderService: com.example.workspace.GitHubApkBuilderService = com.example.workspace.GitHubApkBuilderService(),
     private val networkMonitor: NetworkMonitor? = null,
     private val liveNetEngine: LiveNetEngine? = null,
-    private val workspaceBackupManager: WorkspaceBackupManager? = null
+    private val workspaceBackupManager: WorkspaceBackupManager? = null,
+    private val preferencesSyncUpdater: ((AppPreferences) -> AppPreferences) -> Unit = {}
 ) : ViewModel() {
 
     private val probeResultsByModel = mutableMapOf<String, ModelProbeResult>()
@@ -294,6 +297,13 @@ class SettingsViewModel(
                 }
             }
         }
+        providerManager.smartGatewayAdapter?.let { gw ->
+            viewModelScope.launch {
+                gw.verificationFlow.collect { vRes ->
+                    _uiState.update { it.copy(gatewayVerification = vRes) }
+                }
+            }
+        }
     }
 
     fun refreshAll() {
@@ -308,8 +318,16 @@ class SettingsViewModel(
             HostingProvider.MISTRAL_DIRECT,
             HostingProvider.CEREBRAS
         ).map { provider ->
-            val rawKey = if (provider.requiresUserApiKey) credentialStore.getApiKey(provider) else null
-            val isConf = if (provider.requiresUserApiKey) !rawKey.isNullOrBlank() else (provider in configured)
+            val rawKey = if (
+                provider.requiresUserApiKey ||
+                provider == HostingProvider.FIREBASE_AI_LOGIC ||
+                provider == HostingProvider.GEMINI_PLATFORM_DIRECT
+            ) {
+                credentialStore.getApiKey(provider)
+            } else {
+                null
+            }
+            val isConf = !rawKey.isNullOrBlank() || (provider in configured)
             val existing = _uiState.value.providers.find { it.provider == provider }
             ProviderUiItem(
                 provider = provider,
@@ -782,10 +800,49 @@ class SettingsViewModel(
         }
     }
 
+    /**
+     * Routes a smart-pasted key directly to [provider], refreshes all models/health snapshots,
+     * and returns the updated active model count.
+     */
+    fun saveSmartProviderKey(provider: HostingProvider, rawKey: String): Int {
+        val clean = rawKey.trim()
+        if (clean.isBlank()) return 0
+        if (provider == HostingProvider.GEMINI_PLATFORM_DIRECT || provider == HostingProvider.FIREBASE_AI_LOGIC) {
+            credentialStore.saveGeminiApiKey(clean)
+        } else {
+            credentialStore.saveApiKey(provider, clean)
+        }
+        refreshAll()
+        val label = com.example.security.ApiKeyPrefixDetector.friendlyLabel(provider)
+        val activeCount = _uiState.value.activeFusedModelsCount
+            .coerceAtLeast(_uiState.value.topRankedModels.count { it.isSelectable })
+        _uiState.update {
+            it.copy(feedbackBanner = "Saved to $label • $activeCount Models Active")
+        }
+        return activeCount
+    }
+
+    fun exportEncryptedVault(pin: String): Result<String> =
+        com.example.security.EncryptedKeyVaultManager.exportFromStore(credentialStore, pin)
+
+    fun restoreEncryptedVault(vaultJson: String, pin: String): Result<Int> =
+        com.example.security.EncryptedKeyVaultManager.restoreIntoStore(credentialStore, vaultJson, pin)
+            .onSuccess { restoredCount ->
+                refreshAll()
+                val activeCount = _uiState.value.activeFusedModelsCount
+                    .coerceAtLeast(_uiState.value.topRankedModels.count { it.isSelectable })
+                _uiState.update {
+                    it.copy(
+                        feedbackBanner = "Restored $restoredCount API key${if (restoredCount == 1) "" else "s"} • $activeCount Models Active"
+                    )
+                }
+            }
+
     fun testActiveApis() {
         viewModelScope.launch {
+            val configured = providerManager.getConfiguredProviders()
             val targetProviders = FormulaFusionRegistry.primaryFreeProviders.filter { provider ->
-                !provider.requiresUserApiKey || !credentialStore.getApiKey(provider).isNullOrBlank()
+                provider in configured || !credentialStore.getApiKey(provider).isNullOrBlank()
             }
             if (targetProviders.isEmpty()) {
                 _uiState.update {
@@ -1449,7 +1506,8 @@ class SettingsViewModel(
         private val modelVerificationRunner: ModelVerificationRunner? = null,
         private val networkMonitor: NetworkMonitor? = null,
         private val liveNetEngine: LiveNetEngine? = null,
-        private val workspaceBackupManager: WorkspaceBackupManager? = null
+        private val workspaceBackupManager: WorkspaceBackupManager? = null,
+        private val preferencesSyncUpdater: ((AppPreferences) -> AppPreferences) -> Unit = {}
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -1476,7 +1534,8 @@ class SettingsViewModel(
                 modelVerificationRunner = modelVerificationRunner,
                 networkMonitor = networkMonitor,
                 liveNetEngine = liveNetEngine,
-                workspaceBackupManager = workspaceBackupManager
+                workspaceBackupManager = workspaceBackupManager,
+                preferencesSyncUpdater = preferencesSyncUpdater
             ) as T
         }
     }
@@ -1520,10 +1579,10 @@ class SettingsViewModel(
     }
 
     fun setConnectionMode(mode: ConnectionMode) {
+        preferencesSyncUpdater { it.copy(connectionMode = mode) }
+        refreshAll()
         viewModelScope.launch {
             preferencesRepository.setConnectionMode(mode)
-            providerManager.refreshConfigurationStates()
-            refreshAll()
             _uiState.update {
                 it.copy(feedbackBanner = "Connection mode switched to ${mode.label}.")
             }
@@ -1538,11 +1597,27 @@ class SettingsViewModel(
             }
             return
         }
+        val autoSwitchToGateway = normalized.isNotEmpty()
+        preferencesSyncUpdater { current ->
+            current.copy(
+                gatewayBaseUrl = normalized,
+                connectionMode = if (autoSwitchToGateway) ConnectionMode.SMART_GATEWAY else current.connectionMode
+            )
+        }
+        refreshAll()
         viewModelScope.launch {
             preferencesRepository.setGatewayBaseUrl(normalized)
-            providerManager.refreshConfigurationStates()
+            if (autoSwitchToGateway) {
+                preferencesRepository.setConnectionMode(ConnectionMode.SMART_GATEWAY)
+            }
             _uiState.update {
-                it.copy(feedbackBanner = if (normalized.isEmpty()) "Gateway URL cleared." else "Gateway URL saved.")
+                it.copy(
+                    feedbackBanner = if (normalized.isEmpty()) {
+                        "Gateway URL cleared."
+                    } else {
+                        "Gateway URL saved • Smart Gateway active."
+                    }
+                )
             }
         }
     }
@@ -1550,32 +1625,125 @@ class SettingsViewModel(
     fun saveGatewayClientToken(rawToken: String) {
         credentialStore.saveGatewayClientToken(rawToken)
         val saved = credentialStore.getGatewayClientToken()
-        providerManager.refreshConfigurationStates()
-        _uiState.update {
-            it.copy(
-                isGatewayTokenSaved = !saved.isNullOrBlank(),
-                gatewayTokenMaskedPreview = saved?.let { tok -> maskSecret(tok) },
-                feedbackBanner = if (saved.isNullOrBlank()) "Gateway token cleared." else "Gateway token encrypted and saved."
-            )
+        val hasValidUrl = AppPreferences.isValidGatewayUrl(
+            AppPreferences.effectiveGatewayBaseUrl(preferences.value)
+        )
+        val shouldSwitch = !saved.isNullOrBlank() && hasValidUrl
+        if (shouldSwitch) {
+            preferencesSyncUpdater { it.copy(connectionMode = ConnectionMode.SMART_GATEWAY) }
+        }
+        refreshAll()
+        viewModelScope.launch {
+            if (shouldSwitch) {
+                preferencesRepository.setConnectionMode(ConnectionMode.SMART_GATEWAY)
+            }
+            _uiState.update {
+                it.copy(
+                    isGatewayTokenSaved = !saved.isNullOrBlank(),
+                    gatewayTokenMaskedPreview = saved?.let { tok -> maskSecret(tok) },
+                    feedbackBanner = if (saved.isNullOrBlank()) {
+                        "Gateway token cleared."
+                    } else {
+                        "Gateway token encrypted and saved."
+                    }
+                )
+            }
         }
     }
 
     fun setAutoFallbackToDirect(enabled: Boolean) {
+        preferencesSyncUpdater { it.copy(autoFallbackToDirect = enabled) }
         viewModelScope.launch {
             preferencesRepository.setAutoFallbackToDirect(enabled)
         }
     }
 
+    fun saveConnectAndVerifyGateway(rawUrl: String, rawToken: String) {
+        val trimmedUrl = AppPreferences.normalizeGatewayUrl(rawUrl)
+        if (trimmedUrl.isNotEmpty() && !AppPreferences.isValidGatewayUrl(trimmedUrl)) {
+            _uiState.update {
+                it.copy(feedbackBanner = "Gateway URL must use https:// (e.g., https://my-gw.workers.dev).")
+            }
+            return
+        }
+        if (rawToken.isNotBlank()) {
+            credentialStore.saveGatewayClientToken(rawToken)
+        }
+        val savedToken = credentialStore.getGatewayClientToken()
+        val effectiveUrl = if (trimmedUrl.isNotEmpty()) {
+            trimmedUrl
+        } else {
+            AppPreferences.effectiveGatewayBaseUrl(preferences.value)
+        }
+        val hasValidUrl = AppPreferences.isValidGatewayUrl(effectiveUrl)
+        preferencesSyncUpdater { current ->
+            current.copy(
+                gatewayBaseUrl = if (trimmedUrl.isNotEmpty()) trimmedUrl else current.gatewayBaseUrl,
+                connectionMode = if (hasValidUrl) ConnectionMode.SMART_GATEWAY else current.connectionMode
+            )
+        }
+        _uiState.update {
+            it.copy(
+                isGatewayTokenSaved = !savedToken.isNullOrBlank(),
+                gatewayTokenMaskedPreview = savedToken?.let { tok -> maskSecret(tok) },
+                isTestingGateway = true,
+                gatewayHealthResult = null
+            )
+        }
+        viewModelScope.launch {
+            if (trimmedUrl.isNotEmpty()) {
+                preferencesRepository.setGatewayBaseUrl(trimmedUrl)
+            }
+            if (hasValidUrl) {
+                preferencesRepository.setConnectionMode(ConnectionMode.SMART_GATEWAY)
+            }
+            val verify = providerManager.smartGatewayAdapter?.verifyFiveStageGatewayAccess(liveProbe = true)
+            val health = providerManager.testGatewayAndSyncModels()
+            refreshAll()
+            val activeCount = _uiState.value.activeFusedModelsCount
+            val banner = buildString {
+                if (verify?.ok == true) {
+                    append(verify.message)
+                    append(" • ")
+                } else if (verify != null && !verify.message.isBlank()) {
+                    append("Stage ${verify.failedStage ?: "?"}/5 Failed: ${verify.message} • ")
+                }
+                append(health.message)
+                append(" • $activeCount model(s) ready")
+            }
+            _uiState.update {
+                it.copy(
+                    isTestingGateway = false,
+                    gatewayHealthResult = health,
+                    gatewayVerification = verify,
+                    feedbackBanner = banner
+                )
+            }
+        }
+    }
+
+    fun retryGatewayVerification() {
+        testGatewayAndSyncModels()
+    }
+
     fun testGatewayAndSyncModels() {
         viewModelScope.launch {
             _uiState.update { it.copy(isTestingGateway = true, gatewayHealthResult = null) }
+            val verify = providerManager.smartGatewayAdapter?.verifyFiveStageGatewayAccess(liveProbe = true)
             val result = providerManager.testGatewayAndSyncModels()
             refreshAll()
             _uiState.update {
                 it.copy(
                     isTestingGateway = false,
                     gatewayHealthResult = result,
-                    feedbackBanner = result.message
+                    gatewayVerification = verify,
+                    feedbackBanner = if (verify?.ok == true) {
+                        "${verify.message} • ${result.message}"
+                    } else if (verify != null) {
+                        "Stage ${verify.failedStage ?: "?"}/5 Failed: ${verify.message}"
+                    } else {
+                        result.message
+                    }
                 )
             }
         }

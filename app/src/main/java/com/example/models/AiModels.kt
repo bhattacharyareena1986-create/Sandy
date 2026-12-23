@@ -31,10 +31,10 @@ enum class HostingProvider(
     FIREBASE_AI_LOGIC(
         id = "firebase_ai_logic",
         providerId = ProviderId.GEMINI,
-        displayName = "Google Gemini (Firebase AI Logic)",
-        requiresUserApiKey = false,
-        defaultBaseUrl = "firebase://ai-logic",
-        docsUrl = "https://aistudio.google.com/docs/models"
+        displayName = "Google Gemini (Free API Key / Firebase)",
+        requiresUserApiKey = true,
+        defaultBaseUrl = "https://generativelanguage.googleapis.com/v1beta/",
+        docsUrl = "https://aistudio.google.com/apikey"
     ),
     OPENROUTER_FREE(
         id = "openrouter_free",

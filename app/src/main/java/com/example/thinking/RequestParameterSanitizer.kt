@@ -14,12 +14,13 @@ data class SanitizedRequestParams(
     val groqReasoningFormat: String? = null,
     val includeReasoning: Boolean? = null,
     val openRouterReasoningEnabled: Boolean? = null,
-    val maxOutputTokens: Int = 8192
+    val maxOutputTokens: Int = RequestParameterSanitizer.DEFAULT_OUTPUT_TOKENS
 )
 
 object RequestParameterSanitizer {
 
     const val MIN_CHAT_OUTPUT_TOKENS = 4096
+    const val DEFAULT_OUTPUT_TOKENS = 8192
     const val MIN_BUILD_OUTPUT_TOKENS = 16384
 
     fun sanitize(
@@ -36,9 +37,9 @@ object RequestParameterSanitizer {
         val floorTokens = if (isBuildMode) MIN_BUILD_OUTPUT_TOKENS else MIN_CHAT_OUTPUT_TOKENS
         val maxAllowed = if (isBuildMode) spec.maxBuildOutputTokens else spec.maxChatOutputTokens
         val safeMaxTokens = if (requestedMaxTokens != null) {
-            requestedMaxTokens.coerceIn(256, minOf(maxAllowed, MAX_STUDIO_FREE_TOKENS))
+            requestedMaxTokens.coerceIn(256, MAX_ALLOWED_OUTPUT_TOKENS)
         } else {
-            maxAllowed.coerceAtLeast(floorTokens).coerceAtMost(maxAllowed)
+            maxAllowed.coerceAtLeast(floorTokens).coerceAtMost(MAX_ALLOWED_OUTPUT_TOKENS)
         }
 
         return when (spec.paramStyle) {
@@ -172,15 +173,16 @@ object RequestParameterSanitizer {
     const val MIN_TEMPERATURE = 0.0
     const val DEFAULT_TEMPERATURE = 0.4
     const val MAX_TEMPERATURE = 1.5
-    const val MAX_STUDIO_FREE_TOKENS = 8192
+    const val MAX_ALLOWED_OUTPUT_TOKENS = 32768
+    const val MAX_STUDIO_FREE_TOKENS = MAX_ALLOWED_OUTPUT_TOKENS
 
     fun clampTemperature(value: Double?): Double =
         (value ?: DEFAULT_TEMPERATURE).coerceIn(MIN_TEMPERATURE, MAX_TEMPERATURE)
 
-    fun clampStudioMaxTokens(requested: Int?, isBuildMode: Boolean, specMax: Int): Int {
-        val effective = requested ?: if (isBuildMode) minOf(specMax, MAX_STUDIO_FREE_TOKENS) else MIN_CHAT_OUTPUT_TOKENS
-        val floor = if (requested != null) 256 else if (isBuildMode) MIN_BUILD_OUTPUT_TOKENS else MIN_CHAT_OUTPUT_TOKENS
-        val ceiling = if (requested != null) minOf(specMax, MAX_STUDIO_FREE_TOKENS) else specMax
+    fun clampStudioMaxTokens(requested: Int?, isBuildMode: Boolean, specMax: Int = MAX_ALLOWED_OUTPUT_TOKENS): Int {
+        val effective = requested ?: if (isBuildMode) minOf(specMax, MAX_ALLOWED_OUTPUT_TOKENS) else DEFAULT_OUTPUT_TOKENS
+        val floor = if (requested != null) 256 else if (isBuildMode) MIN_BUILD_OUTPUT_TOKENS else DEFAULT_OUTPUT_TOKENS
+        val ceiling = if (requested != null) MAX_ALLOWED_OUTPUT_TOKENS else minOf(specMax, MAX_ALLOWED_OUTPUT_TOKENS)
         return effective.coerceIn(minOf(floor, ceiling), maxOf(floor, ceiling))
     }
 

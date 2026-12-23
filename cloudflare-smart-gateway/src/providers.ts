@@ -8,6 +8,8 @@ import { clampMaxTokens } from "./security.js";
 
 export interface GatewayEnv {
   GATEWAY_CLIENT_TOKEN?: string;
+  FIREBASE_PROJECT_ID?: string;
+  ALLOWED_APP_PACKAGES?: string;
   GROQ_API_KEYS?: string;
   GEMINI_API_KEYS?: string;
   OPENROUTER_API_KEYS?: string;
@@ -37,13 +39,21 @@ export interface ChatCompletionRequestBody {
   reasoning_effort?: string;
   reasoning?: unknown;
   reasoning_format?: string;
+  thinking_level?: string;
+  include_reasoning?: boolean;
 }
 
 interface ProviderDefinition {
   directBaseUrl: string;
   cfGatewaySlug?: string;
   chatPath: string;
-  secretField: keyof GatewayEnv;
+  secretField:
+    | "GROQ_API_KEYS"
+    | "GEMINI_API_KEYS"
+    | "OPENROUTER_API_KEYS"
+    | "MISTRAL_API_KEYS"
+    | "CEREBRAS_API_KEYS"
+    | "NVIDIA_NIM_API_KEYS";
   extraHeaders?: (apiKey: string) => Record<string, string>;
 }
 
@@ -178,20 +188,80 @@ export function hasMultimodalImageContent(messages: ChatCompletionRequestBody["m
   return false;
 }
 
+export interface UpstreamPayloadResult {
+  payload: Record<string, unknown>;
+  reasoningApplied: string;
+  maxTokens: number;
+  hasReasoning: boolean;
+}
+
+export interface LiveProviderProbeResult {
+  provider: ProviderKey;
+  ok: boolean;
+  http_status: number;
+  latency_ms: number;
+  working_keys: number;
+  total_keys: number;
+}
+
+function extractRequestedEffort(body: ChatCompletionRequestBody): {
+  explicitlyOff: boolean;
+  effort: string | null;
+} {
+  const rawEffort = (
+    (typeof body.reasoning_effort === "string" && body.reasoning_effort.trim()) ||
+    (typeof body.thinking_level === "string" && body.thinking_level.trim()) ||
+    ""
+  ).toLowerCase();
+
+  const reasoningObj =
+    body.reasoning && typeof body.reasoning === "object" && !Array.isArray(body.reasoning)
+      ? (body.reasoning as Record<string, unknown>)
+      : null;
+
+  if (
+    body.include_reasoning === false ||
+    reasoningObj?.exclude === true ||
+    reasoningObj?.enabled === false ||
+    rawEffort === "none" ||
+    rawEffort === "off"
+  ) {
+    return { explicitlyOff: true, effort: rawEffort || "none" };
+  }
+
+  if (rawEffort) {
+    return { explicitlyOff: false, effort: rawEffort };
+  }
+
+  const objEffort =
+    typeof reasoningObj?.effort === "string" ? reasoningObj.effort.trim().toLowerCase() : "";
+  if (objEffort) {
+    return { explicitlyOff: objEffort === "none" || objEffort === "off", effort: objEffort };
+  }
+
+  if (reasoningObj?.enabled === true) {
+    return { explicitlyOff: false, effort: "medium" };
+  }
+
+  return { explicitlyOff: false, effort: null };
+}
+
 /**
  * Builds the sanitized upstream JSON payload without decoding/resizing media.
- * Strictly strips gateway-only fields before forwarding to providers.
+ * Strictly strips gateway-only fields while preserving reasoning power accurately per provider.
  */
-export function buildUpstreamPayload(
+export function buildUpstreamPayloadWithOptions(
   body: ChatCompletionRequestBody,
   provider: ProviderKey,
-  modelId: string
-): Record<string, unknown> {
+  modelId: string,
+  options: { stripReasoning?: boolean } = {}
+): UpstreamPayloadResult {
+  const maxTokens = clampMaxTokens(body.max_tokens);
   const payload: Record<string, unknown> = {
     model: modelId,
     messages: body.messages,
     stream: Boolean(body.stream),
-    max_tokens: clampMaxTokens(body.max_tokens)
+    max_tokens: maxTokens
   };
 
   if (typeof body.temperature === "number" && Number.isFinite(body.temperature)) {
@@ -200,28 +270,181 @@ export function buildUpstreamPayload(
   if (typeof body.top_p === "number" && Number.isFinite(body.top_p)) {
     payload.top_p = Math.max(0, Math.min(body.top_p, 1));
   }
-  if (body.response_format && typeof body.response_format === "object") {
+  const hasJsonMode = Boolean(body.response_format && typeof body.response_format === "object");
+  if (hasJsonMode) {
     payload.response_format = body.response_format;
   }
 
-  // Forward validated reasoning fields only to compatible providers (avoid HTTP 400).
-  if (provider === "groq") {
-    if (typeof body.reasoning_effort === "string" && body.reasoning_effort.trim()) {
-      const e = body.reasoning_effort.trim().toLowerCase();
-      payload.reasoning_effort = e === "xhigh" ? "high" : e;
+  if (options.stripReasoning) {
+    return {
+      payload,
+      reasoningApplied: "fallback-default",
+      maxTokens,
+      hasReasoning: false
+    };
+  }
+
+  const { explicitlyOff, effort } = extractRequestedEffort(body);
+  const lowerModel = modelId.toLowerCase();
+  let reasoningApplied = "default";
+  let hasReasoning = false;
+
+  if (explicitlyOff) {
+    if (provider === "openrouter") {
+      payload.reasoning = { exclude: true };
+    } else if (provider === "groq" && lowerModel.includes("qwen")) {
+      payload.reasoning_effort = "none";
     }
-    if (typeof body.reasoning_format === "string" && body.reasoning_format.trim()) {
-      payload.reasoning_format = body.reasoning_format.trim();
+    return { payload, reasoningApplied: "off", maxTokens, hasReasoning: false };
+  }
+
+  if (provider === "gemini") {
+    if (effort) {
+      let normalized = effort === "xhigh" || effort === "max" || effort === "extreme" ? "high" : effort;
+      if (lowerModel.includes("pro") && normalized === "medium") {
+        normalized = "high";
+      }
+      if (!["minimal", "low", "medium", "high"].includes(normalized)) {
+        normalized = "low";
+      }
+      payload.reasoning_effort = normalized;
+      reasoningApplied = normalized;
+      hasReasoning = normalized !== "minimal";
+    }
+  } else if (provider === "groq") {
+    if (effort) {
+      const normalized =
+        effort === "xhigh" || effort === "max" || effort === "extreme"
+          ? "high"
+          : effort === "minimal"
+            ? "low"
+            : ["low", "medium", "high", "default"].includes(effort)
+              ? effort
+              : "medium";
+      payload.reasoning_effort = normalized;
+      reasoningApplied = normalized;
+      hasReasoning = true;
+    }
+    // NEVER pair include_reasoning + reasoning_format, and NEVER send "raw" in JSON mode.
+    const requestedFormat =
+      typeof body.reasoning_format === "string" ? body.reasoning_format.trim().toLowerCase() : "";
+    if (requestedFormat === "parsed" || requestedFormat === "hidden") {
+      payload.reasoning_format = requestedFormat;
+    } else if (requestedFormat === "raw" && !hasJsonMode) {
+      payload.reasoning_format = "raw";
+    } else if (effort || body.reasoning) {
+      payload.reasoning_format = "parsed";
     }
   } else if (provider === "openrouter") {
-    if (body.reasoning && typeof body.reasoning === "object") {
-      payload.reasoning = body.reasoning;
+    if (body.reasoning && typeof body.reasoning === "object" && !Array.isArray(body.reasoning)) {
+      const rObj = { ...(body.reasoning as Record<string, unknown>) };
+      if (!("exclude" in rObj)) {
+        rObj.exclude = false;
+      }
+      payload.reasoning = rObj;
+      reasoningApplied =
+        typeof rObj.effort === "string" && rObj.effort.trim() ? rObj.effort.trim().toLowerCase() : "enabled";
+      hasReasoning = rObj.enabled !== false && rObj.exclude !== true;
+    } else if (effort) {
+      const normalized = ["minimal", "low", "medium", "high", "xhigh"].includes(effort)
+        ? effort
+        : "high";
+      payload.reasoning = { effort: normalized, exclude: false };
+      reasoningApplied = normalized;
+      hasReasoning = true;
     }
-  } else if (provider === "gemini" || provider === "nvidia_nim") {
-    if (typeof body.reasoning_effort === "string" && body.reasoning_effort.trim()) {
-      payload.reasoning_effort = body.reasoning_effort.trim().toLowerCase();
+  } else if (provider === "cerebras" || provider === "mistral" || provider === "nvidia_nim") {
+    if (effort) {
+      const normalized =
+        effort === "xhigh" || effort === "max" || effort === "extreme"
+          ? "high"
+          : effort === "minimal"
+            ? "low"
+            : ["low", "medium", "high"].includes(effort)
+              ? effort
+              : "medium";
+      payload.reasoning_effort = normalized;
+      reasoningApplied = normalized;
+      hasReasoning = true;
     }
   }
 
-  return payload;
+  return { payload, reasoningApplied, maxTokens, hasReasoning };
+}
+
+export function buildUpstreamPayload(
+  body: ChatCompletionRequestBody,
+  provider: ProviderKey,
+  modelId: string
+): Record<string, unknown> {
+  return buildUpstreamPayloadWithOptions(body, provider, modelId).payload;
+}
+
+/**
+ * Executes a real lightweight upstream canary probe against every key in the provider pool
+ * (max 8s timeout per key) using GET /models so fake/dead keys can NEVER report Verified.
+ */
+export async function probeProviderKeyPool(
+  env: GatewayEnv,
+  provider: ProviderKey,
+  fetchImpl: typeof fetch = fetch,
+  nowFn: () => number = Date.now,
+  timeoutMs = 8_000
+): Promise<LiveProviderProbeResult> {
+  const keys = getProviderKeyPool(env, provider);
+  const totalKeys = keys.length;
+  if (totalKeys === 0) {
+    return {
+      provider,
+      ok: false,
+      http_status: 0,
+      latency_ms: 0,
+      working_keys: 0,
+      total_keys: 0
+    };
+  }
+
+  const def = PROVIDER_DEFS[provider];
+  const modelsUrl = `${def.directBaseUrl}/models`;
+  const startMs = nowFn();
+  let workingKeys = 0;
+  let bestStatus = 0;
+
+  await Promise.all(
+    keys.map(async (apiKey) => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort("probe timeout"), timeoutMs);
+      try {
+        const resp = await fetchImpl(modelsUrl, {
+          method: "GET",
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            Accept: "application/json",
+            ...(def.extraHeaders ? def.extraHeaders(apiKey) : {})
+          },
+          signal: controller.signal
+        });
+        clearTimeout(timer);
+        await resp.body?.cancel().catch(() => {});
+        if (resp.ok) {
+          workingKeys += 1;
+          bestStatus = resp.status;
+        } else if (bestStatus === 0 || (bestStatus >= 500 && resp.status < 500)) {
+          bestStatus = resp.status;
+        }
+      } catch {
+        clearTimeout(timer);
+        if (bestStatus === 0) bestStatus = 504;
+      }
+    })
+  );
+
+  return {
+    provider,
+    ok: workingKeys > 0,
+    http_status: bestStatus,
+    latency_ms: Math.max(0, nowFn() - startMs),
+    working_keys: workingKeys,
+    total_keys: totalKeys
+  };
 }

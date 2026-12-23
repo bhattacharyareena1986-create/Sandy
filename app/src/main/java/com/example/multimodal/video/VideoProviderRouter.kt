@@ -34,6 +34,7 @@ class VideoProviderRouter(
         exactSceneDurationsMs: List<Long>? = null,
         chapters: List<VideoChapterPlan>? = null,
         genre: ChronosGenre = ChronosGenre.AUTO,
+        voiceoverMuted: Boolean = false,
         onStage: suspend (status: String, progress: Int, message: String) -> Unit
     ): Result<RoutedVideoOutput> {
         val canUseNeuralByok = durationSeconds <= 15 && credentialStore.hasByokVideoConfig()
@@ -80,6 +81,7 @@ class VideoProviderRouter(
             exactSceneDurationsMs = exactSceneDurationsMs,
             chapters = chapters,
             genre = genre,
+            voiceoverMuted = voiceoverMuted,
             onStage = onStage
         )
         return mp4Res.map { file ->

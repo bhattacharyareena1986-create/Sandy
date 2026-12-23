@@ -88,7 +88,7 @@ object GeneratedCodeValidator {
                 .findAll(previewHtml)
                 .forEachIndexed { idx, match ->
                     val js = match.groupValues[1]
-                    checkDelimiterBalance("inline <script> #${idx + 1}", js, errors)
+                    checkDelimiterBalance("inline <script> #${idx + 1}", js, errors, allowRegexLiterals = true)
                 }
         }
 
@@ -103,8 +103,11 @@ object GeneratedCodeValidator {
                         errors.add("${file.path}: Invalid JSON (${jsonErr.localizedMessage ?: "syntax error"})")
                     }
                 }
-                "js", "javascript", "ts", "typescript", "css", "kt", "kotlin", "java" -> {
-                    checkDelimiterBalance(file.path, file.content, errors)
+                "js", "javascript", "ts", "typescript" -> {
+                    checkDelimiterBalance(file.path, file.content, errors, allowRegexLiterals = true)
+                }
+                "css", "kt", "kotlin", "java" -> {
+                    checkDelimiterBalance(file.path, file.content, errors, allowRegexLiterals = false)
                 }
                 "svg" -> {
                     if ("<svg" !in file.content.lowercase() || "</svg>" !in file.content.lowercase()) {
@@ -132,7 +135,36 @@ object GeneratedCodeValidator {
         )
     }
 
-    private fun checkDelimiterBalance(label: String, source: String, errors: MutableList<String>) {
+    private val REGEX_PREFIX_KEYWORDS = setOf(
+        "return", "throw", "case", "typeof", "void", "delete", "in", "instanceof", "new", "of", "await", "yield", "else", "do"
+    )
+    private val REGEX_PREFIX_CHARS = setOf(
+        '(', '[', '{', ',', ';', '=', ':', '!', '?', '&', '|', '^', '~', '+', '-', '*', '%', '<', '>'
+    )
+
+    private fun isRegexStart(source: String, slashIndex: Int): Boolean {
+        var j = slashIndex - 1
+        while (j >= 0 && source[j].isWhitespace()) j--
+        if (j < 0) return true
+        val prev = source[j]
+        if (prev in REGEX_PREFIX_CHARS) return true
+        if (prev.isLetterOrDigit() || prev == '_' || prev == '$') {
+            var start = j
+            while (start > 0 && (source[start - 1].isLetterOrDigit() || source[start - 1] == '_' || source[start - 1] == '$')) {
+                start--
+            }
+            val word = source.substring(start, j + 1)
+            return word in REGEX_PREFIX_KEYWORDS
+        }
+        return false
+    }
+
+    private fun checkDelimiterBalance(
+        label: String,
+        source: String,
+        errors: MutableList<String>,
+        allowRegexLiterals: Boolean = false
+    ) {
         var braceDepth = 0
         var parenDepth = 0
         var bracketDepth = 0
@@ -200,6 +232,36 @@ object GeneratedCodeValidator {
                 inBlockComment = true
                 i += 2
                 continue
+            }
+            if (allowRegexLiterals && c == '/' && isRegexStart(source, i)) {
+                var k = i + 1
+                var inCharClass = false
+                var regexClosed = false
+                while (k < source.length) {
+                    val rc = source[k]
+                    if (rc == '\\') {
+                        k += 2
+                        continue
+                    }
+                    if (rc == '\n' || rc == '\r') {
+                        break
+                    }
+                    if (rc == '[' && !inCharClass) {
+                        inCharClass = true
+                    } else if (rc == ']' && inCharClass) {
+                        inCharClass = false
+                    } else if (rc == '/' && !inCharClass) {
+                        k++
+                        while (k < source.length && source[k].isLetter()) k++
+                        regexClosed = true
+                        break
+                    }
+                    k++
+                }
+                if (regexClosed) {
+                    i = k
+                    continue
+                }
             }
 
             when (c) {

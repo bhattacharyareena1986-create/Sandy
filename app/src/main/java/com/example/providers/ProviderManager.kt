@@ -28,7 +28,7 @@ class ProviderManager(
     private val autoFallbackToDirectProvider: () -> Boolean = { true },
     private val onGatewayFallbackNotice: (String) -> Unit = {}
 ) {
-    private fun isDirectGeminiFallbackAvailable(): Boolean {
+    fun isDirectGeminiFallbackAvailable(): Boolean {
         val firebase = adapters[HostingProvider.FIREBASE_AI_LOGIC]
         val directGemini = adapters[HostingProvider.GEMINI_PLATFORM_DIRECT]
         return firebase?.isConfigured() != true && directGemini?.isConfigured() == true
@@ -38,9 +38,8 @@ class ProviderManager(
         val gatewayActive = isSmartGatewayActive()
         val geminiDirectFallback = isDirectGeminiFallbackAvailable()
         adapters.forEach { (provider, adapter) ->
-            val requiresExplicitByokKey = provider.isCommercialProvider || provider == HostingProvider.CEREBRAS
             val fallbackOk = provider == HostingProvider.FIREBASE_AI_LOGIC && geminiDirectFallback
-            val configured = adapter.isConfigured() || fallbackOk || (gatewayActive && !requiresExplicitByokKey)
+            val configured = adapter.isConfigured() || fallbackOk || (gatewayActive && !provider.isCommercialProvider)
             quotaManager.setProviderConfigured(provider, configured)
             if (!provider.isCommercialProvider) {
                 val status = if (configured) {
@@ -83,7 +82,7 @@ class ProviderManager(
             !provider.isCommercialProvider &&
                 (adapter.isConfigured() ||
                     (provider == HostingProvider.FIREBASE_AI_LOGIC && geminiDirectFallback) ||
-                    (gatewayActive && provider != HostingProvider.CEREBRAS))
+                    gatewayActive)
         }.keys
     }
 
@@ -121,15 +120,20 @@ class ProviderManager(
         val fetched = gateway.fetchRemoteGatewayModels()
         val list = fetched.getOrNull() ?: return ModelRegistry.GatewayModelSyncResult(0, 0, emptySet())
         val hasCerebrasKey = adapters[HostingProvider.CEREBRAS]?.isConfigured() == true
-        return modelRegistry.syncFromRemoteGateway(list, hasExplicitCerebrasKey = hasCerebrasKey)
+        return modelRegistry.syncFromRemoteGateway(
+            list,
+            hasExplicitCerebrasKey = hasCerebrasKey || isSmartGatewayActive()
+        )
     }
 
     suspend fun testProviderConnection(provider: HostingProvider): ConnectionTestResult {
-        val adapter = adapters[provider] ?: return ConnectionTestResult(
-            success = false,
-            message = "No adapter registered for ${provider.displayName}.",
-            latencyMs = 0L
-        )
+        val directFallback = provider == HostingProvider.FIREBASE_AI_LOGIC && isDirectGeminiFallbackAvailable()
+        val adapter = (if (directFallback) adapters[HostingProvider.GEMINI_PLATFORM_DIRECT] else adapters[provider])
+            ?: return ConnectionTestResult(
+                success = false,
+                message = "No adapter registered for ${provider.displayName}.",
+                latencyMs = 0L
+            )
         if (!adapter.isConfigured()) {
             quotaManager.setProviderConfigured(provider, false)
             if (!provider.isCommercialProvider) {
@@ -137,7 +141,7 @@ class ProviderManager(
             }
             return ConnectionTestResult(
                 success = false,
-                message = "${provider.displayName} is not configured.",
+                message = "${provider.displayName} is not configured. Add a free Gemini API key (AIza...) to connect.",
                 latencyMs = 0L,
                 httpCode = 401
             )

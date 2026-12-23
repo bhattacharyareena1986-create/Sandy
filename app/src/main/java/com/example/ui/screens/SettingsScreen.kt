@@ -102,12 +102,14 @@ import com.example.models.ModelAvailabilityStatus
 import com.example.models.ModelMetadata
 import com.example.models.ProviderHealthSnapshot
 import com.example.models.RankedModelItem
+import com.example.repositories.AppPreferences
 import com.example.repositories.AppThemeMode
 import com.example.repositories.CloudSyncStatus
 import com.example.repositories.ConnectionMode
 import androidx.compose.ui.graphics.Color
 import com.example.security.AuthMode
 import com.example.ui.components.AccountProfileCard
+import com.example.ui.components.FirebaseAuthDiagnosticCard
 import com.example.ui.components.ModelsAndFusionReportContent
 import com.example.ui.state.ProviderUiItem
 import com.example.ui.state.SettingsViewModel
@@ -296,6 +298,9 @@ fun SettingsScreen(
                 // SECTION 1: ACCOUNT
                 item(key = "section_account_profile") {
                     SettingsSectionCard(title = "Account") {
+                        val verifiedBadge = uiState.gatewayVerification
+                            ?.takeIf { it.ok && it.verified && it.stagesPassed >= 5 }
+                            ?.message
                         AccountProfileCard(
                             displayName = userInfo.first?.takeIf { it.isNotBlank() } ?: userDisplayName,
                             email = userInfo.second?.takeIf { it.isNotBlank() } ?: userEmail,
@@ -306,8 +311,10 @@ fun SettingsScreen(
                             compact = false,
                             onEditLocalName = onEditLocalName,
                             onSignInWithGoogle = onSignInWithGoogle,
-                            onSignOut = onSignOutRequested
+                            onSignOut = onSignOutRequested,
+                            gatewayVerificationBadge = verifiedBadge
                         )
+                        FirebaseAuthDiagnosticCard()
                     }
                 }
 
@@ -335,6 +342,23 @@ fun SettingsScreen(
                                 )
                             }
                         }
+                        com.example.ui.components.SmartPasteAnyKeyCard(
+                            enabled = !keysLocked,
+                            onSaveDetectedKey = { provider, rawKey ->
+                                val activeCount = viewModel.saveSmartProviderKey(provider, rawKey)
+                                val label = com.example.security.ApiKeyPrefixDetector.friendlyLabel(provider)
+                                android.widget.Toast.makeText(
+                                    context,
+                                    "Saved to $label • $activeCount Models Active",
+                                    android.widget.Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        )
+                        com.example.ui.components.EncryptedKeyVaultControls(
+                            enabled = !keysLocked,
+                            onExportVault = { pin -> viewModel.exportEncryptedVault(pin) },
+                            onRestoreVault = { vaultJson, pin -> viewModel.restoreEncryptedVault(vaultJson, pin) }
+                        )
                         uiState.providers.forEach { item ->
                             ProviderConnectionCard(
                                 item = item,
@@ -990,46 +1014,8 @@ fun SettingsScreen(
                     }
                 }
 
-                // 1. AI PROVIDER CONNECTIONS & SMART CLOUDFLARE GATEWAY
+                // SMART CLOUDFLARE GATEWAY (provider cards live once in top AI Providers & API Keys section)
                 if (showAdvancedDiagnostics && (selectedTab == SettingsTab.ALL || selectedTab == SettingsTab.PROVIDERS)) {
-                    item(key = "section_providers") {
-                        SettingsSectionCard(title = "1. AI Provider Connections (\$0.00 Free-Only)") {
-                            Text(
-                                text = "Google Gemini runs natively via Firebase AI Logic + App Check. Optional external free-tier APIs use Android Keystore encryption locally on your device.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            val keysLocked = uiState.isOwnerPasscodeConfigured && !uiState.isOwnerUnlocked
-                            if (keysLocked) {
-                                Surface(
-                                    color = MaterialTheme.colorScheme.errorContainer,
-                                    shape = RoundedCornerShape(10.dp),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Text(
-                                        text = "Provider key editing is protected by Owner Settings. Unlock Owner Settings below to modify API keys.",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.error,
-                                        modifier = Modifier.padding(10.dp)
-                                    )
-                                }
-                            }
-                            uiState.providers.forEach { item ->
-                                ProviderConnectionCard(
-                                    item = item,
-                                    draftKey = keyDrafts[item.provider].orEmpty(),
-                                    keysLocked = keysLocked,
-                                    onDraftChange = { keyDrafts[item.provider] = it },
-                                    onSaveKey = {
-                                        viewModel.saveProviderKey(item.provider, keyDrafts[item.provider].orEmpty())
-                                        keyDrafts[item.provider] = ""
-                                    },
-                                    onClearKey = { viewModel.clearProviderKey(item.provider) },
-                                    onTestConnection = { viewModel.testProviderConnection(item.provider) }
-                                )
-                            }
-                        }
-                    }
 
                     item(key = "section_smart_gateway") {
                         var gatewayUrlDraft by remember(prefs.gatewayBaseUrl) { mutableStateOf(prefs.gatewayBaseUrl) }
@@ -1159,7 +1145,119 @@ fun SettingsScreen(
                                     modifier = Modifier.testTag("gateway_auto_fallback_switch")
                                 )
                             }
+                            val effectiveGwUrl = AppPreferences.effectiveGatewayBaseUrl(prefs)
+                            uiState.gatewayVerification?.let { vRes ->
+                                Surface(
+                                    color = if (vRes.ok) {
+                                        MaterialTheme.colorScheme.secondaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.errorContainer
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("gateway_section_verification_badge")
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = if (vRes.ok) {
+                                                vRes.message
+                                            } else {
+                                                "Stage ${vRes.failedStage ?: "?"}/5 Failed: ${vRes.message}"
+                                            },
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (vRes.ok) {
+                                                MaterialTheme.colorScheme.onSecondaryContainer
+                                            } else {
+                                                MaterialTheme.colorScheme.onErrorContainer
+                                            }
+                                        )
+                                        if (vRes.liveProbeResults.isNotEmpty()) {
+                                            FlowRow(
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                                            ) {
+                                                vRes.liveProbeResults.forEach { probe ->
+                                                    Surface(
+                                                        color = if (probe.ok) {
+                                                            MaterialTheme.colorScheme.primaryContainer
+                                                        } else {
+                                                            MaterialTheme.colorScheme.errorContainer
+                                                        },
+                                                        shape = RoundedCornerShape(6.dp),
+                                                        modifier = Modifier.testTag("gateway_live_probe_${probe.provider}")
+                                                    ) {
+                                                        Text(
+                                                            text = if (probe.ok) {
+                                                                "${probe.provider}: ${probe.workingKeys}/${probe.totalKeys} OK (${probe.latencyMs}ms)"
+                                                            } else {
+                                                                "${probe.provider}: FAIL HTTP ${probe.httpStatus}"
+                                                            },
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = if (probe.ok) {
+                                                                MaterialTheme.colorScheme.onPrimaryContainer
+                                                            } else {
+                                                                MaterialTheme.colorScheme.onErrorContainer
+                                                            },
+                                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if (!vRes.ok) {
+                                            OutlinedButton(
+                                                onClick = { viewModel.retryGatewayVerification() },
+                                                enabled = !uiState.isTestingGateway,
+                                                modifier = Modifier
+                                                    .minimumInteractiveComponentSize()
+                                                    .testTag("gateway_retry_verify_button")
+                                            ) {
+                                                Text("Retry Verify")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if (prefs.gatewayBaseUrl.isBlank() && effectiveGwUrl.isNotBlank()) {
+                                Text(
+                                    text = "Using default build gateway: $effectiveGwUrl",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
                             Button(
+                                onClick = {
+                                    viewModel.saveConnectAndVerifyGateway(gatewayUrlDraft, gatewayTokenDraft)
+                                    gatewayTokenDraft = ""
+                                },
+                                enabled = !uiState.isTestingGateway,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("gateway_save_connect_verify_button")
+                            ) {
+                                if (uiState.isTestingGateway) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.onPrimary
+                                    )
+                                    Spacer(modifier = Modifier.size(8.dp))
+                                }
+                                Text(
+                                    text = if (uiState.isTestingGateway) {
+                                        "Connecting & Verifying..."
+                                    } else {
+                                        "Save, Connect & Verify All Models"
+                                    }
+                                )
+                            }
+                            OutlinedButton(
                                 onClick = { viewModel.testGatewayAndSyncModels() },
                                 enabled = !uiState.isTestingGateway,
                                 modifier = Modifier
@@ -1167,13 +1265,6 @@ fun SettingsScreen(
                                     .minimumInteractiveComponentSize()
                                     .testTag("gateway_test_sync_button")
                             ) {
-                                if (uiState.isTestingGateway) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(16.dp),
-                                        strokeWidth = 2.dp
-                                    )
-                                    Spacer(modifier = Modifier.size(8.dp))
-                                }
                                 Text(
                                     text = if (uiState.isTestingGateway) "Testing & Syncing..." else "Test Connection & Sync Models"
                                 )
@@ -2914,20 +3005,22 @@ private fun ProviderConnectionCard(
 
             AnimatedVisibility(visible = expanded) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (item.provider.requiresUserApiKey) {
+                    if (
+                        item.provider.requiresUserApiKey ||
+                        item.provider == HostingProvider.FIREBASE_AI_LOGIC ||
+                        item.provider == HostingProvider.GEMINI_PLATFORM_DIRECT
+                    ) {
+                        val fieldLabel = when {
+                            isOptionalFrontier -> "Enter ${item.provider.displayName} Official Key"
+                            item.provider == HostingProvider.FIREBASE_AI_LOGIC ||
+                                item.provider == HostingProvider.GEMINI_PLATFORM_DIRECT -> "Enter Google Gemini Free API Key"
+                            else -> "Enter ${item.provider.displayName} Free API Key"
+                        }
                         OutlinedTextField(
                             value = draftKey,
                             onValueChange = onDraftChange,
                             enabled = !keysLocked,
-                            label = {
-                                Text(
-                                    if (isOptionalFrontier) {
-                                        "Enter ${item.provider.displayName} Official Key"
-                                    } else {
-                                        "Enter ${item.provider.displayName} Free API Key"
-                                    }
-                                )
-                            },
+                            label = { Text(fieldLabel) },
                             visualTransformation = PasswordVisualTransformation(),
                             singleLine = true,
                             modifier = Modifier

@@ -69,6 +69,7 @@ fun AccountProfileCard(
     onEditLocalName: ((String) -> Unit)? = null,
     onSignInWithGoogle: () -> Unit,
     onSignOut: () -> Unit,
+    gatewayVerificationBadge: String? = null,
     modifier: Modifier = Modifier
 ) {
     val isSignedIn = authMode == AuthMode.GOOGLE_FIREBASE && !email.isNullOrBlank()
@@ -201,6 +202,24 @@ fun AccountProfileCard(
                             color = if (isSignedIn) Color(0xFF137333) else Color(0xFFB06000)
                         )
                     }
+                }
+            }
+
+            if (!gatewayVerificationBadge.isNullOrBlank()) {
+                Surface(
+                    color = Color(0xFFE6F4EA),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("gateway_verified_5_stage_badge")
+                ) {
+                    Text(
+                        text = gatewayVerificationBadge,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color(0xFF137333),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
                 }
             }
 

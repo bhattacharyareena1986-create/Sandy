@@ -120,7 +120,7 @@ class VisualPromptArchitect(
         VisualBlueprint(
             detectedLanguage = obj.optString("detected_language").ifBlank { fallback.detectedLanguage },
             intentMode = intent,
-            masterPromptEn = masterPrompt.take(1_600),
+            masterPromptEn = masterPrompt.take(1_800),
             negativePrompt = obj.optString("negative_prompt").ifBlank { fallback.negativePrompt }.take(400),
             recommendedSteps = obj.optInt("recommended_steps", 4).coerceIn(4, 8),
             thinkingSummary = obj.optString("thinking_summary")
@@ -146,21 +146,29 @@ class VisualPromptArchitect(
                 VisualIntentMode.TYPOGRAPHY_POSTER
             else -> VisualIntentMode.GENERATE
         }
-        val lens = when (aspectRatioLabel) {
-            "16:9" -> "35mm anamorphic cinema lens, wide balanced framing"
-            "9:16" -> "50mm portrait lens, vertical hero composition"
-            "4:3" -> "35mm editorial lens, classic balanced framing"
-            else -> "50mm f/1.4 prime lens, centered subject geometry"
-        }
-        val styleClause = styleHint?.takeIf { it.isNotBlank() }?.let { "$it aesthetic, " }.orEmpty()
-        val master = buildString {
-            append(cleanPrompt.ifBlank { "Serene futuristic studio portrait" })
-            append(", ")
-            append(styleClause)
-            append(lens)
-            append(", directional key light with crisp rim separation, subtle volumetric atmosphere, ")
-            append("physically-based surface textures, natural color harmony, ultra-sharp editorial finish, ")
-            append("accurate anatomy, clean framing.")
+        val trimmedHint = styleHint?.trim().orEmpty()
+        val isAutoExact = trimmedHint.isEmpty() ||
+            trimmedHint.equals("Auto (Exact Prompt)", ignoreCase = true) ||
+            trimmedHint.equals("Auto", ignoreCase = true)
+        val preservedPrompt = cleanPrompt.ifBlank { "Serene futuristic studio portrait" }.take(1_800)
+        val master = if (isAutoExact) {
+            preservedPrompt
+        } else {
+            val lens = when (aspectRatioLabel) {
+                "16:9" -> "35mm anamorphic cinema lens, wide balanced framing"
+                "9:16" -> "50mm portrait lens, vertical hero composition"
+                "4:3" -> "35mm editorial lens, classic balanced framing"
+                else -> "50mm f/1.4 prime lens, centered subject geometry"
+            }
+            buildString {
+                append(preservedPrompt)
+                append(", ")
+                append("$trimmedHint aesthetic, ")
+                append(lens)
+                append(", directional key light with crisp rim separation, subtle volumetric atmosphere, ")
+                append("physically-based surface textures, natural color harmony, ultra-sharp editorial finish, ")
+                append("accurate anatomy, clean framing.")
+            }
         }
         return VisualBlueprint(
             detectedLanguage = detectedLang,
@@ -168,7 +176,11 @@ class VisualPromptArchitect(
             masterPromptEn = master,
             negativePrompt = DEFAULT_NEGATIVE_PROMPT,
             recommendedSteps = 4,
-            thinkingSummary = "Composed $aspectRatioLabel frame with ${if (styleHint.isNullOrBlank()) "balanced" else styleHint.lowercase()} lighting and lens geometry.",
+            thinkingSummary = if (isAutoExact) {
+                "Exact prompt preserved for $aspectRatioLabel frame."
+            } else {
+                "Composed $aspectRatioLabel frame with ${trimmedHint.lowercase()} lighting and lens geometry."
+            },
             usedFallbackEnhancer = true
         )
     }

@@ -158,7 +158,7 @@ class FastChatAndHardeningUnitTest {
         val geminiDeep = geminiAdapter.resolveTimeouts(deepReq)
         assertEquals(10_000L, geminiDeep.connectMs)
         assertEquals(35_000L, geminiDeep.readMs)
-        assertEquals(120_000L, geminiDeep.callMs)
+        assertEquals(90_000L, geminiDeep.callMs)
 
         val customShort = openAiAdapter.resolveTimeouts(fastReq.copy(timeoutMs = 250L))
         assertEquals(250L, customShort.callMs)

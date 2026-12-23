@@ -2,6 +2,8 @@ package com.example.media
 
 import android.content.Context
 import android.util.Base64
+import com.example.providers.GatewayAuthCredential
+import com.example.providers.SmartGatewayAdapter
 import com.example.security.SecureCredentialStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -35,6 +37,7 @@ enum class ImageAspectRatio(val label: String, val width: Int, val height: Int, 
 }
 
 enum class ImageStylePreset(val label: String, val promptSuffix: String) {
+    AUTO("Auto (Exact Prompt)", ""),
     PHOTOREALISTIC("Cinematic Photo", "photorealistic 35mm cinema still, ultra detailed, natural lighting, 8k photography"),
     CINEMATIC("Cinema 8K", "cinematic 8K film still, dramatic volumetric lighting, shallow depth of field, anamorphic"),
     ANIME("Anime / 2D", "high-budget Japanese anime feature frame, crisp cel shading, expressive dynamic lighting"),
@@ -62,9 +65,26 @@ class ImageGenerationRepository(
         .readTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
         .callTimeout(30, TimeUnit.SECONDS)
-        .build()
+        .build(),
+    private val authCredentialProvider: (suspend (forceRefresh: Boolean) -> GatewayAuthCredential?)? = null
 ) {
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
+
+    private class ProxyHttpException(
+        val httpCode: Int,
+        override val message: String
+    ) : RuntimeException(message)
+
+    private suspend fun resolveGatewayCredential(forceRefresh: Boolean = false): GatewayAuthCredential? {
+        val masterToken = credentialStore.getGatewayClientToken()?.trim().orEmpty()
+        if (masterToken.isNotEmpty()) {
+            return GatewayAuthCredential(
+                token = masterToken,
+                authMode = SmartGatewayAdapter.AUTH_MODE_MASTER_TOKEN
+            )
+        }
+        return authCredentialProvider?.invoke(forceRefresh)?.takeIf { it.token.isNotBlank() }
+    }
 
     suspend fun generateImage(
         prompt: String,
@@ -76,8 +96,8 @@ class ImageGenerationRepository(
     ): Result<GeneratedImageResult> = withContext(Dispatchers.IO) {
         runCatching {
             val cleanPrompt = buildString {
-                append(prompt.trim())
-                if (stylePreset != null) {
+                append(prompt.trim().take(1_200))
+                if (stylePreset != null && stylePreset.promptSuffix.isNotBlank()) {
                     append(", ")
                     append(stylePreset.promptSuffix)
                 }
@@ -97,16 +117,20 @@ class ImageGenerationRepository(
                 return@runCatching GeneratedImageResult(file, "Gemini Imagen (BYOK)")
             }
 
-            // 1. Primary $0.00 backend: Cloudflare Worker Smart Proxy `/v1/images/generations`
+            // 1. Primary $0.00 backend: Cloudflare Worker Smart Proxy `/v1/images/generations` (dual-auth)
             val gatewayUrl = gatewayBaseUrlProvider().trim().trimEnd('/')
-            val gatewayToken = credentialStore.getGatewayClientToken()?.trim().orEmpty()
+            val initialProxyCred = if (gatewayUrl.startsWith("https://", ignoreCase = true)) {
+                resolveGatewayCredential(forceRefresh = false)
+            } else {
+                null
+            }
             var proxyError: String? = null
-            if (gatewayUrl.startsWith("https://", ignoreCase = true) && gatewayToken.isNotEmpty()) {
+            if (gatewayUrl.startsWith("https://", ignoreCase = true) && initialProxyCred != null) {
                 onStage(45, "Making the first draft...")
                 val proxyRes = runCatching {
-                    callCloudflareProxy(
+                    callCloudflareProxyWithRefresh(
                         baseUrl = gatewayUrl,
-                        clientToken = gatewayToken,
+                        initialCredential = initialProxyCred,
                         prompt = cleanPrompt,
                         modelId = modelOption.id,
                         width = aspectRatio.width,
@@ -121,6 +145,8 @@ class ImageGenerationRepository(
                 } else {
                     proxyError = proxyRes.exceptionOrNull()?.localizedMessage
                 }
+            } else if (gatewayUrl.startsWith("https://", ignoreCase = true)) {
+                proxyError = "Smart Gateway authentication required (sign in with Google or set Owner Master Token)."
             }
 
             // 2. Fallback $0.00 backend: Direct Cloudflare Workers AI REST API
@@ -154,6 +180,44 @@ class ImageGenerationRepository(
                 if (!proxyError.isNullOrBlank()) append(" (Last proxy error: $proxyError)")
             }
             error(reason)
+        }
+    }
+
+    private suspend fun callCloudflareProxyWithRefresh(
+        baseUrl: String,
+        initialCredential: GatewayAuthCredential,
+        prompt: String,
+        modelId: String,
+        width: Int,
+        height: Int,
+        referenceImagePath: String?
+    ): Pair<ByteArray, String> {
+        return try {
+            callCloudflareProxy(
+                baseUrl = baseUrl,
+                clientToken = initialCredential.token,
+                prompt = prompt,
+                modelId = modelId,
+                width = width,
+                height = height,
+                referenceImagePath = referenceImagePath
+            )
+        } catch (err: ProxyHttpException) {
+            if (err.httpCode == 401 && initialCredential.authMode == SmartGatewayAdapter.AUTH_MODE_FIREBASE_JWT) {
+                val refreshed = resolveGatewayCredential(forceRefresh = true)
+                    ?: throw ProxyHttpException(401, "Firebase session expired — please sign in again.")
+                callCloudflareProxy(
+                    baseUrl = baseUrl,
+                    clientToken = refreshed.token,
+                    prompt = prompt,
+                    modelId = modelId,
+                    width = width,
+                    height = height,
+                    referenceImagePath = referenceImagePath
+                )
+            } else {
+                throw err
+            }
         }
     }
 
@@ -191,7 +255,7 @@ class ImageGenerationRepository(
                 val errMsg = runCatching {
                     JSONObject(raw).optJSONObject("error")?.optString("message")
                 }.getOrNull()?.takeIf { it.isNotBlank() } ?: "HTTP ${resp.code}"
-                error("Proxy image error: $errMsg")
+                throw ProxyHttpException(resp.code, "Proxy image error (HTTP ${resp.code}): $errMsg")
             }
             val json = JSONObject(raw)
             val b64 = json.optJSONArray("data")?.optJSONObject(0)?.optString("b64_json").orEmpty()

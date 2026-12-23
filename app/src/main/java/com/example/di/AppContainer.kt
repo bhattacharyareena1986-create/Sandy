@@ -209,6 +209,8 @@ class AppContainer(context: Context) {
 
     @Volatile
     private var latestPreferences: com.example.repositories.AppPreferences = com.example.repositories.AppPreferences()
+    @Volatile
+    private var lastAutoActivatedUid: String? = null
     private val _gatewayFallbackNotice = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
     val gatewayFallbackNotice: kotlinx.coroutines.flow.StateFlow<String?> = _gatewayFallbackNotice
 
@@ -217,10 +219,62 @@ class AppContainer(context: Context) {
         smartGatewayAdapter.clearFallbackBanner()
     }
 
+    fun applyPreferencesSynchronously(
+        transform: (com.example.repositories.AppPreferences) -> com.example.repositories.AppPreferences
+    ): com.example.repositories.AppPreferences {
+        val updated = transform(latestPreferences)
+        latestPreferences = updated
+        runCatching { providerManager.refreshConfigurationStates() }
+        runCatching { quotaRecoveryManager.recomputeUnifiedAvailability(providerManager.getConfiguredProviders()) }
+        return updated
+    }
+
+    fun currentEffectiveGatewayUrl(): String =
+        com.example.repositories.AppPreferences.effectiveGatewayBaseUrl(latestPreferences)
+
+    suspend fun activateSmartGatewayAfterSignIn(): com.example.providers.GatewayVerificationResult? {
+        val effectiveUrl = currentEffectiveGatewayUrl()
+        if (effectiveUrl.isBlank()) return null
+        if (latestPreferences.connectionMode != com.example.repositories.ConnectionMode.SMART_GATEWAY) {
+            applyPreferencesSynchronously {
+                it.copy(connectionMode = com.example.repositories.ConnectionMode.SMART_GATEWAY)
+            }
+            runCatching {
+                preferencesRepository.setConnectionMode(com.example.repositories.ConnectionMode.SMART_GATEWAY)
+            }
+        }
+        val verify = smartGatewayAdapter.verifyFiveStageGatewayAccess()
+        if (verify.ok) {
+            runCatching { providerManager.syncGatewayModels() }
+        }
+        runCatching { providerManager.refreshConfigurationStates() }
+        runCatching { quotaRecoveryManager.recomputeUnifiedAvailability(providerManager.getConfiguredProviders()) }
+        return verify
+    }
+
     val smartGatewayAdapter: com.example.providers.SmartGatewayAdapter by lazy {
         com.example.providers.SmartGatewayAdapter(
-            baseUrlProvider = { latestPreferences.gatewayBaseUrl },
-            clientTokenProvider = { credentialStore.getGatewayClientToken() }
+            baseUrlProvider = {
+                com.example.repositories.AppPreferences.effectiveGatewayBaseUrl(latestPreferences)
+            },
+            clientTokenProvider = { credentialStore.getGatewayClientToken() },
+            authCredentialProvider = { forceRefresh ->
+                val master = credentialStore.getGatewayClientToken()?.trim().orEmpty()
+                if (master.isNotEmpty()) {
+                    com.example.providers.GatewayAuthCredential(
+                        token = master,
+                        authMode = com.example.providers.SmartGatewayAdapter.AUTH_MODE_MASTER_TOKEN
+                    )
+                } else {
+                    googleAuthManager.getFreshFirebaseIdToken(forceRefresh)?.let { jwt ->
+                        com.example.providers.GatewayAuthCredential(
+                            token = jwt,
+                            authMode = com.example.providers.SmartGatewayAdapter.AUTH_MODE_FIREBASE_JWT
+                        )
+                    }
+                }
+            },
+            hasFirebaseSessionProvider = { googleAuthManager.currentUser != null }
         )
     }
 
@@ -378,9 +432,24 @@ class AppContainer(context: Context) {
                     latestPreferences = prefs
                     if (modeChanged) {
                         runCatching { providerManager.refreshConfigurationStates() }
+                        runCatching { quotaRecoveryManager.recomputeUnifiedAvailability(providerManager.getConfiguredProviders()) }
                     }
                 }
             }.onFailure { android.util.Log.e("AppContainer", "preferencesFlow observer failed", it) }
+        }
+        ioScope.launch {
+            runCatching {
+                googleAuthManager.authStateFlow().collect { user ->
+                    if (user == null) {
+                        lastAutoActivatedUid = null
+                        smartGatewayAdapter.clearVerificationStatus()
+                    } else if (lastAutoActivatedUid != user.uid && currentEffectiveGatewayUrl().isNotBlank()) {
+                        lastAutoActivatedUid = user.uid
+                        runCatching { activateSmartGatewayAfterSignIn() }
+                            .onFailure { android.util.Log.w("AppContainer", "Auto gateway activation skipped", it) }
+                    }
+                }
+            }.onFailure { android.util.Log.w("AppContainer", "authStateFlow observer skipped", it) }
         }
         ioScope.launch {
             runCatching { deferredQueue.refreshFromStorage() }

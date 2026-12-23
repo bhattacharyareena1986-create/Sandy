@@ -217,20 +217,21 @@ class ChronosSuperMixedFusionDirector(
                     baseVisualWithGenre.take(1_600)
                 }
 
-                // Guarantee distinct narration across chapters so long videos never loop identical spoken lines
-                val cleanBaseNarration = src.narrationText.trim().ifBlank { storyTitle }.removeSuffix(".")
+                // Guarantee distinct natural storytelling across chapters without robotic "(Ch.1)" or "— advancing toward..." tags
+                val cleanBaseNarration = NarrationSanitizer.cleanNarrationForSpeech(
+                    src.narrationText.trim().ifBlank { storyTitle }
+                ).removeSuffix(".")
                 val cycle = idx / safeBase.size
                 val beatPrefix = act.beatTemplates[(idx + chapterNum) % act.beatTemplates.size]
                 val uniqueNarration = if (totalChapters == 1 && cycle == 0) {
                     cleanBaseNarration.take(260)
                 } else {
-                    val chapterCue = "Ch.$chapterNum"
-                    "$beatPrefix ($chapterCue): $cleanBaseNarration — advancing toward ${act.label.substringAfter("• ").lowercase()}.".take(260)
+                    "$beatPrefix, ${cleanBaseNarration.replaceFirstChar { it.lowercase() }}.".take(260)
                 }
                 val uniqueSubtitle = if (totalChapters == 1 && cycle == 0) {
-                    src.subtitleText.trim().ifBlank { uniqueNarration }.take(160)
+                    NarrationSanitizer.sanitizeForSubtitle(src.subtitleText.trim().ifBlank { uniqueNarration }, 160)
                 } else {
-                    "Ch.$chapterNum • ${cleanBaseNarration.take(96)} — ${act.label.substringAfter("• ")}".take(160)
+                    NarrationSanitizer.sanitizeForSubtitle(cleanBaseNarration, 160)
                 }
 
                 CinemaScene(

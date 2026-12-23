@@ -39,12 +39,16 @@ class ImageGenerationWorker(
         dao.updateProgress(jobId, "DEEP_THINKING", "Lumina Deep Thinking...", 8)
 
         val initialGatewayUrl = runCatching {
-            container.preferencesRepository.preferencesFlow.first().gatewayBaseUrl
+            val prefs = container.preferencesRepository.preferencesFlow.first()
+            com.example.repositories.AppPreferences.effectiveGatewayBaseUrl(prefs)
         }.getOrDefault("")
         val engine = LuminaApexXEngine(
             context = applicationContext,
             credentialStore = container.credentialStore,
-            gatewayBaseUrlProvider = { initialGatewayUrl }
+            gatewayBaseUrlProvider = { initialGatewayUrl },
+            authCredentialProvider = { forceRefresh ->
+                container.smartGatewayAdapter.resolveCredential(forceRefresh)
+            }
         )
 
         val thinkingLevel = com.example.data.models.ThinkingLevelOption.fromStorageKey(

@@ -15,11 +15,36 @@ import {
   type ImageGenerationRequestBody,
   type SpeechRequestBody
 } from "./images.js";
-import { listConfiguredProviders, type ChatCompletionRequestBody, type GatewayEnv } from "./providers.js";
+import {
+  listConfiguredProviders,
+  probeProviderKeyPool,
+  type ChatCompletionRequestBody,
+  type GatewayEnv
+} from "./providers.js";
 import { DEFAULT_PRIORITY_ORDER, DEPRECATION_ALIASES, FREE_MODEL_REGISTRY } from "./registry.js";
-import { buildCorsHeaders, jsonResponse, verifyBearerToken } from "./security.js";
+import { buildCorsHeaders, jsonResponse } from "./security.js";
+import {
+  buildVerificationHeaders,
+  failureToResponse,
+  runVerificationPipeline,
+  type JwksCache
+} from "./verificationPipeline.js";
 
-export interface WorkerHandleOptions extends FailoverRuntimeOptions {}
+export interface WorkerHandleOptions extends FailoverRuntimeOptions {
+  jwksCache?: JwksCache;
+}
+
+function withExtraHeaders(response: Response, extraHeaders: Record<string, string>): Response {
+  const headers = new Headers(response.headers);
+  for (const [k, v] of Object.entries(extraHeaders)) {
+    headers.set(k, v);
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers
+  });
+}
 
 export async function handleGatewayRequest(
   request: Request,
@@ -49,7 +74,10 @@ export async function handleGatewayRequest(
       status: "ok",
       service: "super-mixed-smart-gateway",
       free_tier_only: true,
+      unlimited_free_access: true,
       ai_gateway_enabled: Boolean(env.CF_ACCOUNT_ID?.trim() && env.CF_GATEWAY_ID?.trim()),
+      dual_auth_enabled: Boolean(env.GATEWAY_CLIENT_TOKEN?.trim() && env.FIREBASE_PROJECT_ID?.trim()),
+      firebase_jwt_enabled: Boolean(env.FIREBASE_PROJECT_ID?.trim()),
       configured_providers: providerAvailability,
       failover_chain: DEFAULT_PRIORITY_ORDER,
       active_provider_count: configured.length,
@@ -57,63 +85,166 @@ export async function handleGatewayRequest(
     });
   }
 
-  // Protected routes require constant-time bearer auth
-  if (
+  // Protected routes require the full 5-stage server verification pipeline.
+  const isProtectedRoute =
+    path === "/v1/auth/verify" ||
+    path === "/v1/verify" ||
     path === "/v1/models" ||
     path === "/v1/chat/completions" ||
     path === "/v1/images/generations" ||
-    path === "/v1/audio/speech"
-  ) {
-    if (!env.GATEWAY_CLIENT_TOKEN?.trim()) {
-      return jsonResponse(
-        {
-          error: {
-            message: "GATEWAY_CLIENT_TOKEN secret is not configured on this Worker.",
-            type: "configuration_error"
-          }
-        },
-        503
-      );
-    }
-    const authorized = verifyBearerToken(
-      request.headers.get("Authorization"),
-      env.GATEWAY_CLIENT_TOKEN
+    path === "/v1/audio/speech";
+
+  if (!isProtectedRoute) {
+    return jsonResponse(
+      { error: { message: `Route not found: ${method} ${path}`, type: "not_found" } },
+      404
     );
-    if (!authorized) {
+  }
+
+  const requiresJsonBody =
+    method === "POST" &&
+    (path === "/v1/chat/completions" ||
+      path === "/v1/images/generations" ||
+      path === "/v1/audio/speech");
+
+  const authResult = await runVerificationPipeline(request, env, {
+    fetchFn: options.fetchFn,
+    nowFn: options.nowFn,
+    jwksCache: options.jwksCache,
+    requireJsonContentType: requiresJsonBody
+  });
+  if (!authResult.ok) {
+    return failureToResponse(authResult);
+  }
+
+  const authHeaders = buildVerificationHeaders(authResult.authMode, authResult.serverNonceEcho);
+
+  if ((method === "GET" || method === "POST") && (path === "/v1/auth/verify" || path === "/v1/verify")) {
+    const activeProviders = listConfiguredProviders(env);
+    const configuredMap: Record<string, boolean> = {};
+    for (const p of DEFAULT_PRIORITY_ORDER) {
+      configuredMap[p] = activeProviders.includes(p);
+    }
+
+    let wantsLiveProbe = url.searchParams.get("live_probe") === "true";
+    if (!wantsLiveProbe && method === "POST") {
+      try {
+        const rawText = await request.text();
+        if (rawText.trim().length > 0) {
+          const parsed = JSON.parse(rawText) as { live_probe?: unknown };
+          wantsLiveProbe = parsed.live_probe === true;
+        }
+      } catch {
+        // Optional body; ignore invalid JSON on verify probe.
+      }
+    }
+
+    const liveProbeResults = wantsLiveProbe
+      ? await Promise.all(
+          activeProviders.map((provider) =>
+            probeProviderKeyPool(
+              env,
+              provider,
+              options.fetchFn ?? fetch,
+              options.nowFn ?? Date.now,
+              8_000
+            )
+          )
+        )
+      : [];
+
+    const nowMs = (options.nowFn ?? Date.now)();
+    if (wantsLiveProbe && (activeProviders.length === 0 || liveProbeResults.every((p) => !p.ok))) {
+      const failMessage =
+        activeProviders.length === 0
+          ? "Stage 4 canary failed: zero upstream provider API keys are configured."
+          : "Stage 4 canary failed: all configured upstream provider key probes failed.";
+      const failStages = authResult.stages.map((s) =>
+        s.stage === 4
+          ? { ...s, passed: false, detail: failMessage }
+          : s.stage === 5
+            ? { ...s, passed: false, detail: "Blocked because Stage 4 live canary probe failed." }
+            : s
+      );
       return jsonResponse(
         {
+          verified: false,
+          stages_passed: 3,
+          stages: failStages,
+          auth_mode: authResult.authMode,
+          uid: authResult.uid,
+          uid_hash: authResult.uidHash,
+          ...(authResult.serverNonceEcho ? { server_nonce_echo: authResult.serverNonceEcho } : {}),
+          server_timestamp_utc: new Date(nowMs).toISOString(),
+          unlimited_free_access: true,
+          configured_providers: configuredMap,
+          active_providers: activeProviders,
+          active_provider_count: activeProviders.length,
+          live_probe: liveProbeResults,
           error: {
-            message: "Unauthorized. Provide a valid Authorization: Bearer <GATEWAY_CLIENT_TOKEN> header.",
-            type: "authentication_error"
+            message: failMessage,
+            type: "upstream_canary_failed",
+            failed_stage: 4,
+            stage_name: "LIVE_UPSTREAM_CANARY_PROBE"
           }
         },
-        401
+        503,
+        {
+          ...authHeaders,
+          "X-Gateway-Verified": "false",
+          "X-Gateway-Auth-Stage": "3/5-STAGE4-FAILED"
+        }
       );
     }
+
+    return jsonResponse(
+      {
+        verified: true,
+        stages_passed: 5,
+        stages: authResult.stages,
+        auth_mode: authResult.authMode,
+        uid: authResult.uid,
+        uid_hash: authResult.uidHash,
+        ...(authResult.serverNonceEcho ? { server_nonce_echo: authResult.serverNonceEcho } : {}),
+        server_timestamp_utc: new Date(nowMs).toISOString(),
+        unlimited_free_access: true,
+        configured_providers: configuredMap,
+        active_providers: activeProviders,
+        active_provider_count: activeProviders.length,
+        live_probe: liveProbeResults
+      },
+      200,
+      authHeaders
+    );
   }
 
   if (method === "GET" && path === "/v1/models") {
     const configuredSet = new Set(listConfiguredProviders(env));
-    return jsonResponse({
-      object: "list",
-      free_tier_only: true,
-      updated_at: new Date().toISOString(),
-      failover_chain: DEFAULT_PRIORITY_ORDER,
-      deprecation_aliases: DEPRECATION_ALIASES,
-      data: FREE_MODEL_REGISTRY.map((entry) => ({
-        id: entry.id,
-        object: "model",
-        owned_by: entry.provider,
-        provider: entry.provider,
-        display_name: entry.displayName,
-        priority: entry.priority,
-        capabilities: entry.capabilities,
-        context_window: entry.contextWindow,
-        free_tier: true,
-        available: configuredSet.has(entry.provider),
-        aliases: entry.aliases ?? []
-      }))
-    });
+    return jsonResponse(
+      {
+        object: "list",
+        free_tier_only: true,
+        unlimited_free_access: true,
+        updated_at: new Date().toISOString(),
+        failover_chain: DEFAULT_PRIORITY_ORDER,
+        deprecation_aliases: DEPRECATION_ALIASES,
+        data: FREE_MODEL_REGISTRY.map((entry) => ({
+          id: entry.id,
+          object: "model",
+          owned_by: entry.provider,
+          provider: entry.provider,
+          display_name: entry.displayName,
+          priority: entry.priority,
+          capabilities: entry.capabilities,
+          context_window: entry.contextWindow,
+          free_tier: true,
+          available: configuredSet.has(entry.provider),
+          aliases: entry.aliases ?? []
+        }))
+      },
+      200,
+      authHeaders
+    );
   }
 
   if (method === "POST" && path === "/v1/chat/completions") {
@@ -122,11 +253,22 @@ export async function handleGatewayRequest(
       body = (await request.json()) as ChatCompletionRequestBody;
     } catch {
       return jsonResponse(
-        { error: { message: "Request body must be valid JSON.", type: "invalid_request_error" } },
-        400
+        {
+          error: {
+            message: "Request body must be valid JSON.",
+            type: "invalid_request_error",
+            failed_stage: 1,
+            stage_name: "TRANSPORT_HEADER_ENVELOPE"
+          }
+        },
+        400,
+        authHeaders
       );
     }
-    return handleChatCompletionsWithFailover(body, env, options);
+    return handleChatCompletionsWithFailover(body, env, {
+      ...options,
+      verificationHeaders: authHeaders
+    });
   }
 
   if (method === "POST" && path === "/v1/images/generations") {
@@ -135,11 +277,20 @@ export async function handleGatewayRequest(
       body = (await request.json()) as ImageGenerationRequestBody;
     } catch {
       return jsonResponse(
-        { error: { message: "Request body must be valid JSON.", type: "invalid_request_error" } },
-        400
+        {
+          error: {
+            message: "Request body must be valid JSON.",
+            type: "invalid_request_error",
+            failed_stage: 1,
+            stage_name: "TRANSPORT_HEADER_ENVELOPE"
+          }
+        },
+        400,
+        authHeaders
       );
     }
-    return handleImageGeneration(body, env);
+    const resp = await handleImageGeneration(body, env);
+    return withExtraHeaders(resp, authHeaders);
   }
 
   if (method === "POST" && path === "/v1/audio/speech") {
@@ -148,16 +299,26 @@ export async function handleGatewayRequest(
       body = (await request.json()) as SpeechRequestBody;
     } catch {
       return jsonResponse(
-        { error: { message: "Request body must be valid JSON.", type: "invalid_request_error" } },
-        400
+        {
+          error: {
+            message: "Request body must be valid JSON.",
+            type: "invalid_request_error",
+            failed_stage: 1,
+            stage_name: "TRANSPORT_HEADER_ENVELOPE"
+          }
+        },
+        400,
+        authHeaders
       );
     }
-    return handleSpeechSynthesis(body, env);
+    const resp = await handleSpeechSynthesis(body, env);
+    return withExtraHeaders(resp, authHeaders);
   }
 
   return jsonResponse(
     { error: { message: `Route not found: ${method} ${path}`, type: "not_found" } },
-    404
+    404,
+    authHeaders
   );
 }
 

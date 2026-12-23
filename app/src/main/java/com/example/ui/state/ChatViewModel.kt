@@ -348,6 +348,49 @@ class ChatViewModel(
         refreshRankedModels()
     }
 
+    /**
+     * Saves a user-provided Google AI Studio Gemini API key from the inline Quick Unlock banner,
+     * activates Direct Gemini REST models immediately, and returns the count of active selectable models.
+     */
+    fun saveQuickGeminiApiKey(rawKey: String): Int =
+        saveSmartProviderKey(HostingProvider.GEMINI_PLATFORM_DIRECT, rawKey)
+
+    /**
+     * Saves a prefix-detected API key into encrypted storage for [provider], refreshes the
+     * active model pool immediately, and returns the count of active selectable models.
+     */
+    fun saveSmartProviderKey(provider: HostingProvider, rawKey: String): Int {
+        val clean = rawKey.trim()
+        if (clean.isBlank()) return 0
+        val store = credentialStore ?: return 0
+        if (provider == HostingProvider.GEMINI_PLATFORM_DIRECT || provider == HostingProvider.FIREBASE_AI_LOGIC) {
+            store.saveGeminiApiKey(clean)
+        } else {
+            store.saveApiKey(provider, clean)
+        }
+        providerManager.refreshConfigurationStates()
+        refreshActiveProviderCount()
+        val activeModels = _uiState.value.topRankedModels.count { it.isSelectable }
+            .coerceAtLeast(if (_uiState.value.activeFreeProviderCount > 0) 1 else 0)
+        _uiState.update { it.copy(errorBanner = null) }
+        return activeModels
+    }
+
+    /**
+     * Decrypts a `.smmvault` backup with [pin], restores all provider keys into encrypted storage,
+     * and refreshes the live model pool immediately.
+     */
+    fun restoreEncryptedVault(vaultJson: String, pin: String): Result<Int> {
+        val store = credentialStore
+            ?: return Result.failure(IllegalStateException("Credential store unavailable."))
+        return com.example.security.EncryptedKeyVaultManager.restoreIntoStore(store, vaultJson, pin)
+            .onSuccess {
+                providerManager.refreshConfigurationStates()
+                refreshActiveProviderCount()
+                _uiState.update { it.copy(errorBanner = null) }
+            }
+    }
+
     private fun recomputeCarbonFusionStatus(
         isGeneratingOverride: Boolean? = null,
         lastRunFailed: Boolean = false
@@ -1196,7 +1239,7 @@ class ChatViewModel(
         }
     }
 
-    fun sendPrompt(overridePrompt: String? = null) {
+    fun sendPrompt(overridePrompt: String? = null, skipUserMessageInsert: Boolean = false) {
         val currentState = _uiState.value
         if (currentState.isGenerating) return
 
@@ -1329,15 +1372,19 @@ class ChatViewModel(
                         .filter { !it.isError && it.content.isNotBlank() && it.terminalState != "IN_PROGRESS" }
                         .map { ChatTurn(role = it.role, text = it.content) }
 
-                    val userMsg = conversationRepository.appendMessage(
-                        conversationId = cId,
-                        role = "user",
-                        content = basePrompt,
-                        attachmentUri = attachedUri
-                    )
+                    val lastUserTimestamp = if (skipUserMessageInsert) {
+                        priorMessages.lastOrNull { it.role == "user" }?.timestamp ?: System.currentTimeMillis()
+                    } else {
+                        conversationRepository.appendMessage(
+                            conversationId = cId,
+                            role = "user",
+                            content = basePrompt,
+                            attachmentUri = attachedUri
+                        ).timestamp
+                    }
 
                     val aId = UUID.randomUUID().toString()
-                    val aCreatedAt = maxOf(System.currentTimeMillis(), userMsg.timestamp + 1L)
+                    val aCreatedAt = maxOf(System.currentTimeMillis(), lastUserTimestamp + 1L)
                     assistantMessageId = aId
                     assistantCreatedAt = aCreatedAt
 
@@ -2195,7 +2242,7 @@ class ChatViewModel(
             if (lastAssistantMsg != null && lastAssistantMsg.role == "assistant") {
                 conversationRepository.deleteMessage(lastAssistantMsg.id)
             }
-            sendPrompt(overridePrompt = lastUserMsg.content)
+            sendPrompt(overridePrompt = lastUserMsg.content, skipUserMessageInsert = true)
         }
     }
 

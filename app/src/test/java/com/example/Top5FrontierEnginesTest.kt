@@ -10,6 +10,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToKey
 import androidx.compose.ui.test.performScrollToNode
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
@@ -438,8 +439,11 @@ class Top5FrontierEnginesTest {
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("refresh_active_free_models_button"))
         composeRule.onNodeWithText("Refresh Free Models").assertIsDisplayed()
-        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasText("1. AI Provider Connections ($0.00 Free-Only)"))
-        composeRule.onNodeWithText("1. AI Provider Connections ($0.00 Free-Only)").assertIsDisplayed()
+        composeRule.onNodeWithTag("settings_list").performScrollToKey("section_providers_compact")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("AI Providers & API Keys (", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithTag("smart_paste_any_key_card").assertIsDisplayed()
+        composeRule.onNodeWithText("1. AI Provider Connections ($0.00 Free-Only)").assertDoesNotExist()
         composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("optional_paid_byok_toggle"))
         composeRule.onNodeWithTag("optional_paid_byok_toggle").assertIsDisplayed()
         composeRule.onNodeWithTag("optional_paid_byok_content").assertDoesNotExist()

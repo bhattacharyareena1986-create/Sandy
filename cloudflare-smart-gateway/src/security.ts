@@ -2,8 +2,8 @@
  * Security, constant-time bearer auth, redaction, CORS, and $0.00 Free-Only enforcement.
  */
 
-export const MAX_ALLOWED_OUTPUT_TOKENS = 16_384;
-export const DEFAULT_OUTPUT_TOKENS = 4_096;
+export const MAX_ALLOWED_OUTPUT_TOKENS = 32_768;
+export const DEFAULT_OUTPUT_TOKENS = 8_192;
 
 export interface FreeGuardResult {
   allowed: boolean;
@@ -110,9 +110,10 @@ export function buildCorsHeaders(): Record<string, string> {
   return {
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Authorization, Content-Type, X-Requested-With",
+    "Access-Control-Allow-Headers":
+      "Authorization, Content-Type, X-Requested-With, X-App-Package, X-App-Version, X-Verify-Nonce",
     "Access-Control-Expose-Headers":
-      "X-Gateway-Provider, X-Gateway-Model, X-Gateway-Fallback-Count, X-Gateway-Cache-Status, X-Gateway-Latency-Ms"
+      "X-Gateway-Provider, X-Gateway-Model, X-Gateway-Fallback-Count, X-Gateway-Cache-Status, X-Gateway-Latency-Ms, X-Gateway-Auth-Stage, X-Gateway-Auth-Mode, X-Gateway-Reasoning-Applied, X-Gateway-Max-Tokens, X-Verify-Nonce-Echo, X-Gateway-Verified, X-Upstream-Provider, X-Upstream-Model, X-Reasoning-Passed, X-Reasoning-Effort, X-Max-Tokens-Applied"
   };
 }
 

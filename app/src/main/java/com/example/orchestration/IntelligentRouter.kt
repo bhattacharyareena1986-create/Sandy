@@ -52,7 +52,11 @@ class IntelligentRouter(
                 )
             }
             val configured = chosen.hostingProvider in configuredProviders
-            val guardDecision = FreeTierGuard.validate(chosen, configured)
+            val allowGeminiFallback = chosen.hostingProvider == HostingProvider.GEMINI_PLATFORM_DIRECT &&
+                configured &&
+                chosen.inputPricePer1M == 0.0 &&
+                chosen.outputPricePer1M == 0.0
+            val guardDecision = FreeTierGuard.validate(chosen, configured, allowGeminiFallback)
             if (guardDecision is GuardDecision.Rejected) {
                 return emptyRejectedPlan(classification, depth, guardDecision.reason)
             }
@@ -89,7 +93,15 @@ class IntelligentRouter(
 
         val configuredEligiblePool = modelRegistry.getAllModels().filter { model ->
             val configured = model.hostingProvider in configuredProviders
-            val guardOk = FreeTierGuard.validate(model, configured) is GuardDecision.Allowed
+            val allowGeminiFallback = model.hostingProvider == HostingProvider.GEMINI_PLATFORM_DIRECT &&
+                configured &&
+                model.inputPricePer1M == 0.0 &&
+                model.outputPricePer1M == 0.0
+            val guardOk = FreeTierGuard.validate(
+                model = model,
+                isProviderConfigured = configured,
+                allowDirectGeminiFallback = allowGeminiFallback
+            ) is GuardDecision.Allowed
             val modalityOk = !classification.requiresVision || ModelModality.VISION in model.supportedModalities
             val stableOk = model.isPromotedStable && !model.isRetired
             guardOk && modalityOk && stableOk
@@ -117,15 +129,34 @@ class IntelligentRouter(
                 .filter { it > 0L }
                 .minOrNull()
 
+            val missingKeyHints = buildList {
+                if (HostingProvider.FIREBASE_AI_LOGIC !in configuredProviders &&
+                    HostingProvider.GEMINI_PLATFORM_DIRECT !in configuredProviders
+                ) {
+                    add("Gemini API Key")
+                }
+                if (HostingProvider.OPENROUTER_FREE !in configuredProviders) {
+                    add("OpenRouter :free API Key")
+                }
+                if (HostingProvider.GROQ !in configuredProviders) {
+                    add("Groq API Key")
+                }
+            }
+            val missingSuffix = if (missingKeyHints.isNotEmpty()) {
+                " Add at least one free key in Settings: ${missingKeyHints.joinToString(", ")}."
+            } else {
+                " Verify your configured API key or wait for provider availability."
+            }
+
             val reason = when {
                 earliestMs != null && earliestMs > 0L -> {
                     val secs = ((earliestMs + 999L) / 1000L).coerceAtLeast(1L)
                     "All configured free models are temporarily cooling down from rate limits. Earliest auto-recovery in ${secs}s."
                 }
                 classification.requiresVision ->
-                    "No free vision-capable model is currently available or configured."
+                    "No free vision-capable model is currently available or configured.$missingSuffix"
                 else ->
-                    "No eligible $0.00 free-tier model is currently available or configured."
+                    "No eligible $0.00 free-tier model is currently available or configured.$missingSuffix"
             }
             return emptyRejectedPlan(classification, depth, reason, earliestRecoveryMs = earliestMs)
         }

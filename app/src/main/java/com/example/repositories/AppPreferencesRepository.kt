@@ -52,7 +52,7 @@ data class AppPreferences(
     val targetFramework: TargetFramework = TargetFramework.WEB_APP_GAME,
     val defaultNetMode: NetMode = NetMode.AUTO,
     val webContextBudgetChars: Int = DEFAULT_WEB_CONTEXT_BUDGET_CHARS,
-    val connectionMode: ConnectionMode = ConnectionMode.DIRECT_LOCAL,
+    val connectionMode: ConnectionMode = defaultConnectionMode(),
     val gatewayBaseUrl: String = "",
     val autoFallbackToDirect: Boolean = true,
     val systemInstructions: String = "",
@@ -69,8 +69,9 @@ data class AppPreferences(
         const val DEFAULT_TEMPERATURE = 0.4
         const val MAX_TEMPERATURE = 1.5
         const val MIN_OUTPUT_TOKENS = 256
-        const val DEFAULT_MAX_OUTPUT_TOKENS = 4_096
-        const val MAX_FREE_OUTPUT_TOKENS = 8_192
+        const val DEFAULT_MAX_OUTPUT_TOKENS = 8_192
+        const val MAX_ALLOWED_OUTPUT_TOKENS = 32_768
+        const val MAX_FREE_OUTPUT_TOKENS = MAX_ALLOWED_OUTPUT_TOKENS
 
         fun isValidGatewayUrl(raw: String): Boolean {
             val trimmed = raw.trim().trimEnd('/')
@@ -80,6 +81,30 @@ data class AppPreferences(
         }
 
         fun normalizeGatewayUrl(raw: String): String = raw.trim().trimEnd('/')
+
+        fun defaultGatewayUrlFromBuildConfig(): String =
+            normalizeGatewayUrl(com.example.BuildConfig.DEFAULT_SMART_GATEWAY_URL)
+                .takeIf { isValidGatewayUrl(it) }
+                .orEmpty()
+
+        fun defaultConnectionMode(
+            buildConfigGatewayUrl: String = com.example.BuildConfig.DEFAULT_SMART_GATEWAY_URL
+        ): ConnectionMode = if (isValidGatewayUrl(buildConfigGatewayUrl)) {
+            ConnectionMode.SMART_GATEWAY
+        } else {
+            ConnectionMode.DIRECT_LOCAL
+        }
+
+        fun effectiveGatewayBaseUrl(
+            prefs: AppPreferences,
+            buildConfigGatewayUrl: String = com.example.BuildConfig.DEFAULT_SMART_GATEWAY_URL
+        ): String {
+            val saved = normalizeGatewayUrl(prefs.gatewayBaseUrl)
+            if (isValidGatewayUrl(saved)) return saved
+            return normalizeGatewayUrl(buildConfigGatewayUrl)
+                .takeIf { isValidGatewayUrl(it) }
+                .orEmpty()
+        }
     }
 }
 
@@ -112,6 +137,51 @@ class AppPreferencesRepository(private val context: Context) {
         val LOCAL_USER_ID = stringPreferencesKey("local_user_id")
     }
 
+    private val authPrefs by lazy {
+        context.applicationContext.getSharedPreferences(AUTH_CACHE_PREFS, Context.MODE_PRIVATE)
+    }
+
+    fun readCachedLocalSession(): LocalUserSession {
+        val modeRaw = authPrefs.getString(CACHE_AUTH_MODE, null)
+        val mode = modeRaw?.let { runCatching { AuthMode.valueOf(it) }.getOrNull() }
+        val uid = authPrefs.getString(CACHE_LOCAL_UID, "").orEmpty()
+        val displayName = authPrefs.getString(CACHE_LOCAL_NAME, null)
+            ?.takeIf { it.isNotBlank() }
+            ?: LocalUserSession.DEFAULT_LOCAL_DISPLAY_NAME
+        val email = authPrefs.getString(CACHE_LOCAL_EMAIL, null)
+            ?.takeIf { it.isNotBlank() }
+            ?: LocalUserSession.DEFAULT_LOCAL_EMAIL
+        return LocalUserSession(
+            userId = uid,
+            displayName = displayName,
+            email = email,
+            authMode = mode
+        )
+    }
+
+    private fun writeCachedLocalSession(session: LocalUserSession) {
+        authPrefs.edit()
+            .putString(CACHE_AUTH_MODE, session.authMode?.name)
+            .putString(CACHE_LOCAL_UID, session.userId)
+            .putString(CACHE_LOCAL_NAME, session.displayName)
+            .putString(CACHE_LOCAL_EMAIL, session.email)
+            .commit()
+    }
+
+    private fun clearCachedAuthMode() {
+        authPrefs.edit()
+            .remove(CACHE_AUTH_MODE)
+            .commit()
+    }
+
+    companion object {
+        private const val AUTH_CACHE_PREFS = "super_mixed_auth_prefs"
+        private const val CACHE_AUTH_MODE = "cached_auth_mode"
+        private const val CACHE_LOCAL_UID = "cached_local_uid"
+        private const val CACHE_LOCAL_NAME = "cached_local_name"
+        private const val CACHE_LOCAL_EMAIL = "cached_local_email"
+    }
+
     val preferencesFlow: Flow<AppPreferences> = context.appSettingsDataStore.data
         .catch { err ->
             android.util.Log.e("AppPreferencesRepo", "DataStore read failed; using safe defaults", err)
@@ -128,15 +198,16 @@ class AppPreferencesRepository(private val context: Context) {
             val framework = runCatching { TargetFramework.valueOf(fwStr) }.getOrDefault(TargetFramework.WEB_APP_GAME)
             val netStr = prefs[Keys.DEFAULT_NET_MODE] ?: NetMode.AUTO.name
             val netMode = runCatching { NetMode.valueOf(netStr) }.getOrDefault(NetMode.AUTO)
-            val connStr = prefs[Keys.CONNECTION_MODE] ?: ConnectionMode.DIRECT_LOCAL.name
-            val connectionMode = runCatching { ConnectionMode.valueOf(connStr) }.getOrDefault(ConnectionMode.DIRECT_LOCAL)
+            val fallbackMode = AppPreferences.defaultConnectionMode()
+            val connStr = prefs[Keys.CONNECTION_MODE] ?: fallbackMode.name
+            val connectionMode = runCatching { ConnectionMode.valueOf(connStr) }.getOrDefault(fallbackMode)
             val webBudget = (prefs[Keys.WEB_CONTEXT_BUDGET_CHARS] ?: AppPreferences.DEFAULT_WEB_CONTEXT_BUDGET_CHARS)
                 .coerceIn(1_000, 12_000)
             val temp = prefs[Keys.STUDIO_TEMPERATURE]?.toDoubleOrNull()
                 ?.coerceIn(AppPreferences.MIN_TEMPERATURE, AppPreferences.MAX_TEMPERATURE)
                 ?: AppPreferences.DEFAULT_TEMPERATURE
             val maxTokens = (prefs[Keys.STUDIO_MAX_OUTPUT_TOKENS] ?: AppPreferences.DEFAULT_MAX_OUTPUT_TOKENS)
-                .coerceIn(AppPreferences.MIN_OUTPUT_TOKENS, AppPreferences.MAX_FREE_OUTPUT_TOKENS)
+                .coerceIn(AppPreferences.MIN_OUTPUT_TOKENS, AppPreferences.MAX_ALLOWED_OUTPUT_TOKENS)
             AppPreferences(
                 themeMode = theme,
                 preferredLanguage = prefs[Keys.PREFERRED_LANGUAGE] ?: "Auto-Detect",
@@ -177,12 +248,17 @@ class AppPreferencesRepository(private val context: Context) {
     val localSessionFlow: Flow<LocalUserSession> = context.appSettingsDataStore.data
         .catch { emit(androidx.datastore.preferences.core.emptyPreferences()) }
         .map { prefs ->
+            val cached = readCachedLocalSession()
             val modeStr = prefs[Keys.AUTH_MODE]
             val mode = modeStr?.let { raw -> runCatching { AuthMode.valueOf(raw) }.getOrNull() }
-            val storedUid = prefs[Keys.LOCAL_USER_ID].orEmpty()
+                ?: cached.authMode
+            val storedUid = prefs[Keys.LOCAL_USER_ID]?.takeIf { it.isNotBlank() }
+                ?: cached.userId
             val displayName = prefs[Keys.USER_NAME]?.takeIf { it.isNotBlank() }
+                ?: cached.displayName.takeIf { it.isNotBlank() }
                 ?: LocalUserSession.DEFAULT_LOCAL_DISPLAY_NAME
             val email = prefs[Keys.USER_EMAIL]?.takeIf { it.isNotBlank() }
+                ?: cached.email.takeIf { it.isNotBlank() }
                 ?: LocalUserSession.DEFAULT_LOCAL_EMAIL
             LocalUserSession(
                 userId = if (mode == AuthMode.GOOGLE_FIREBASE) {
@@ -199,12 +275,21 @@ class AppPreferencesRepository(private val context: Context) {
     suspend fun enterLocalMode(
         displayName: String = LocalUserSession.DEFAULT_LOCAL_DISPLAY_NAME
     ): LocalUserSession {
-        var resolvedId = ""
+        val existingCached = readCachedLocalSession().userId.takeIf { it.isNotBlank() }
+        var resolvedId = existingCached ?: "${LocalUserSession.LOCAL_UID_PREFIX}${UUID.randomUUID()}"
         val cleanName = displayName.trim().ifBlank { LocalUserSession.DEFAULT_LOCAL_DISPLAY_NAME }
+        writeCachedLocalSession(
+            LocalUserSession(
+                userId = resolvedId,
+                displayName = cleanName,
+                email = LocalUserSession.DEFAULT_LOCAL_EMAIL,
+                authMode = AuthMode.LOCAL_OFFLINE
+            )
+        )
         runCatching {
             context.appSettingsDataStore.edit { prefs ->
-                val existing = prefs[Keys.LOCAL_USER_ID]?.takeIf { it.isNotBlank() }
-                resolvedId = existing ?: "${LocalUserSession.LOCAL_UID_PREFIX}${UUID.randomUUID()}"
+                val existing = prefs[Keys.LOCAL_USER_ID]?.takeIf { it.isNotBlank() } ?: existingCached
+                resolvedId = existing ?: resolvedId
                 prefs[Keys.LOCAL_USER_ID] = resolvedId
                 prefs[Keys.AUTH_MODE] = AuthMode.LOCAL_OFFLINE.name
                 if (prefs[Keys.USER_NAME].isNullOrBlank()) {
@@ -218,12 +303,14 @@ class AppPreferencesRepository(private val context: Context) {
         if (resolvedId.isBlank()) {
             resolvedId = "${LocalUserSession.LOCAL_UID_PREFIX}${UUID.randomUUID()}"
         }
-        return LocalUserSession(
+        val session = LocalUserSession(
             userId = resolvedId,
             displayName = cleanName,
             email = LocalUserSession.DEFAULT_LOCAL_EMAIL,
             authMode = AuthMode.LOCAL_OFFLINE
         )
+        writeCachedLocalSession(session)
+        return session
     }
 
     suspend fun setUserProfileForUid(uid: String, name: String, email: String) {
@@ -238,11 +325,12 @@ class AppPreferencesRepository(private val context: Context) {
     }
 
     suspend fun clearCloudAndFallbackToLocal(): LocalUserSession {
-        var resolvedId = ""
+        val existingCached = readCachedLocalSession().userId.takeIf { it.isNotBlank() }
+        var resolvedId = existingCached ?: ""
         runCatching {
             context.appSettingsDataStore.edit { prefs ->
                 prefs.remove(Keys.ONBOARDED_UID)
-                val existing = prefs[Keys.LOCAL_USER_ID]?.takeIf { it.isNotBlank() }
+                val existing = prefs[Keys.LOCAL_USER_ID]?.takeIf { it.isNotBlank() } ?: existingCached
                 resolvedId = existing ?: "${LocalUserSession.LOCAL_UID_PREFIX}${UUID.randomUUID()}"
                 prefs[Keys.LOCAL_USER_ID] = resolvedId
                 prefs[Keys.AUTH_MODE] = AuthMode.LOCAL_OFFLINE.name
@@ -255,15 +343,18 @@ class AppPreferencesRepository(private val context: Context) {
         if (resolvedId.isBlank()) {
             resolvedId = "${LocalUserSession.LOCAL_UID_PREFIX}${UUID.randomUUID()}"
         }
-        return LocalUserSession(
+        val session = LocalUserSession(
             userId = resolvedId,
             displayName = LocalUserSession.DEFAULT_LOCAL_DISPLAY_NAME,
             email = LocalUserSession.DEFAULT_LOCAL_EMAIL,
             authMode = AuthMode.LOCAL_OFFLINE
         )
+        writeCachedLocalSession(session)
+        return session
     }
 
     suspend fun clearOnboardedSession() {
+        clearCachedAuthMode()
         runCatching {
             context.appSettingsDataStore.edit {
                 it.remove(Keys.ONBOARDED_UID)
@@ -283,6 +374,10 @@ class AppPreferencesRepository(private val context: Context) {
 
     suspend fun updateLocalDisplayName(name: String) {
         val clean = name.trim().ifBlank { return }
+        val cached = readCachedLocalSession()
+        if (cached.userId.isNotBlank()) {
+            writeCachedLocalSession(cached.copy(displayName = clean))
+        }
         runCatching {
             context.appSettingsDataStore.edit {
                 it[Keys.USER_NAME] = clean
@@ -354,7 +449,7 @@ class AppPreferencesRepository(private val context: Context) {
     }
 
     suspend fun setStudioMaxOutputTokens(maxTokens: Int) {
-        val safe = maxTokens.coerceIn(AppPreferences.MIN_OUTPUT_TOKENS, AppPreferences.MAX_FREE_OUTPUT_TOKENS)
+        val safe = maxTokens.coerceIn(AppPreferences.MIN_OUTPUT_TOKENS, AppPreferences.MAX_ALLOWED_OUTPUT_TOKENS)
         runCatching { context.appSettingsDataStore.edit { it[Keys.STUDIO_MAX_OUTPUT_TOKENS] = safe } }
     }
 

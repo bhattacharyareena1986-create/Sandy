@@ -80,7 +80,7 @@ class GeminiPlatformAdapter(
             OpenAiCompatibleAdapter.ResolvedTimeouts(
                 connectMs = 10_000L,
                 readMs = 35_000L,
-                callMs = request.timeoutMs.coerceIn(75_000L, 120_000L)
+                callMs = request.timeoutMs.coerceIn(45_000L, 90_000L)
             )
         }
     }
@@ -554,7 +554,11 @@ class GeminiPlatformAdapter(
         contents.put(JSONObject().put("role", "user").put("parts", userParts))
 
         val genConfig = JSONObject().apply {
-            if (sanitized.thinkingLevel != null) {
+            val isGemini25 = modelId.startsWith("gemini-2.5", ignoreCase = true)
+            if (isGemini25) {
+                val budget = resolveGemini25ThinkingBudget(modelId, request.thinkingMode, request.powerStop)
+                put("thinkingConfig", JSONObject().put("thinkingBudget", budget))
+            } else if (sanitized.thinkingLevel != null) {
                 put("thinkingConfig", JSONObject().put("thinkingLevel", safeLevel))
             }
             val maxTokens = when (request.powerStop) {
@@ -710,6 +714,19 @@ class GeminiPlatformAdapter(
                 power == PowerStop.ULTIMATE_MAX_POWER || mode == ThinkingMode.CRITICAL -> "HIGH"
                 mode == ThinkingMode.HIGH -> "HIGH" // Neon default thinkingLevel = HIGH
                 else -> "LOW"
+            }
+        }
+
+        fun resolveGemini25ThinkingBudget(modelId: String, mode: ThinkingMode, power: PowerStop): Int {
+            val isPro = modelId.contains("pro", ignoreCase = true)
+            return when {
+                power == PowerStop.MAXIMUM_POWER || mode == ThinkingMode.SUPER_EXTREME ->
+                    if (isPro) 24_576 else 16_384
+                power == PowerStop.ULTIMATE_MAX_POWER || mode == ThinkingMode.CRITICAL ->
+                    if (isPro) 16_384 else 8_192
+                mode == ThinkingMode.HIGH ->
+                    if (isPro) 8_192 else 4_096
+                else -> if (isPro) 128 else 0
             }
         }
     }

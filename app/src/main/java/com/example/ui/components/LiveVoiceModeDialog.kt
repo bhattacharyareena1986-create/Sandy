@@ -54,6 +54,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.core.content.ContextCompat
+import com.example.models.HostingProvider
 import com.example.security.SecureCredentialStore
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -71,13 +72,15 @@ private val VOICE_LOCALES = listOf(
     "hi-IN" to "हिन्दी"
 )
 
-private const val GEMINI_LIVE_WS_URL =
-    "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
-private const val GEMINI_LIVE_MODEL = "models/gemini-live-duplex-1"
+internal object LiveVoiceModeConfig {
+    const val GEMINI_LIVE_WS_URL =
+        "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
+    const val GEMINI_LIVE_MODEL = "models/gemini-live-1"
+}
 
 /**
  * Hands-free BN / HI / EN Live Voice Mode overlay for Playground.
- * Supports optional Gemini Live BidiGenerateContent WebSocket duplex turns when a Paid Gemini Key
+ * Supports optional Gemini Live BidiGenerateContent WebSocket duplex turns when a Gemini Key
  * is configured, and falls back automatically to the on-device EN / BN / HI SpeechRecognizer +
  * TextToSpeech pipeline while cleanly releasing all audio and socket resources on dismiss.
  */
@@ -91,7 +94,11 @@ fun LiveVoiceModeDialog(
     val context = LocalContext.current
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val paidGeminiKey = remember(context) {
-        runCatching { SecureCredentialStore(context).getPaidGeminiKey()?.trim().orEmpty() }.getOrDefault("")
+        runCatching {
+            val store = SecureCredentialStore(context)
+            val paid = store.getPaidGeminiKey()?.trim().orEmpty()
+            paid.ifEmpty { store.getApiKey(HostingProvider.GEMINI_PLATFORM_DIRECT)?.trim().orEmpty() }
+        }.getOrDefault("")
     }
     var useGeminiLive by remember(paidGeminiKey) { mutableStateOf(paidGeminiKey.isNotEmpty()) }
     var selectedLangTag by remember { mutableStateOf("en-US") }
@@ -168,7 +175,7 @@ fun LiveVoiceModeDialog(
 
         statusLabel = "Connecting Gemini Live..."
         val req = Request.Builder()
-            .url(GEMINI_LIVE_WS_URL)
+            .url(LiveVoiceModeConfig.GEMINI_LIVE_WS_URL)
             .header("x-goog-api-key", paidGeminiKey)
             .build()
         val socket = wsClient.newWebSocket(req, object : WebSocketListener() {
@@ -176,7 +183,7 @@ fun LiveVoiceModeDialog(
                 val setupPayload = JSONObject().put(
                     "setup",
                     JSONObject()
-                        .put("model", GEMINI_LIVE_MODEL)
+                        .put("model", LiveVoiceModeConfig.GEMINI_LIVE_MODEL)
                         .put(
                             "generationConfig",
                             JSONObject().put("responseModalities", JSONArray().put("TEXT"))
@@ -211,11 +218,14 @@ fun LiveVoiceModeDialog(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                val codePart = response?.code?.let { "HTTP $it" }
+                val detailPart = t.localizedMessage?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+                val reasonText = listOfNotNull(codePart, detailPart).joinToString(" • ").take(120)
                 mainHandler.post {
                     liveWsConnected = false
                     liveWs = null
                     useGeminiLive = false
-                    statusLabel = "Live WebSocket unavailable — switched to On-Device"
+                    statusLabel = "Live WebSocket unavailable ($reasonText) — switched to On-Device"
                 }
             }
 

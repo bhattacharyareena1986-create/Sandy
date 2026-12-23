@@ -23,10 +23,23 @@ data class LuminaGenerationResult(
 class LuminaApexXEngine(
     private val context: Context,
     private val credentialStore: SecureCredentialStore,
-    private val gatewayBaseUrlProvider: () -> String
+    private val gatewayBaseUrlProvider: () -> String,
+    private val authCredentialProvider: (suspend (forceRefresh: Boolean) -> com.example.providers.GatewayAuthCredential?)? = null
 ) {
     private val director = LuminaSuperMixedFusionDirector(context)
-    private val router = ImageProviderRouter(context, credentialStore, gatewayBaseUrlProvider)
+    private val router = ImageProviderRouter(
+        context = context,
+        credentialStore = credentialStore,
+        gatewayBaseUrlProvider = gatewayBaseUrlProvider,
+        authCredentialProvider = { forceRefresh ->
+            authCredentialProvider?.invoke(forceRefresh)
+                ?: runCatching {
+                    com.example.di.AppContainer.getInstance(context)
+                        .smartGatewayAdapter
+                        .resolveCredential(forceRefresh)
+                }.getOrNull()
+        }
+    )
     private val refiner = VisionQualityRefiner(context)
 
     suspend fun generate(
@@ -51,22 +64,24 @@ class LuminaApexXEngine(
         val blueprint = fused.blueprint
         onStage(24, "Sketching ${fused.detectedGenre.displayLabel}...", blueprint.thinkingSummary)
 
-        // Stage 2: Multi-Engine Routing (BYOK Nano Banana 3 -> Silent Quota Fallback -> $0.00 Cloudflare 2026 Roster)
+        // Stage 2: Multi-Engine Routing (Nano Banana :generateContent -> Cloudflare 2026 Roster -> Pollinations Flux)
         val routed = router.routeAndGenerate(
             blueprint = blueprint,
             aspect = aspect,
             referenceImagePath = referenceImagePath,
             preferredModelOrder = fused.modelRoutingOrder,
+            thinkingLevel = thinkingLevel,
             onStage = { pct, label -> onStage(pct, label, blueprint.thinkingSummary) }
         )
 
         return routed.map { out ->
+            val tierSuffix = if (out.tierLabel.isNotBlank()) " • ${out.tierLabel}" else ""
             LuminaGenerationResult(
                 file = out.file,
                 blueprint = blueprint,
                 backendModel = out.backendModel,
                 tierLabel = out.tierLabel,
-                provenanceChip = "Engine: $DISPLAY_NAME • Core: ${out.backendModel}",
+                provenanceChip = "${out.backendModel}$tierSuffix",
                 usedSilentQuotaFallback = out.usedSilentQuotaFallback
             )
         }

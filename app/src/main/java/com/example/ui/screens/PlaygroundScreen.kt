@@ -31,6 +31,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.GraphicEq
@@ -68,17 +69,21 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.audio.PlaygroundReadAloudEngine
+import com.example.data.models.TaskState
 import com.example.diagnostics.ForensicErrorStore
+import com.example.repositories.ConversationRepository
 import com.example.repositories.ThinkingLevelMode
 import com.example.repositories.ThinkingLevelPreferences
 import com.example.ui.components.CopyErrorLogButton
 import com.example.ui.components.EnhancerMode
 import com.example.ui.components.LiveVoiceModeDialog
 import com.example.ui.components.MagicEnhanceButton
+import com.example.ui.components.QuickGeminiUnlockBanner
 import com.example.ui.components.MarkdownMessageContent
 import com.example.ui.components.PLAYGROUND_STARTERS
 import com.example.ui.components.ReadAloudTopBar
 import com.example.ui.components.StarterTemplateGrid
+import com.example.ui.components.ThinkingDrawer
 import com.example.ui.components.ThinkingLevelDropdown
 import com.example.ui.components.VoiceInputButton
 import com.example.ui.state.ChatViewModel
@@ -106,8 +111,12 @@ fun PlaygroundScreen(
     val readAloudEngine = remember(context) {
         PlaygroundReadAloudEngine(
             context = context,
-            gatewayBaseUrlProvider = { viewModel.preferences.value.gatewayBaseUrl },
-            gatewayTokenProvider = { appContainer.credentialStore.getGatewayClientToken() }
+            gatewayBaseUrlProvider = {
+                com.example.repositories.AppPreferences.effectiveGatewayBaseUrl(viewModel.preferences.value)
+            },
+            gatewayTokenProvider = { appContainer.credentialStore.getGatewayClientToken() },
+            gatewayAuthProvider = { forceRefresh -> appContainer.smartGatewayAdapter.resolveCredential(forceRefresh) },
+            hasGatewayAuthSessionProvider = { appContainer.googleAuthManager.currentUser != null }
         )
     }
     val readAloudState by readAloudEngine.state.collectAsStateWithLifecycle()
@@ -221,6 +230,37 @@ fun PlaygroundScreen(
             onClose = readAloudEngine::stop
         )
 
+        if (uiState.activeFreeProviderCount == 0) {
+            QuickGeminiUnlockBanner(
+                onSaveAndUnlock = { key ->
+                    val readyCount = viewModel.saveQuickGeminiApiKey(key)
+                    android.widget.Toast.makeText(
+                        context,
+                        "Saved to Google Gemini • $readyCount Model${if (readyCount == 1) "" else "s"} Active",
+                        android.widget.Toast.LENGTH_LONG
+                    ).show()
+                },
+                onSaveDetectedProvider = { provider, key ->
+                    val readyCount = viewModel.saveSmartProviderKey(provider, key)
+                    val label = com.example.security.ApiKeyPrefixDetector.friendlyLabel(provider)
+                    android.widget.Toast.makeText(
+                        context,
+                        "Saved to $label • $readyCount Model${if (readyCount == 1) "" else "s"} Active",
+                        android.widget.Toast.LENGTH_LONG
+                    ).show()
+                },
+                onRestoreVault = { vaultJson, pin -> viewModel.restoreEncryptedVault(vaultJson, pin) },
+                onVaultRestored = { count ->
+                    android.widget.Toast.makeText(
+                        context,
+                        "Restored $count key${if (count == 1) "" else "s"} • Models Active",
+                        android.widget.Toast.LENGTH_LONG
+                    ).show()
+                },
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+            )
+        }
+
         if (visibleMessages.isEmpty() && !uiState.isGenerating) {
             Box(
                 modifier = Modifier
@@ -258,6 +298,7 @@ fun PlaygroundScreen(
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
+                val lastAssistantId = visibleMessages.lastOrNull { it.role != "user" }?.id
                 items(visibleMessages, key = { it.id }) { msg ->
                     val isUser = msg.role == "user"
                     if (isUser) {
@@ -309,6 +350,30 @@ fun PlaygroundScreen(
                                     )
                                 }
                             }
+                            val msgSteps = remember(msg.stepsJson) { ConversationRepository.decodeStepsJson(msg.stepsJson) }
+                            val msgEvents = remember(msg.activityEventsJson) { ConversationRepository.decodeActivityEventsJson(msg.activityEventsJson) }
+                            val msgTraces = remember(msg.tracesJson) { ConversationRepository.decodeTracesJson(msg.tracesJson) }
+                            val msgThinkingText = remember(msgTraces) {
+                                msgTraces.joinToString("\n") { trace ->
+                                    val errSuffix = trace.errorMessage?.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
+                                    "[${trace.stage}] ${trace.roleLabel} (${trace.modelId}) — ${trace.status} • ${trace.latencyMs}ms • ${trace.appliedReasoningConfig}$errSuffix"
+                                }
+                            }
+                            if (msgSteps.isNotEmpty() || msgEvents.isNotEmpty() || msgThinkingText.isNotBlank()) {
+                                ThinkingDrawer(
+                                    isGenerating = false,
+                                    startedAtMs = null,
+                                    completedDurationMs = msg.latencyMs,
+                                    lookedThroughFiles = 0,
+                                    editedFiles = 0,
+                                    steps = msgSteps,
+                                    taskState = if (msg.isError) TaskState.FAILED else TaskState.COMPLETED,
+                                    activityEvents = msgEvents,
+                                    conversationKey = "playground_msg_${msg.id}",
+                                    streamingThinkingText = msgThinkingText,
+                                    defaultExpanded = false
+                                )
+                            }
                             MarkdownMessageContent(markdown = msg.content)
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -328,16 +393,20 @@ fun PlaygroundScreen(
                                         modifier = Modifier.size(18.dp)
                                     )
                                 }
-                                IconButton(
-                                    onClick = { viewModel.regenerateLastResponse() },
-                                    modifier = Modifier.minimumInteractiveComponentSize()
-                                ) {
-                                    Icon(
-                                        Icons.Outlined.Refresh,
-                                        contentDescription = "Regenerate response",
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(18.dp)
-                                    )
+                                if (msg.id == lastAssistantId) {
+                                    IconButton(
+                                        onClick = { viewModel.regenerateLastResponse() },
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("playground_regenerate_button")
+                                    ) {
+                                        Icon(
+                                            Icons.Outlined.Refresh,
+                                            contentDescription = "Regenerate response",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
                                 }
                                 IconButton(
                                     onClick = {
@@ -390,6 +459,21 @@ fun PlaygroundScreen(
                                 fontWeight = FontWeight.Medium,
                                 color = MaterialTheme.colorScheme.primary
                             )
+                            if (uiState.streamingThinkingText.isNotBlank() || uiState.executionSteps.isNotEmpty() || uiState.activityEvents.isNotEmpty()) {
+                                ThinkingDrawer(
+                                    isGenerating = true,
+                                    startedAtMs = uiState.thinkingStartedAtMs,
+                                    completedDurationMs = uiState.thinkingCompletedDurationMs,
+                                    lookedThroughFiles = uiState.lookedThroughFiles,
+                                    editedFiles = uiState.editedFiles,
+                                    steps = uiState.executionSteps,
+                                    taskState = uiState.taskState,
+                                    activityEvents = uiState.activityEvents,
+                                    conversationKey = "playground_stream_${uiState.activeRequestId ?: "active"}",
+                                    streamingThinkingText = uiState.streamingThinkingText,
+                                    defaultExpanded = false
+                                )
+                            }
                             if (uiState.streamingText.isNotBlank()) {
                                 MarkdownMessageContent(markdown = uiState.streamingText)
                             }
@@ -399,7 +483,7 @@ fun PlaygroundScreen(
             }
         }
 
-        // Attachment chip (if user picked an image)
+        // Attachment chip (if user picked an image or file)
         if (uiState.attachedBitmap != null || uiState.attachedFiles.isNotEmpty()) {
             Row(
                 modifier = Modifier
@@ -412,12 +496,32 @@ fun PlaygroundScreen(
                     color = MaterialTheme.colorScheme.primaryContainer,
                     shape = RoundedCornerShape(999.dp)
                 ) {
-                    Text(
-                        text = if (uiState.attachedBitmap != null) "1 image attached" else "${uiState.attachedFiles.size} file(s) attached",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(start = 12.dp, end = 2.dp)
+                    ) {
+                        Text(
+                            text = if (uiState.attachedBitmap != null) "1 image attached" else "${uiState.attachedFiles.size} file(s) attached",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        IconButton(
+                            onClick = {
+                                viewModel.clearAttachedImage()
+                                viewModel.clearImportedAttachments()
+                            },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("playground_remove_attachment_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Close,
+                                contentDescription = "Remove attachment",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -534,19 +638,23 @@ fun PlaygroundScreen(
                         testTag = "playground_mic_button"
                     )
 
+                    val canSend = uiState.promptInput.isNotBlank() ||
+                        uiState.attachedBitmap != null ||
+                        uiState.attachedFiles.isNotEmpty()
                     IconButton(
                         onClick = {
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             if (uiState.isGenerating) viewModel.stopGeneration()
-                            else if (uiState.promptInput.isNotBlank() || uiState.attachedBitmap != null) viewModel.sendPrompt()
+                            else if (canSend) viewModel.sendPrompt()
                         },
+                        enabled = uiState.isGenerating || canSend,
                         colors = IconButtonDefaults.iconButtonColors(
-                            containerColor = if (uiState.isGenerating || uiState.promptInput.isNotBlank() || uiState.attachedBitmap != null) {
+                            containerColor = if (uiState.isGenerating || canSend) {
                                 MaterialTheme.colorScheme.primary
                             } else {
                                 Color.Transparent
                             },
-                            contentColor = if (uiState.isGenerating || uiState.promptInput.isNotBlank() || uiState.attachedBitmap != null) {
+                            contentColor = if (uiState.isGenerating || canSend) {
                                 MaterialTheme.colorScheme.onPrimary
                             } else {
                                 MaterialTheme.colorScheme.onSurfaceVariant

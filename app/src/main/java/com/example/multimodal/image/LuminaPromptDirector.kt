@@ -51,12 +51,12 @@ class LuminaPromptDirector(
                 val container = AppContainer.getInstance(context)
                 val configured = container.providerManager.getConfiguredProviders()
                 val preferredOrder = listOf(
+                    HostingProvider.GEMINI_PLATFORM_DIRECT,
                     HostingProvider.GROQ,
                     HostingProvider.CEREBRAS,
                     HostingProvider.FIREBASE_AI_LOGIC,
                     HostingProvider.OPENROUTER_FREE,
-                    HostingProvider.MISTRAL_DIRECT,
-                    HostingProvider.GEMINI_PLATFORM_DIRECT
+                    HostingProvider.MISTRAL_DIRECT
                 )
                 val provider = preferredOrder.firstOrNull { it in configured }
                     ?: configured.firstOrNull()
@@ -111,7 +111,7 @@ class LuminaPromptDirector(
             VisualBlueprint(
                 detectedLanguage = obj.optString("detected_language").ifBlank { fallback.detectedLanguage },
                 intentMode = if (hasReferenceImage) VisualIntentMode.EDIT_REFERENCE else VisualIntentMode.parse(obj.optString("intent_mode")),
-                masterPromptEn = master.take(1_600),
+                masterPromptEn = master.take(1_800),
                 negativePrompt = obj.optString("negative_prompt").ifBlank { fallback.negativePrompt }.take(400),
                 recommendedSteps = obj.optInt("recommended_steps", 4).coerceIn(4, 8),
                 thinkingSummary = obj.optString("thinking_summary")

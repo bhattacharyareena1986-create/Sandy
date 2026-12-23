@@ -320,7 +320,7 @@ class SuperMixPriorityFusionTest {
         composeRule.onNodeWithTag("fusion_provider_health_nvidia_nim").assertIsDisplayed()
         composeRule.onNodeWithTag("fusion_provider_health_groq").assertIsDisplayed()
         assertTrue(composeRule.onAllNodesWithText("Connected (Key Detected)").fetchSemanticsNodes().size >= 2)
-        composeRule.onNodeWithText("Built-in App Check", substring = true).assertIsDisplayed()
+        composeRule.onNodeWithTag("fusion_provider_health_firebase_ai_logic").assertIsDisplayed()
         assertTrue(composeRule.onAllNodesWithText("Not Configured").fetchSemanticsNodes().isNotEmpty())
 
         // Verify raw secret keys are never rendered anywhere in UI

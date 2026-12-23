@@ -48,6 +48,7 @@ import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -136,10 +137,16 @@ fun VideoStudioScreen(
         .collectAsStateWithLifecycle(initialValue = emptyList())
     var showSavedLibrary by remember { mutableStateOf(false) }
 
+    val videoPrefs = remember(context) {
+        context.getSharedPreferences("chronos_studio_prefs", android.content.Context.MODE_PRIVATE)
+    }
     var prompt by remember { mutableStateOf("") }
     var aspectRatio by remember { mutableStateOf("16:9") }
     var durationSec by remember { mutableIntStateOf(30) }
     var selectedGenre by remember { mutableStateOf(ChronosGenre.AUTO) }
+    var voiceoverMuted by remember(videoPrefs) {
+        mutableStateOf(videoPrefs.getBoolean("voiceover_muted", false))
+    }
     var thinkingLevel by remember(context) {
         mutableStateOf(ThinkingLevelPreferences.load(context, ThinkingLevelMode.VIDEO))
     }
@@ -191,9 +198,10 @@ fun VideoStudioScreen(
         prompt = ""
         referencePath = null
         val chosenLevel = thinkingLevel
+        val muted = voiceoverMuted
         scope.launch(Dispatchers.IO) {
             mediaJobDao.upsertJob(entity)
-            ChronosVideoWorker.enqueue(context, jobId, chosenLevel)
+            ChronosVideoWorker.enqueue(context, jobId, chosenLevel, voiceoverMuted = muted)
         }
     }
 
@@ -474,7 +482,10 @@ fun VideoStudioScreen(
                         modifier = Modifier.size(16.dp)
                     )
                     Text(
-                        text = "$aspectRatio • $durationLabel • ${selectedGenre.displayLabel}",
+                        text = buildString {
+                            append("$aspectRatio • $durationLabel • ${selectedGenre.displayLabel}")
+                            if (voiceoverMuted) append(" • Muted")
+                        },
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onBackground,
@@ -653,6 +664,38 @@ fun VideoStudioScreen(
                             modifier = Modifier.minimumInteractiveComponentSize()
                         )
                     }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text(
+                            text = "Voiceover Mute / Ambient Only",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onBackground
+                        )
+                        Text(
+                            text = "Skip spoken narration and render clean silent audio.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = voiceoverMuted,
+                        onCheckedChange = { checked ->
+                            voiceoverMuted = checked
+                            videoPrefs.edit().putBoolean("voiceover_muted", checked).apply()
+                        },
+                        modifier = Modifier.testTag("video_voiceover_mute_switch")
+                    )
                 }
 
                 Spacer(Modifier.height(4.dp))

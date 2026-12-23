@@ -224,6 +224,7 @@ class SmartGatewayAndStudioUpgradesTest {
             jsonModeOrToolsEnabled = true,
             requestedMaxTokens = 99_999
         )
+        assertEquals(RequestParameterSanitizer.MAX_ALLOWED_OUTPUT_TOKENS, sanitized.maxOutputTokens)
         assertTrue(sanitized.maxOutputTokens <= RequestParameterSanitizer.MAX_STUDIO_FREE_TOKENS)
 
         val supportedPayload = JSONObject()

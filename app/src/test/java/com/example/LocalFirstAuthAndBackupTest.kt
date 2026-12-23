@@ -177,8 +177,64 @@ class LocalFirstAuthAndBackupTest {
         val devError = GoogleAuthCoordinator.mapCredentialException(
             IllegalStateException("ApiException: 10 DEVELOPER_ERROR")
         ) as GoogleSignInOutcome.Error
-        assertEquals("DEVELOPER_ERROR", devError.code)
+        assertEquals("DEVELOPER_ERROR_10", devError.code)
         assertTrue(devError.message.contains("SHA-1"))
+
+        val devConsole28444 = GoogleAuthCoordinator.mapCredentialException(
+            IllegalStateException("28444: Developer console is not set up correctly")
+        ) as GoogleSignInOutcome.Error
+        assertEquals("DEV_CONSOLE_MISMATCH_28444", devConsole28444.code)
+        assertTrue(devConsole28444.message.contains("com.aistudio.supermixed.qxmkzv"))
+
+        val visibilityError = GoogleAuthCoordinator.mapCredentialException(
+            SecurityException("Unknown calling package name 'com.aistudio.supermixed.qxmkzv'")
+        ) as GoogleSignInOutcome.Error
+        assertEquals("PLAY_SERVICES_VISIBILITY_ERROR", visibilityError.code)
+        assertTrue(visibilityError.message.contains("com.google.android.gms"))
+
+        val tooLarge = GoogleAuthCoordinator.mapCredentialException(
+            android.os.TransactionTooLargeException("binder limit exceeded")
+        ) as GoogleSignInOutcome.Error
+        assertEquals("TRANSACTION_TOO_LARGE", tooLarge.code)
+
+        val interrupted = GoogleAuthCoordinator.mapCredentialException(
+            androidx.credentials.exceptions.GetCredentialInterruptedException("interrupted")
+        ) as GoogleSignInOutcome.Error
+        assertEquals("INTERRUPTED", interrupted.code)
+    }
+
+    @Test
+    fun preflight_diagnosticsAndManualClientIdFallbackWorkGracefully() {
+        val missingReadiness = FirebaseAuthPreflight.evaluateReadiness(
+            hasFirebaseApp = false,
+            apiKey = null,
+            projectId = null,
+            applicationId = null,
+            webClientId = null
+        )
+        assertFalse(missingReadiness.isReady)
+
+        val diag = FirebaseAuthPreflight.getDiagnostics(context)
+        assertEquals(context.packageName, diag.packageName)
+        assertTrue(diag.sha1.isNotBlank())
+        assertTrue(diag.sha256.isNotBlank())
+        assertTrue(diag.remediationHint.isNotBlank())
+
+        val (manualId, source) = FirebaseAuthPreflight.resolveWebClientIdWithSource(
+            context = context,
+            manualFallbackOverride = "123456-abcdef.apps.googleusercontent.com",
+            checkResource = false
+        )
+        assertEquals("123456-abcdef.apps.googleusercontent.com", manualId)
+        assertEquals("BuildConfig.MANUAL_GOOGLE_WEB_CLIENT_ID", source)
+
+        val (badManualId, badSource) = FirebaseAuthPreflight.resolveWebClientIdWithSource(
+            context = context,
+            manualFallbackOverride = "not-a-valid-client-id",
+            checkResource = false
+        )
+        assertEquals(null, badManualId)
+        assertEquals("Missing", badSource)
     }
 
     // --- Local Mode persistence & 1-tap onboarding tests ---

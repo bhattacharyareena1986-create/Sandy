@@ -41,19 +41,25 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.outlined.AutoFixHigh
+import androidx.compose.material.icons.outlined.BugReport
 import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material.icons.outlined.Fullscreen
 import androidx.compose.material.icons.outlined.FullscreenExit
 import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.Link
+import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Preview
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.Videocam
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
@@ -102,7 +108,8 @@ import com.example.workspace.ProjectWorkspaceState
 enum class PreviewSubTab(val label: String) {
     LIVE("Live Preview"),
     CODE("Code"),
-    VERSIONS("Versions & Console")
+    VERSIONS("Versions & Console"),
+    QA("QA Audit")
 }
 
 private class PreviewJsErrorBridge(
@@ -449,7 +456,9 @@ fun PreviewPane(
                     PreviewSubTab.LIVE -> LivePreviewBody(
                         workspaceState = workspaceState,
                         onReportConsoleError = onReportConsoleError,
-                        onAutoFixError = onAutoFixError
+                        onAutoFixError = onAutoFixError,
+                        onSelectFile = onSelectFile,
+                        onUpdateFileContent = onUpdateFileContent
                     )
                     PreviewSubTab.CODE -> CodeInspectorBody(
                         workspaceState = workspaceState,
@@ -460,6 +469,20 @@ fun PreviewPane(
                         workspaceState = workspaceState,
                         onClearConsoleErrors = onClearConsoleErrors,
                         onRollbackVersion = onRollbackVersion
+                    )
+                    PreviewSubTab.QA -> QaAuditBody(
+                        geminiQaState = geminiQaState,
+                        savedQaReports = savedQaReports,
+                        onRunGeminiTest = onRunGeminiTest,
+                        onSelectQaReport = onSelectQaReport,
+                        onDeleteQaReport = onDeleteQaReport,
+                        onExportQaReportAndZip = onExportQaReportAndZip,
+                        onDownloadQaReport = onDownloadQaReport,
+                        onDownloadQaProjectZip = onDownloadQaProjectZip,
+                        onShareQaFiles = onShareQaFiles,
+                        onExportQaGameplayVideo = onExportQaGameplayVideo,
+                        onCopyQaLiveLink = onCopyQaLiveLink,
+                        onClearQaFeedback = onClearQaFeedback
                     )
                 }
             }
@@ -510,6 +533,12 @@ fun PreviewPane(
                     LivePreviewBody(
                         workspaceState = workspaceState,
                         onReportConsoleError = onReportConsoleError,
+                        onAutoFixError = {
+                            isFullscreen = false
+                            onAutoFixError()
+                        },
+                        onSelectFile = onSelectFile,
+                        onUpdateFileContent = onUpdateFileContent,
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -523,6 +552,8 @@ private fun LivePreviewBody(
     workspaceState: ProjectWorkspaceState,
     onReportConsoleError: (String) -> Unit,
     onAutoFixError: () -> Unit = {},
+    onSelectFile: (String) -> Unit = {},
+    onUpdateFileContent: (String, String) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val html = workspaceState.previewHtml
@@ -579,7 +610,12 @@ private fun LivePreviewBody(
             }
         }
         workspaceState.files.isNotEmpty() -> {
-            CodeInspectorBody(workspaceState = workspaceState, onSelectFile = {}, modifier = modifier)
+            CodeInspectorBody(
+                workspaceState = workspaceState,
+                onSelectFile = onSelectFile,
+                onUpdateFileContent = onUpdateFileContent,
+                modifier = modifier
+            )
         }
         !markdown.isNullOrBlank() -> {
             Column(
@@ -678,10 +714,36 @@ private fun SandboxedHtmlWebView(
             })();
             </script>
         """.trimIndent()
-        if ("<head>" in html.lowercase()) {
-            html.replaceFirst("<head>", "<head>$bridgeScript", ignoreCase = true)
-        } else {
-            "$bridgeScript\n$html"
+        val headOpenMatch = Regex("<head\\b[^>]*>", RegexOption.IGNORE_CASE).find(html)
+        val doctypeMatch = Regex("<!doctype\\b[^>]*>", RegexOption.IGNORE_CASE).find(html)
+        when {
+            headOpenMatch != null ->
+                html.substring(0, headOpenMatch.range.last + 1) +
+                    bridgeScript +
+                    html.substring(headOpenMatch.range.last + 1)
+            doctypeMatch != null ->
+                html.substring(0, doctypeMatch.range.last + 1) +
+                    "\n$bridgeScript" +
+                    html.substring(doctypeMatch.range.last + 1)
+            else -> "$bridgeScript\n$html"
+        }
+    }
+
+    val seenErrorKeys = remember(html, refreshNonce) { java.util.Collections.synchronizedSet(mutableSetOf<String>()) }
+    val emitDedupedError: (String) -> Unit = remember(html, refreshNonce, onRuntimeError) {
+        { raw ->
+            val cleaned = raw.trim().take(360)
+            if (cleaned.isNotEmpty()) {
+                val normKey = cleaned
+                    .removePrefix("console.error:")
+                    .replace(Regex("\\s*\\(line\\s+\\d+\\)\\s*$"), "")
+                    .replace(Regex("\\s*@\\s*[^\\s]+:\\d+\\s*$"), "")
+                    .trim()
+                    .lowercase()
+                if (seenErrorKeys.size < 64 && seenErrorKeys.add(normKey)) {
+                    onRuntimeError(cleaned)
+                }
+            }
         }
     }
 
@@ -731,12 +793,12 @@ private fun SandboxedHtmlWebView(
                     settings.allowFileAccess = false
                     settings.allowContentAccess = false
                     settings.cacheMode = WebSettings.LOAD_NO_CACHE
-                    addJavascriptInterface(PreviewJsErrorBridge(onRuntimeError), "AndroidPreviewBridge")
-                    addJavascriptInterface(PreviewErrorBridge(onRuntimeError), "PreviewErrorBridge")
+                    addJavascriptInterface(PreviewJsErrorBridge(emitDedupedError), "AndroidPreviewBridge")
+                    addJavascriptInterface(PreviewErrorBridge(emitDedupedError), "PreviewErrorBridge")
                     webChromeClient = object : WebChromeClient() {
                         override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
                             if (consoleMessage?.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
-                                onRuntimeError("${consoleMessage.message()} (line ${consoleMessage.lineNumber()})")
+                                emitDedupedError("${consoleMessage.message()} (line ${consoleMessage.lineNumber()})")
                             }
                             return super.onConsoleMessage(consoleMessage)
                         }
@@ -747,7 +809,9 @@ private fun SandboxedHtmlWebView(
                             request: WebResourceRequest?,
                             error: WebResourceError?
                         ) {
-                            error?.description?.toString()?.let(onRuntimeError)
+                            if (request?.isForMainFrame == true) {
+                                error?.description?.toString()?.let(emitDedupedError)
+                            }
                         }
 
                         override fun onRenderProcessGone(
@@ -755,7 +819,7 @@ private fun SandboxedHtmlWebView(
                             detail: android.webkit.RenderProcessGoneDetail?
                         ): Boolean {
                             renderProcessDead = true
-                            onRuntimeError("WebView renderer process exited; isolated safely.")
+                            emitDedupedError("WebView renderer process exited; isolated safely.")
                             return true
                         }
                     }
@@ -763,7 +827,7 @@ private fun SandboxedHtmlWebView(
             } catch (t: Throwable) {
                 val msg = t.localizedMessage ?: t::class.java.simpleName
                 webViewInitError = msg
-                onRuntimeError("WebView init error: $msg")
+                emitDedupedError("WebView init error: $msg")
                 android.view.View(ctx)
             }
         },
@@ -773,9 +837,15 @@ private fun SandboxedHtmlWebView(
             if (webView.tag != tagKey) {
                 webView.tag = tagKey
                 runCatching {
-                    webView.loadDataWithBaseURL(null, instrumentedHtml, "text/html", "UTF-8", null)
+                    webView.loadDataWithBaseURL(
+                        "https://preview.supermixed.local/",
+                        instrumentedHtml,
+                        "text/html",
+                        "UTF-8",
+                        null
+                    )
                 }.onFailure { err ->
-                    onRuntimeError("WebView load failed: ${err.localizedMessage ?: "unknown"}")
+                    emitDedupedError("WebView load failed: ${err.localizedMessage ?: "unknown"}")
                 }
             }
         },
@@ -1252,3 +1322,363 @@ private fun BuildChecklistRow(
         )
     }
 }
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun QaAuditBody(
+    geminiQaState: GeminiQaRunState,
+    savedQaReports: List<GeminiTestReportEntity>,
+    onRunGeminiTest: () -> Unit,
+    onSelectQaReport: (GeminiTestReportEntity?) -> Unit,
+    onDeleteQaReport: (GeminiTestReportEntity) -> Unit,
+    onExportQaReportAndZip: (GeminiTestReportEntity) -> Unit,
+    onDownloadQaReport: ((GeminiTestReportEntity) -> Unit)?,
+    onDownloadQaProjectZip: ((GeminiTestReportEntity) -> Unit)?,
+    onShareQaFiles: ((GeminiTestReportEntity) -> Unit)?,
+    onExportQaGameplayVideo: (GeminiTestReportEntity) -> Unit,
+    onCopyQaLiveLink: (GeminiTestReportEntity) -> Unit,
+    onClearQaFeedback: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val tokens = SuperMixedDesign.tokens
+    val selectedReport = geminiQaState.latestReport
+    val dateFormatter = remember {
+        java.text.SimpleDateFormat("MMM d, HH:mm", java.util.Locale.getDefault())
+    }
+
+    LazyColumn(
+        modifier = modifier
+            .fillMaxSize()
+            .padding(12.dp)
+            .testTag("qa_audit_panel"),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        item {
+            Surface(
+                color = tokens.colors.surfaceBackground,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, tokens.colors.border, RoundedCornerShape(12.dp))
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.BugReport,
+                                contentDescription = null,
+                                tint = tokens.colors.primaryAccent,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "QA Audit Runner",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = tokens.colors.primaryText
+                            )
+                        }
+                        Button(
+                            onClick = onRunGeminiTest,
+                            enabled = !geminiQaState.isRunning,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("qa_run_audit_button")
+                        ) {
+                            if (geminiQaState.isRunning) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary
+                                )
+                                Spacer(Modifier.size(6.dp))
+                                Text("Running...")
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Outlined.PlayArrow,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(Modifier.size(4.dp))
+                                Text("Run QA Audit")
+                            }
+                        }
+                    }
+
+                    if (geminiQaState.isRunning || geminiQaState.progressPercent > 0) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = geminiQaState.stage.label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = tokens.colors.primaryAccent
+                                )
+                                Text(
+                                    text = "${geminiQaState.progressPercent}%",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = tokens.colors.secondaryText
+                                )
+                            }
+                            LinearProgressIndicator(
+                                progress = { (geminiQaState.progressPercent / 100f).coerceIn(0f, 1f) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .testTag("qa_progress_bar")
+                            )
+                        }
+                    }
+
+                    if (geminiQaState.statusMessage.isNotBlank()) {
+                        Text(
+                            text = geminiQaState.statusMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = tokens.colors.secondaryText
+                        )
+                    }
+                }
+            }
+        }
+
+        val feedbackText = geminiQaState.errorMessage ?: geminiQaState.actionFeedback
+        if (!feedbackText.isNullOrBlank()) {
+            val isError = geminiQaState.errorMessage != null
+            item {
+                Surface(
+                    color = if (isError) MaterialTheme.colorScheme.errorContainer else MaterialTheme.colorScheme.secondaryContainer,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("qa_feedback_banner")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = feedbackText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(
+                            onClick = onClearQaFeedback,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("qa_dismiss_feedback_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Close,
+                                contentDescription = "Dismiss QA message",
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            Text(
+                text = "Saved Reports (${savedQaReports.size})",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold,
+                color = tokens.colors.primaryText
+            )
+        }
+
+        if (savedQaReports.isEmpty()) {
+            item {
+                Text(
+                    text = "No QA audit reports saved yet. Run a QA Audit to test static rules, runtime errors, and FPS.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.colors.secondaryText
+                )
+            }
+        } else {
+            items(savedQaReports, key = { it.id }) { report ->
+                val isSelected = selectedReport?.id == report.id
+                val totalErrors = report.staticIssuesCount + report.runtimeErrorsCount
+                val formattedTime = remember(report.createdAtEpochMs) {
+                    dateFormatter.format(java.util.Date(report.createdAtEpochMs))
+                }
+                Surface(
+                    color = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f) else tokens.colors.surfaceBackground,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(
+                            width = 1.dp,
+                            color = if (isSelected) tokens.colors.primaryAccent else tokens.colors.border,
+                            shape = RoundedCornerShape(12.dp)
+                        )
+                        .clickable { onSelectQaReport(if (isSelected) null else report) }
+                        .testTag("qa_report_card_${report.id}")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = report.projectTitle.ifBlank { "QA Audit Report" },
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    color = tokens.colors.primaryText,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = formattedTime,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = tokens.colors.secondaryText
+                                )
+                            }
+                            Surface(
+                                color = if (report.overallPassed) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.errorContainer,
+                                shape = RoundedCornerShape(999.dp)
+                            ) {
+                                Text(
+                                    text = if (report.overallPassed) "PASS" else "FAIL",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (report.overallPassed) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = "FPS: ${String.format(java.util.Locale.US, "%.1f", report.averageFps)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = tokens.colors.primaryText
+                            )
+                            Text(
+                                text = "Errors: $totalErrors (static ${report.staticIssuesCount}, runtime ${report.runtimeErrorsCount})",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (totalErrors > 0) tokens.colors.error else tokens.colors.secondaryText
+                            )
+                        }
+
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = { onExportQaReportAndZip(report) },
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("qa_export_all_${report.id}")
+                            ) {
+                                Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.size(4.dp))
+                                Text("Export Report + ZIP", style = MaterialTheme.typography.labelSmall)
+                            }
+                            if (onDownloadQaReport != null) {
+                                OutlinedButton(
+                                    onClick = { onDownloadQaReport(report) },
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("qa_download_report_${report.id}")
+                                ) {
+                                    Icon(Icons.Outlined.Description, contentDescription = null, modifier = Modifier.size(15.dp))
+                                    Spacer(Modifier.size(4.dp))
+                                    Text("Report", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                            if (onDownloadQaProjectZip != null) {
+                                OutlinedButton(
+                                    onClick = { onDownloadQaProjectZip(report) },
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("qa_download_zip_${report.id}")
+                                ) {
+                                    Icon(Icons.Outlined.Download, contentDescription = null, modifier = Modifier.size(15.dp))
+                                    Spacer(Modifier.size(4.dp))
+                                    Text("ZIP", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                            if (onShareQaFiles != null) {
+                                IconButton(
+                                    onClick = { onShareQaFiles(report) },
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("qa_share_${report.id}")
+                                ) {
+                                    Icon(Icons.Outlined.Share, contentDescription = "Share QA files", modifier = Modifier.size(18.dp))
+                                }
+                            }
+                            IconButton(
+                                onClick = { onExportQaGameplayVideo(report) },
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("qa_export_video_${report.id}")
+                            ) {
+                                Icon(Icons.Outlined.Videocam, contentDescription = "Export gameplay video", modifier = Modifier.size(18.dp))
+                            }
+                            IconButton(
+                                onClick = { onCopyQaLiveLink(report) },
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("qa_copy_link_${report.id}")
+                            ) {
+                                Icon(Icons.Outlined.Link, contentDescription = "Copy live QA link", modifier = Modifier.size(18.dp))
+                            }
+                            IconButton(
+                                onClick = { onDeleteQaReport(report) },
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("qa_delete_${report.id}")
+                            ) {
+                                Icon(
+                                    Icons.Outlined.Delete,
+                                    contentDescription = "Delete QA report",
+                                    tint = tokens.colors.error,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+
+                        if (isSelected && report.reportMarkdown.isNotBlank()) {
+                            HorizontalDivider(color = tokens.colors.divider)
+                            Text(
+                                text = report.reportMarkdown,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = tokens.colors.secondaryText,
+                                modifier = Modifier.testTag("qa_report_markdown_${report.id}")
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+

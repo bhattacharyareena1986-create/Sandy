@@ -51,6 +51,17 @@
 -keep class androidx.credentials.** { *; }
 -keep class com.google.android.libraries.identity.googleid.** { *; }
 -keep class com.example.security.** { *; }
+-keep class com.example.providers.SmartGatewayAdapter { *; }
+-keep class com.example.providers.SmartGatewayAdapter$* { *; }
+-keep class com.example.providers.GatewayAuthCredential { *; }
+-keep class com.example.providers.GatewayStageResult { *; }
+-keep class com.example.providers.GatewayLiveProbeResult { *; }
+-keep class com.example.providers.GatewayVerificationResult { *; }
+-keep class com.example.providers.GatewayTelemetryHeaders { *; }
+-keep class com.example.providers.GatewayHealthResult { *; }
+-keep class com.example.providers.ProviderTelemetrySnapshot { *; }
+-keep class com.example.providers.ProviderCompletionResult { *; }
+-keep class com.example.providers.ProviderRequest { *; }
 -keep class com.example.repositories.WorkspaceBackupSummary { *; }
 -keep class com.example.repositories.ParsedWorkspaceBackup { *; }
 -dontwarn com.google.firebase.**

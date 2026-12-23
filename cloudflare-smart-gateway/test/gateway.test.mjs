@@ -155,5 +155,521 @@ describe("cloudflare-smart-gateway failover & streaming", () => {
     const json = JSON.parse(raw);
     assert.equal(json.configured_providers.groq, true);
     assert.equal(json.configured_providers.gemini, false);
+    assert.equal(json.unlimited_free_access, true);
+  });
+});
+
+describe("5-stage server verification pipeline (dual-auth RS256 JWT + master token)", () => {
+  function toBase64Url(input) {
+    const bytes = input instanceof Uint8Array ? input : new TextEncoder().encode(input);
+    let binary = "";
+    for (const b of bytes) binary += String.fromCharCode(b);
+    return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  }
+
+  async function generateTestKeypair(kid = "test-kid-1") {
+    const keyPair = await crypto.subtle.generateKey(
+      {
+        name: "RSASSA-PKCS1-v1_5",
+        modulusLength: 2048,
+        publicExponent: new Uint8Array([1, 0, 1]),
+        hash: "SHA-256"
+      },
+      true,
+      ["sign", "verify"]
+    );
+    const pubJwk = await crypto.subtle.exportKey("jwk", keyPair.publicKey);
+    return {
+      privateKey: keyPair.privateKey,
+      jwk: { ...pubJwk, kid, alg: "RS256", use: "sig" }
+    };
+  }
+
+  async function signJwt(privateKey, header, payload) {
+    const headerB64 = toBase64Url(JSON.stringify(header));
+    const payloadB64 = toBase64Url(JSON.stringify(payload));
+    const data = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
+    const sig = new Uint8Array(
+      await crypto.subtle.sign("RSASSA-PKCS1-v1_5", privateKey, data)
+    );
+    return `${headerB64}.${payloadB64}.${toBase64Url(sig)}`;
+  }
+
+  it("Stage 1 rejects missing Bearer, disallowed X-App-Package, and non-JSON POST", async () => {
+    const { JwksCache } = await import("../.test-dist/verificationPipeline.js");
+    const env = {
+      GATEWAY_CLIENT_TOKEN: "master-1",
+      ALLOWED_APP_PACKAGES: "com.aistudio.supermixed.qxmkzv"
+    };
+
+    const noAuth = await handleGatewayRequest(
+      new Request("https://gw.example/v1/auth/verify", { method: "GET" }),
+      env,
+      { jwksCache: new JwksCache() }
+    );
+    assert.equal(noAuth.status, 401);
+    const noAuthJson = await noAuth.json();
+    assert.equal(noAuthJson.error.failed_stage, 1);
+    assert.equal(noAuthJson.error.stage_name, "TRANSPORT_HEADER_ENVELOPE");
+
+    const badPkg = await handleGatewayRequest(
+      new Request("https://gw.example/v1/auth/verify", {
+        method: "GET",
+        headers: {
+          Authorization: "Bearer master-1",
+          "X-App-Package": "com.evil.clone"
+        }
+      }),
+      env,
+      { jwksCache: new JwksCache() }
+    );
+    assert.equal(badPkg.status, 403);
+    const badPkgJson = await badPkg.json();
+    assert.equal(badPkgJson.error.failed_stage, 1);
+
+    const badContentType = await handleGatewayRequest(
+      new Request("https://gw.example/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer master-1",
+          "X-App-Package": "com.aistudio.supermixed.qxmkzv",
+          "Content-Type": "text/plain"
+        },
+        body: "not json"
+      }),
+      env,
+      { jwksCache: new JwksCache() }
+    );
+    assert.equal(badContentType.status, 415);
+    const badCtJson = await badContentType.json();
+    assert.equal(badCtJson.error.failed_stage, 1);
+  });
+
+  it("Stage 2 Path A accepts constant-time master token on GET /v1/auth/verify", async () => {
+    const { JwksCache } = await import("../.test-dist/verificationPipeline.js");
+    const env = {
+      GATEWAY_CLIENT_TOKEN: "owner-master-secret",
+      GROQ_API_KEYS: "gsk_test_key",
+      CEREBRAS_API_KEYS: "csk_test_key"
+    };
+    const resp = await handleGatewayRequest(
+      new Request("https://gw.example/v1/auth/verify", {
+        method: "GET",
+        headers: { Authorization: "Bearer owner-master-secret" }
+      }),
+      env,
+      { jwksCache: new JwksCache() }
+    );
+    assert.equal(resp.status, 200);
+    assert.equal(resp.headers.get("X-Gateway-Auth-Stage"), "5/5-VERIFIED");
+    assert.equal(resp.headers.get("X-Gateway-Auth-Mode"), "master_token");
+    const json = await resp.json();
+    assert.equal(json.verified, true);
+    assert.equal(json.stages_passed, 5);
+    assert.equal(json.auth_mode, "master_token");
+    assert.equal(json.unlimited_free_access, true);
+    assert.ok(json.active_providers.includes("groq"));
+    assert.ok(json.active_providers.includes("cerebras"));
+    assert.equal(json.active_provider_count, 2);
+  });
+
+  it("Stage 2 Path B & Stage 3 verify RS256 Firebase JWT, support JWKS refresh, and reject tampered or bad claims", async () => {
+    const { JwksCache, GOOGLE_SECURETOKEN_JWKS_URL } = await import("../.test-dist/verificationPipeline.js");
+    const projectId = "super-mixed-test-proj";
+    const nowMs = 1_750_000_000_000;
+    const nowSec = Math.floor(nowMs / 1000);
+    const kp1 = await generateTestKeypair("kid-1");
+    const kp2 = await generateTestKeypair("kid-2");
+    let jwksKeys = [kp1.jwk];
+    let jwksFetches = 0;
+
+    const fakeFetch = async (url) => {
+      if (String(url) === GOOGLE_SECURETOKEN_JWKS_URL) {
+        jwksFetches += 1;
+        return new Response(JSON.stringify({ keys: jwksKeys }), {
+          status: 200,
+          headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=3600" }
+        });
+      }
+      return new Response("unexpected", { status: 500 });
+    };
+
+    const env = {
+      FIREBASE_PROJECT_ID: projectId,
+      GEMINI_API_KEYS: "AIza_dummy_test_key"
+    };
+    const cache = new JwksCache();
+
+    // Valid RS256 JWT
+    const validJwt = await signJwt(
+      kp1.privateKey,
+      { alg: "RS256", kid: "kid-1", typ: "JWT" },
+      {
+        aud: projectId,
+        iss: `https://securetoken.google.com/${projectId}`,
+        exp: nowSec + 3600,
+        iat: nowSec - 10,
+        auth_time: nowSec - 20,
+        sub: "firebase-user-uid-123"
+      }
+    );
+    const okResp = await handleGatewayRequest(
+      new Request("https://gw.example/v1/auth/verify", {
+        method: "GET",
+        headers: { Authorization: `Bearer ${validJwt}` }
+      }),
+      env,
+      { fetchFn: fakeFetch, nowFn: () => nowMs, jwksCache: cache }
+    );
+    assert.equal(okResp.status, 200);
+    assert.equal(okResp.headers.get("X-Gateway-Auth-Stage"), "5/5-VERIFIED");
+    assert.equal(okResp.headers.get("X-Gateway-Auth-Mode"), "firebase_jwt");
+    const okJson = await okResp.json();
+    assert.equal(okJson.uid, "firebase-user-uid-123");
+    assert.equal(okJson.unlimited_free_access, true);
+    assert.equal(jwksFetches, 1);
+
+    // Key rotation: unknown kid triggers 1-time refresh
+    jwksKeys = [kp1.jwk, kp2.jwk];
+    const rotatedJwt = await signJwt(
+      kp2.privateKey,
+      { alg: "RS256", kid: "kid-2", typ: "JWT" },
+      {
+        aud: projectId,
+        iss: `https://securetoken.google.com/${projectId}`,
+        exp: nowSec + 3600,
+        iat: nowSec - 10,
+        auth_time: nowSec - 20,
+        sub: "firebase-user-uid-rotated"
+      }
+    );
+    const rotatedResp = await handleGatewayRequest(
+      new Request("https://gw.example/v1/auth/verify", {
+        method: "GET",
+        headers: { Authorization: `Bearer ${rotatedJwt}` }
+      }),
+      env,
+      { fetchFn: fakeFetch, nowFn: () => nowMs, jwksCache: cache }
+    );
+    assert.equal(rotatedResp.status, 200);
+    assert.equal(jwksFetches, 2);
+
+    // Tampered signature -> Stage 2
+    const tampered = validJwt.slice(0, -4) + (validJwt.endsWith("AAAA") ? "BBBB" : "AAAA");
+    const tamperedResp = await handleGatewayRequest(
+      new Request("https://gw.example/v1/auth/verify", {
+        method: "GET",
+        headers: { Authorization: `Bearer ${tampered}` }
+      }),
+      env,
+      { fetchFn: fakeFetch, nowFn: () => nowMs, jwksCache: cache }
+    );
+    assert.equal(tamperedResp.status, 401);
+    const tamperedJson = await tamperedResp.json();
+    assert.equal(tamperedJson.error.failed_stage, 2);
+    assert.equal(tamperedJson.error.stage_name, "DUAL_AUTH_SIGNATURE");
+
+    // Stage 3 claim failures
+    const badClaimsCases = [
+      { label: "wrong aud", overrides: { aud: "other-proj" } },
+      { label: "wrong iss", overrides: { iss: "https://securetoken.google.com/other-proj" } },
+      { label: "expired exp", overrides: { exp: nowSec - 5 } },
+      { label: "future iat", overrides: { iat: nowSec + 120 } },
+      { label: "future auth_time", overrides: { auth_time: nowSec + 120 } },
+      { label: "empty sub", overrides: { sub: "" } }
+    ];
+    for (const tc of badClaimsCases) {
+      const jwt = await signJwt(
+        kp1.privateKey,
+        { alg: "RS256", kid: "kid-1", typ: "JWT" },
+        {
+          aud: projectId,
+          iss: `https://securetoken.google.com/${projectId}`,
+          exp: nowSec + 3600,
+          iat: nowSec - 10,
+          auth_time: nowSec - 20,
+          sub: "valid-uid",
+          ...tc.overrides
+        }
+      );
+      const r = await handleGatewayRequest(
+        new Request("https://gw.example/v1/auth/verify", {
+          method: "GET",
+          headers: { Authorization: `Bearer ${jwt}` }
+        }),
+        env,
+        { fetchFn: fakeFetch, nowFn: () => nowMs, jwksCache: cache }
+      );
+      assert.equal(r.status, 401, `Expected 401 for ${tc.label}`);
+      const rJson = await r.json();
+      assert.equal(rJson.error.failed_stage, 3, `Expected failed_stage=3 for ${tc.label}`);
+      assert.equal(rJson.error.stage_name, "JWT_CLAIMS_VALIDATION");
+    }
+  });
+
+  it("Stage 4 rejects paid OpenRouter slug with failed_stage=4 and Stage 5 fails over across keys & providers", async () => {
+    const { JwksCache, GOOGLE_SECURETOKEN_JWKS_URL } = await import("../.test-dist/verificationPipeline.js");
+    const projectId = "super-mixed-stage5-proj";
+    const nowMs = 1_750_000_000_000;
+    const nowSec = Math.floor(nowMs / 1000);
+    const kp = await generateTestKeypair("kid-s5");
+
+    const jwt = await signJwt(
+      kp.privateKey,
+      { alg: "RS256", kid: "kid-s5", typ: "JWT" },
+      {
+        aud: projectId,
+        iss: `https://securetoken.google.com/${projectId}`,
+        exp: nowSec + 3600,
+        iat: nowSec - 10,
+        auth_time: nowSec - 20,
+        sub: "uid-stage5"
+      }
+    );
+
+    const env = {
+      FIREBASE_PROJECT_ID: projectId,
+      GROQ_API_KEYS: "gsk_fail_1,gsk_fail_2",
+      OPENROUTER_API_KEYS: "sk-or-ok-key"
+    };
+
+    const calls = [];
+    const fakeFetch = async (url) => {
+      const s = String(url);
+      if (s === GOOGLE_SECURETOKEN_JWKS_URL) {
+        return new Response(JSON.stringify({ keys: [kp.jwk] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=3600" }
+        });
+      }
+      calls.push(s);
+      if (s.includes("groq.com")) {
+        return new Response("too many requests", { status: 429 });
+      }
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: "verified-stage-5" } }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+
+    const cache = new JwksCache();
+
+    // Stage 4 paid model block
+    const paidResp = await handleGatewayRequest(
+      new Request("https://gw.example/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${jwt}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          model: "openrouter/openai/gpt-4o",
+          messages: [{ role: "user", content: "hi" }]
+        })
+      }),
+      env,
+      { fetchFn: fakeFetch, nowFn: () => nowMs, jwksCache: cache }
+    );
+    assert.equal(paidResp.status, 403);
+    assert.equal(paidResp.headers.get("X-Gateway-Auth-Stage"), "5/5-VERIFIED");
+    const paidJson = await paidResp.json();
+    assert.equal(paidJson.error.failed_stage, 4);
+    assert.equal(paidJson.error.stage_name, "FREE_TIER_POLICY_GATE");
+
+    // Stage 5 failover (Groq key 1 429 -> Groq key 2 429 -> OpenRouter 200)
+    const okResp = await handleGatewayRequest(
+      new Request("https://gw.example/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${jwt}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          model: "auto",
+          stream: false,
+          messages: [{ role: "user", content: "hello" }]
+        })
+      }),
+      env,
+      { fetchFn: fakeFetch, nowFn: () => nowMs, jwksCache: cache }
+    );
+    assert.equal(okResp.status, 200);
+    assert.equal(okResp.headers.get("X-Gateway-Auth-Stage"), "5/5-VERIFIED");
+    assert.equal(okResp.headers.get("X-Gateway-Auth-Mode"), "firebase_jwt");
+    assert.equal(okResp.headers.get("X-Gateway-Provider"), "openrouter");
+    assert.equal(okResp.headers.get("X-Gateway-Fallback-Count"), "2");
+    assert.equal(calls.length, 3);
+  });
+
+  it("echoes X-Verify-Nonce, returns 5 stage proofs & uid_hash, and runs real live_probe=true", async () => {
+    const { JwksCache } = await import("../.test-dist/verificationPipeline.js");
+    const env = {
+      GATEWAY_CLIENT_TOKEN: "owner-probe-tok",
+      GROQ_API_KEYS: "gsk_good_1,gsk_dead_2",
+      GEMINI_API_KEYS: "AIza_good_1"
+    };
+    const fakeFetch = async (url, init) => {
+      const s = String(url);
+      if (s.includes("groq.com/openai/v1/models")) {
+        return init.headers.Authorization === "Bearer gsk_good_1"
+          ? new Response("{}", { status: 200 })
+          : new Response("invalid key", { status: 401 });
+      }
+      if (s.includes("generativelanguage.googleapis.com/v1beta/openai/models")) {
+        return new Response("{}", { status: 200 });
+      }
+      return new Response("unexpected", { status: 500 });
+    };
+
+    const nonce = "nonce-99887766aabbccdd";
+    const resp = await handleGatewayRequest(
+      new Request("https://gw.example/v1/auth/verify?live_probe=true", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer owner-probe-tok",
+          "X-Verify-Nonce": nonce,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({ live_probe: true })
+      }),
+      env,
+      { fetchFn: fakeFetch, nowFn: () => 2_000, jwksCache: new JwksCache() }
+    );
+    assert.equal(resp.status, 200);
+    assert.equal(resp.headers.get("X-Verify-Nonce-Echo"), nonce);
+    const json = await resp.json();
+    assert.equal(json.verified, true);
+    assert.equal(json.stages_passed, 5);
+    assert.equal(json.stages.length, 5);
+    assert.ok(json.stages.every((st) => st.passed === true));
+    assert.equal(json.server_nonce_echo, nonce);
+    assert.equal(typeof json.uid_hash, "string");
+    assert.equal(json.uid_hash.length, 64);
+    assert.equal(typeof json.server_timestamp_utc, "string");
+    assert.equal(json.unlimited_free_access, true);
+    assert.equal(json.live_probe.length, 2);
+    const groqProbe = json.live_probe.find((p) => p.provider === "groq");
+    assert.equal(groqProbe.ok, true);
+    assert.equal(groqProbe.working_keys, 1);
+    assert.equal(groqProbe.total_keys, 2);
+    const geminiProbe = json.live_probe.find((p) => p.provider === "gemini");
+    assert.equal(geminiProbe.ok, true);
+    assert.equal(geminiProbe.working_keys, 1);
+  });
+
+  it("enforces full reasoning pass-through, 32768 max_tokens, HTTP 400 self-heal, and 20 unlimited requests", async () => {
+    const { buildUpstreamPayloadWithOptions } = await import("../.test-dist/providers.js");
+    const { JwksCache } = await import("../.test-dist/verificationPipeline.js");
+    const { DEFAULT_OUTPUT_TOKENS, MAX_ALLOWED_OUTPUT_TOKENS } = await import("../.test-dist/security.js");
+
+    assert.equal(DEFAULT_OUTPUT_TOKENS, 8_192);
+    assert.equal(MAX_ALLOWED_OUTPUT_TOKENS, 32_768);
+
+    // Gemini Pro maps medium -> high and preserves 32768 max_tokens
+    const gemPro = buildUpstreamPayloadWithOptions(
+      {
+        messages: [{ role: "user", content: "prove it" }],
+        reasoning_effort: "medium",
+        max_tokens: 32_768
+      },
+      "gemini",
+      "gemini-2.5-pro"
+    );
+    assert.equal(gemPro.payload.reasoning_effort, "high");
+    assert.equal(gemPro.payload.max_tokens, 32_768);
+    assert.equal(gemPro.reasoningApplied, "high");
+
+    // Groq maps xhigh -> high + parsed format (no include_reasoning pairing)
+    const groqBuilt = buildUpstreamPayloadWithOptions(
+      {
+        messages: [{ role: "user", content: "think" }],
+        reasoning_effort: "xhigh",
+        reasoning_format: "raw",
+        response_format: { type: "json_object" }
+      },
+      "groq",
+      "openai/gpt-oss-120b"
+    );
+    assert.equal(groqBuilt.payload.reasoning_effort, "high");
+    assert.equal(groqBuilt.payload.reasoning_format, "parsed");
+    assert.equal("include_reasoning" in groqBuilt.payload, false);
+
+    // OpenRouter normalizes effort -> reasoning object with exclude: false
+    const orBuilt = buildUpstreamPayloadWithOptions(
+      {
+        messages: [{ role: "user", content: "reason" }],
+        reasoning_effort: "high"
+      },
+      "openrouter",
+      "deepseek/deepseek-r1:free"
+    );
+    assert.deepEqual(orBuilt.payload.reasoning, { effort: "high", exclude: false });
+
+    // HTTP 400 reasoning self-heal on SAME provider/model + 20 consecutive unlimited requests
+    const env = {
+      GATEWAY_CLIENT_TOKEN: "unlimited-tok",
+      GEMINI_API_KEYS: "AIza_gemini_ok"
+    };
+    const seenBodies = [];
+    let healTriggered = false;
+    const fakeFetch = async (_url, init) => {
+      const parsed = JSON.parse(init.body);
+      seenBodies.push(parsed);
+      if (!healTriggered && "reasoning_effort" in parsed) {
+        healTriggered = true;
+        return new Response(
+          JSON.stringify({ error: { message: "Unsupported reasoning_effort parameter" } }),
+          { status: 400, headers: { "Content-Type": "application/json" } }
+        );
+      }
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: "ok" } }] }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    };
+
+    const healResp = await handleGatewayRequest(
+      new Request("https://gw.example/v1/chat/completions", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer unlimited-tok",
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          model: "gemini/gemini-2.5-pro",
+          reasoning_effort: "high",
+          max_tokens: 24_000,
+          messages: [{ role: "user", content: "hello" }]
+        })
+      }),
+      env,
+      { fetchFn: fakeFetch, nowFn: () => 5_000, jwksCache: new JwksCache() }
+    );
+    assert.equal(healResp.status, 200);
+    assert.equal(healResp.headers.get("X-Gateway-Reasoning-Applied"), "fallback-default");
+    assert.equal(healResp.headers.get("X-Gateway-Max-Tokens"), "24000");
+    assert.equal(healResp.headers.get("X-Gateway-Provider"), "gemini");
+    assert.equal(seenBodies.length, 2);
+    assert.equal("reasoning_effort" in seenBodies[1], false);
+
+    // 20 consecutive requests MUST all succeed with zero daily caps
+    for (let i = 0; i < 20; i++) {
+      const r = await handleGatewayRequest(
+        new Request("https://gw.example/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer unlimited-tok",
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify({
+            model: "gemini/gemini-2.5-flash",
+            messages: [{ role: "user", content: `ping ${i}` }]
+          })
+        }),
+        env,
+        { fetchFn: fakeFetch, nowFn: () => 5_000 + i, jwksCache: new JwksCache() }
+      );
+      assert.equal(r.status, 200, `Request ${i + 1}/20 must not be daily-capped`);
+    }
   });
 });

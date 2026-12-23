@@ -16,6 +16,8 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import com.example.multimodal.video.VideoRenderPipeline
+import com.example.providers.GatewayAuthCredential
+import com.example.providers.SmartGatewayAdapter
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -78,7 +80,10 @@ data class ReadAloudUiState(
 class PlaygroundReadAloudEngine(
     context: Context,
     private val gatewayBaseUrlProvider: (() -> String)? = null,
-    private val gatewayTokenProvider: (() -> String?)? = null
+    private val gatewayTokenProvider: (() -> String?)? = null,
+    private val gatewayAuthProvider: (suspend (forceRefresh: Boolean) -> GatewayAuthCredential?)? = null,
+    private val hasGatewayAuthSessionProvider: (() -> Boolean)? = null,
+    private val customCloudHttpClient: OkHttpClient? = null
 ) {
     private val appContext = context.applicationContext
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -111,6 +116,19 @@ class PlaygroundReadAloudEngine(
             .writeTimeout(3500L, TimeUnit.MILLISECONDS)
             .callTimeout(7000L, TimeUnit.MILLISECONDS)
             .build()
+    }
+    private val activeCloudHttpClient: OkHttpClient
+        get() = customCloudHttpClient ?: cloudTtsClient
+
+    internal suspend fun resolveGatewayCredential(forceRefresh: Boolean = false): GatewayAuthCredential? {
+        val masterToken = gatewayTokenProvider?.invoke()?.trim().orEmpty()
+        if (masterToken.isNotEmpty()) {
+            return GatewayAuthCredential(
+                token = masterToken,
+                authMode = SmartGatewayAdapter.AUTH_MODE_MASTER_TOKEN
+            )
+        }
+        return gatewayAuthProvider?.invoke(forceRefresh)?.takeIf { it.token.isNotBlank() }
     }
 
     private var audioManager: AudioManager? = null
@@ -238,10 +256,11 @@ class PlaygroundReadAloudEngine(
         currentIndex = 0
 
         val gatewayUrl = gatewayBaseUrlProvider?.invoke()?.trim()?.trimEnd('/').orEmpty()
-        val gatewayToken = gatewayTokenProvider?.invoke()?.trim().orEmpty()
+        val hasMasterToken = gatewayTokenProvider?.invoke()?.trim()?.isNotEmpty() == true
+        val hasDualAuthSession = gatewayAuthProvider != null && (hasGatewayAuthSessionProvider?.invoke() ?: true)
         val canTryCloudMelo = currentLocale.language.equals("en", ignoreCase = true) &&
             gatewayUrl.startsWith("https://", ignoreCase = true) &&
-            gatewayToken.isNotEmpty()
+            (hasMasterToken || hasDualAuthSession)
 
         if (canTryCloudMelo) {
             val speechChunks = buildSpeechChunks(sentences, maxChars = 580)
@@ -268,7 +287,6 @@ class PlaygroundReadAloudEngine(
                         withContext(Dispatchers.IO) {
                             fetchMeloChunkFile(
                                 gatewayUrl = gatewayUrl,
-                                gatewayToken = gatewayToken,
                                 textChunk = speechChunks.first(),
                                 file = File(appContext.cacheDir, "ra_melo_${sessionId}_0.mp3")
                             )
@@ -277,7 +295,7 @@ class PlaygroundReadAloudEngine(
                     if (!isActive || playSessionId != sessionId) return@launch
                     if (firstFile != null && firstFile.exists() && firstFile.length() > 0L) {
                         cloudTempFiles.add(firstFile)
-                        startCloudExoPlayback(firstFile, sessionId, speechChunks, gatewayUrl, gatewayToken)
+                        startCloudExoPlayback(firstFile, sessionId, speechChunks, gatewayUrl)
                     } else {
                         fallbackToOnDeviceTts(sessionId)
                     }
@@ -293,8 +311,7 @@ class PlaygroundReadAloudEngine(
         firstFile: File,
         sessionId: Long,
         chunks: List<String>,
-        gatewayUrl: String,
-        gatewayToken: String
+        gatewayUrl: String
     ) {
         if (playSessionId != sessionId) return
         val started = runCatching {
@@ -352,7 +369,6 @@ class PlaygroundReadAloudEngine(
                     val nextFile = withContext(Dispatchers.IO) {
                         fetchMeloChunkFile(
                             gatewayUrl = gatewayUrl,
-                            gatewayToken = gatewayToken,
                             textChunk = chunks[i],
                             file = File(appContext.cacheDir, "ra_melo_${sessionId}_$i.mp3")
                         )
@@ -382,33 +398,62 @@ class PlaygroundReadAloudEngine(
         startWaveformAnimation()
     }
 
-    private fun fetchMeloChunkFile(
+    internal suspend fun fetchMeloChunkFile(
         gatewayUrl: String,
-        gatewayToken: String,
         textChunk: String,
         file: File
-    ): File? = runCatching {
+    ): File? {
+        val initialCredential = resolveGatewayCredential(forceRefresh = false) ?: return null
+        val firstAttempt = executeMeloSpeechCall(gatewayUrl, initialCredential.token, textChunk, file)
+        if (firstAttempt.file != null) return firstAttempt.file
+
+        if (firstAttempt.httpCode == 401 &&
+            initialCredential.authMode == SmartGatewayAdapter.AUTH_MODE_FIREBASE_JWT
+        ) {
+            val refreshed = resolveGatewayCredential(forceRefresh = true) ?: return null
+            val retryAttempt = executeMeloSpeechCall(gatewayUrl, refreshed.token, textChunk, file)
+            return retryAttempt.file
+        }
+        return null
+    }
+
+    private data class MeloAttemptResult(
+        val file: File?,
+        val httpCode: Int?
+    )
+
+    private fun executeMeloSpeechCall(
+        gatewayUrl: String,
+        bearerToken: String,
+        textChunk: String,
+        file: File
+    ): MeloAttemptResult = runCatching {
         val payload = JSONObject()
             .put("input", textChunk.take(600))
             .put("lang", "EN")
         val req = Request.Builder()
             .url("$gatewayUrl/v1/audio/speech")
-            .header("Authorization", "Bearer $gatewayToken")
+            .header("Authorization", "Bearer $bearerToken")
             .header("Content-Type", "application/json")
             .post(payload.toString().toRequestBody(jsonMedia))
             .build()
-        cloudTtsClient.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) return@runCatching null
+        activeCloudHttpClient.newCall(req).execute().use { resp ->
+            val code = resp.code
+            if (!resp.isSuccessful) {
+                return@runCatching MeloAttemptResult(file = null, httpCode = code)
+            }
             val bodyStr = resp.body?.string().orEmpty()
             val b64 = JSONObject(bodyStr).optString("audio_b64")
-            if (b64.isBlank()) return@runCatching null
+            if (b64.isBlank()) return@runCatching MeloAttemptResult(file = null, httpCode = code)
             val bytes = Base64.decode(b64, Base64.DEFAULT)
-            if (bytes.isEmpty()) return@runCatching null
+            if (bytes.isEmpty()) return@runCatching MeloAttemptResult(file = null, httpCode = code)
             file.parentFile?.mkdirs()
             FileOutputStream(file).use { it.write(bytes) }
-            file
+            MeloAttemptResult(file = file, httpCode = code)
         }
-    }.getOrNull()
+    }.getOrElse {
+        MeloAttemptResult(file = null, httpCode = null)
+    }
 
     fun togglePlayPause() {
         if (!_state.value.isVisible || sentences.isEmpty()) return
@@ -732,37 +777,51 @@ class PlaygroundReadAloudEngine(
     private fun parseSentenceIndex(utteranceId: String?): Int? =
         utteranceId?.substringAfterLast('_')?.toIntOrNull()
 
-    private fun buildSpeechChunks(sentences: List<String>, maxChars: Int = 580): List<String> {
-        val chunks = mutableListOf<String>()
-        val current = StringBuilder()
-        for (sentence in sentences) {
-            val clean = sentence.trim()
-            if (clean.isEmpty()) continue
-            if (clean.length > maxChars) {
-                if (current.isNotEmpty()) {
-                    chunks.add(current.toString().trim())
-                    current.clear()
-                }
-                var start = 0
-                while (start < clean.length) {
-                    val end = (start + maxChars).coerceAtMost(clean.length)
-                    chunks.add(clean.substring(start, end))
-                    start = end
-                }
-            } else if (current.length + clean.length + 1 > maxChars) {
-                chunks.add(current.toString().trim())
-                current.clear()
-                current.append(clean)
-            } else {
-                if (current.isNotEmpty()) current.append(' ')
-                current.append(clean)
-            }
-        }
-        if (current.isNotEmpty()) chunks.add(current.toString().trim())
-        return chunks.take(6)
-    }
+    private fun buildSpeechChunks(sentences: List<String>, maxChars: Int = 580): List<String> =
+        Companion.buildSpeechChunks(sentences, maxChars)
 
     companion object {
+        internal const val MAX_SPEECH_CHUNKS = 30
+        internal const val TRUNCATION_NOTICE = "Note: Remaining response was omitted after reaching the maximum read-aloud length."
+
+        internal fun buildSpeechChunks(
+            sentences: List<String>,
+            maxChars: Int = 580,
+            maxChunks: Int = MAX_SPEECH_CHUNKS
+        ): List<String> {
+            val chunks = mutableListOf<String>()
+            val current = StringBuilder()
+            for (sentence in sentences) {
+                val clean = sentence.trim()
+                if (clean.isEmpty()) continue
+                if (clean.length > maxChars) {
+                    if (current.isNotEmpty()) {
+                        chunks.add(current.toString().trim())
+                        current.clear()
+                    }
+                    var start = 0
+                    while (start < clean.length) {
+                        val end = (start + maxChars).coerceAtMost(clean.length)
+                        chunks.add(clean.substring(start, end))
+                        start = end
+                    }
+                } else if (current.length + clean.length + 1 > maxChars) {
+                    chunks.add(current.toString().trim())
+                    current.clear()
+                    current.append(clean)
+                } else {
+                    if (current.isNotEmpty()) current.append(' ')
+                    current.append(clean)
+                }
+            }
+            if (current.isNotEmpty()) chunks.add(current.toString().trim())
+            return if (chunks.size > maxChunks) {
+                chunks.take(maxChunks) + TRUNCATION_NOTICE
+            } else {
+                chunks
+            }
+        }
+
         private val BENGALI_REGEX = Regex("[\\u0980-\\u09FF]")
         private val DEVANAGARI_REGEX = Regex("[\\u0900-\\u097F]")
         private val FENCED_CODE_REGEX = Regex("```[\\s\\S]*?```")

@@ -86,16 +86,17 @@ fun ThinkingDrawer(
     activityEvents: List<ActivityEventItem> = emptyList(),
     conversationKey: String? = null,
     streamingThinkingText: String = "",
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    defaultExpanded: Boolean = isGenerating
 ) {
     val tokens = SuperMixedDesign.tokens
     val reducedMotion = rememberReducedMotion()
-    var expanded by rememberSaveable(conversationKey) { mutableStateOf(isGenerating) }
+    var expanded by rememberSaveable(conversationKey) { mutableStateOf(defaultExpanded) }
     val timerRunning = isGenerating && startedAtMs != null && TaskStateMachine.isActiveTimerRunning(taskState)
     var nowMs by remember { mutableLongStateOf(SystemClock.elapsedRealtime()) }
 
-    LaunchedEffect(isGenerating) {
-        if (isGenerating) {
+    LaunchedEffect(isGenerating, defaultExpanded) {
+        if (isGenerating && defaultExpanded) {
             expanded = true
         }
     }
@@ -585,7 +586,7 @@ fun StudioControlPanel(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Text("Max Output Tokens (Free-Tier Capped)", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Medium)
+                            Text("Max Output Tokens", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Medium)
                             Text(
                                 text = "$maxOutputTokens",
                                 style = MaterialTheme.typography.labelSmall,
@@ -593,12 +594,12 @@ fun StudioControlPanel(
                             )
                         }
                         androidx.compose.material3.Slider(
-                            value = maxOutputTokens.toFloat().coerceIn(256f, 8192f),
+                            value = maxOutputTokens.toFloat().coerceIn(256f, 32768f),
                             onValueChange = {
-                                val snapped = ((it / 256f).toInt().coerceIn(1, 32)) * 256
+                                val snapped = (kotlin.math.round(it / 256f).toInt().coerceIn(1, 128)) * 256
                                 onMaxOutputTokensChanged(snapped)
                             },
-                            valueRange = 256f..8192f,
+                            valueRange = 256f..32768f,
                             modifier = Modifier.testTag("studio_max_tokens_slider")
                         )
                     }

@@ -39,6 +39,8 @@ android {
     buildConfigField("String", "GROQ_API_KEY", getSecret("GROQ_API_KEY"))
     buildConfigField("String", "MISTRAL_API_KEY", getSecret("MISTRAL_API_KEY"))
     buildConfigField("String", "CEREBRAS_API_KEY", getSecret("CEREBRAS_API_KEY"))
+    buildConfigField("String", "MANUAL_GOOGLE_WEB_CLIENT_ID", getSecret("MANUAL_GOOGLE_WEB_CLIENT_ID"))
+    buildConfigField("String", "DEFAULT_SMART_GATEWAY_URL", getSecret("DEFAULT_SMART_GATEWAY_URL"))
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,

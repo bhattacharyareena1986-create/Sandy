@@ -136,9 +136,18 @@ fun ImageStudioScreen(
     val scope = rememberCoroutineScope()
     val jobs by mediaJobDao.observeJobsByType("IMAGE").collectAsStateWithLifecycle(initialValue = emptyList())
 
+    val studioPrefs = remember(context) {
+        context.getSharedPreferences("lumina_studio_prefs", android.content.Context.MODE_PRIVATE)
+    }
     var prompt by remember { mutableStateOf("") }
-    var aspectRatio by remember { mutableStateOf(ImageAspectRatio.SQUARE) }
-    var stylePreset by remember { mutableStateOf<ImageStylePreset?>(ImageStylePreset.PHOTOREALISTIC) }
+    var aspectRatio by remember(studioPrefs) {
+        val saved = studioPrefs.getString("last_aspect_ratio", null)
+        mutableStateOf(ImageAspectRatio.entries.firstOrNull { it.label == saved } ?: ImageAspectRatio.SQUARE)
+    }
+    var stylePreset by remember(studioPrefs) {
+        val saved = studioPrefs.getString("last_style_preset", null)
+        mutableStateOf(ImageStylePreset.entries.firstOrNull { it.name == saved } ?: ImageStylePreset.AUTO)
+    }
     var thinkingLevel by remember(context) {
         mutableStateOf(ThinkingLevelPreferences.load(context, ThinkingLevelMode.IMAGES))
     }
@@ -180,7 +189,7 @@ fun ImageStudioScreen(
             mediaType = "IMAGE",
             engineMode = LuminaApexXEngine.ENGINE_ID,
             prompt = clean,
-            stylePreset = stylePreset?.label.orEmpty(),
+            stylePreset = if (stylePreset == ImageStylePreset.AUTO) "" else stylePreset.label,
             aspectRatio = aspectRatio.label,
             status = "DEEP_THINKING",
             statusMessage = "Lumina Deep Thinking...",
@@ -329,13 +338,48 @@ fun ImageStudioScreen(
                                                 overflow = TextOverflow.Ellipsis
                                             )
                                             if (job.modelUsed.isNotBlank()) {
-                                                Text(
-                                                    text = job.modelUsed,
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.primary,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
+                                                val isFreeFallback = job.modelUsed.contains("Free Zero-Key Fallback", ignoreCase = true) ||
+                                                    job.modelUsed.contains("Free Fallback", ignoreCase = true)
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                ) {
+                                                    Text(
+                                                        text = job.modelUsed
+                                                            .replace(" • Free Zero-Key Fallback", "")
+                                                            .replace(" • Free Fallback", ""),
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        fontWeight = FontWeight.Medium,
+                                                        color = MaterialTheme.colorScheme.primary,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier.weight(1f, fill = false)
+                                                    )
+                                                    if (isFreeFallback) {
+                                                        Surface(
+                                                            color = MaterialTheme.colorScheme.secondaryContainer,
+                                                            shape = RoundedCornerShape(999.dp),
+                                                            modifier = Modifier.testTag("image_free_fallback_badge")
+                                                        ) {
+                                                            Text(
+                                                                text = com.example.multimodal.image.ImageProviderRouter.FREE_FALLBACK_TIER_LABEL,
+                                                                style = MaterialTheme.typography.labelSmall,
+                                                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                                if (isFreeFallback) {
+                                                    Text(
+                                                        text = com.example.multimodal.image.ImageProviderRouter.FREE_FALLBACK_WARNING,
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        modifier = Modifier
+                                                            .padding(top = 2.dp)
+                                                            .testTag("image_free_fallback_warning")
+                                                    )
+                                                }
                                             }
                                             if (job.statusMessage.isNotBlank() && job.statusMessage != "COMPLETED") {
                                                 var showVisualThinking by remember(job.id) { mutableStateOf(false) }
@@ -413,7 +457,10 @@ fun ImageStudioScreen(
             ImageAspectRatio.entries.forEach { ratio ->
                 FilterChip(
                     selected = aspectRatio == ratio,
-                    onClick = { aspectRatio = ratio },
+                    onClick = {
+                        aspectRatio = ratio
+                        studioPrefs.edit().putString("last_aspect_ratio", ratio.label).apply()
+                    },
                     label = { Text(ratio.label, style = MaterialTheme.typography.labelSmall) },
                     modifier = Modifier.minimumInteractiveComponentSize()
                 )
@@ -421,7 +468,15 @@ fun ImageStudioScreen(
             ImageStylePreset.entries.forEach { preset ->
                 FilterChip(
                     selected = stylePreset == preset,
-                    onClick = { stylePreset = if (stylePreset == preset) null else preset },
+                    onClick = {
+                        val next = if (stylePreset == preset && preset != ImageStylePreset.AUTO) {
+                            ImageStylePreset.AUTO
+                        } else {
+                            preset
+                        }
+                        stylePreset = next
+                        studioPrefs.edit().putString("last_style_preset", next.name).apply()
+                    },
                     label = { Text(preset.label, style = MaterialTheme.typography.labelSmall) },
                     modifier = Modifier.minimumInteractiveComponentSize()
                 )

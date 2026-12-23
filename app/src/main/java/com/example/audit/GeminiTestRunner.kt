@@ -204,10 +204,23 @@ class GeminiTestRunner(
         if (!freeTierGuardVerified) {
             issues.add("FreeTierGuard $0.00 invariant check failed.")
         }
+        val configuredSet = providerManager?.getConfiguredProviders()
+        val directGeminiFallback = providerManager?.isDirectGeminiFallbackAvailable() == true
         val activeFreeModelCount = modelRegistry?.getAllModels()?.count { m ->
-            val configured = providerManager?.getAdapter(m.hostingProvider)?.isConfigured()
-                ?: (m.availabilityStatus == ModelAvailabilityStatus.FREE_API_AVAILABLE)
-            FreeTierGuard.validate(m, configured) is GuardDecision.Allowed
+            val configured = if (configuredSet != null) {
+                m.hostingProvider in configuredSet
+            } else {
+                m.availabilityStatus == ModelAvailabilityStatus.FREE_API_AVAILABLE
+            }
+            val allowGeminiFallback = m.hostingProvider == HostingProvider.GEMINI_PLATFORM_DIRECT &&
+                directGeminiFallback &&
+                m.inputPricePer1M == 0.0 &&
+                m.outputPricePer1M == 0.0
+            FreeTierGuard.validate(
+                model = m,
+                isProviderConfigured = configured,
+                allowDirectGeminiFallback = allowGeminiFallback
+            ) is GuardDecision.Allowed
         } ?: 0
 
         val distinctIssues = issues.distinct()

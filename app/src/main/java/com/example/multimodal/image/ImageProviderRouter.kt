@@ -4,7 +4,11 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Base64
+import com.example.data.models.ThinkingLevelOption
 import com.example.media.MediaExportHelper
+import com.example.models.HostingProvider
+import com.example.providers.GatewayAuthCredential
+import com.example.providers.SmartGatewayAdapter
 import com.example.security.SecureCredentialStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -53,12 +57,14 @@ data class RoutedImageOutput(
  * Stage 2: Unified Multi-Engine Image Router behind LUMINA APEX-X.
  *
  * Automatic routing order:
- *  1) Tier 1 — Flagship BYOK Boost (ONLY when user has a paid Gemini billing key in Settings):
- *     gemini-nano-banana-3 -> gemini-nano-banana-2.1 -> gemini-3-pro-image
- *     via official REST `/v1beta/interactions` (Api-Revision: 2026-05-20).
- *     On HTTP 429 / quota limit:0 / free-tier unavailable -> silently fails over to Tier 2.
+ *  1) Tier 1 — Direct Gemini Nano Banana Image Generation (:generateContent, x-goog-api-key):
+ *     High/Extreme/Pro -> gemini-3-pro-image -> gemini-3.1-flash-image -> gemini-3.1-flash-lite-image
+ *     Normal/Auto/Fast -> gemini-3.1-flash-image -> gemini-3.1-flash-lite-image
+ *     Retries once without imageConfig on HTTP 400. Falls over to Tier 2 on quota/billing/404 errors.
  *  2) Tier 2 — $0.00 Free Cloud Cluster (Cloudflare Worker Smart Proxy or Direct Workers AI):
- *     @cf/black-forest-labs/flux-1-schnell -> @cf/black-forest-labs/flux-2-klein-4b -> @cf/leonardo/phoenix-1.0
+ *     @cf/black-forest-labs/flux-2-dev -> flux-2-klein-9b -> flux-2-klein-4b -> lucid-origin -> phoenix-1.0 -> flux-1-schnell
+ *  3) Tier 3 — Pollinations Flux fallback (optional Bearer key via gen.pollinations.ai/image,
+ *     or unkeyed legacy image.pollinations.ai/prompt with enhance=false, up to 1800 chars).
  */
 class ImageProviderRouter(
     private val context: Context,
@@ -69,70 +75,98 @@ class ImageProviderRouter(
         .readTimeout(30, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
         .callTimeout(30, TimeUnit.SECONDS)
-        .build()
+        .build(),
+    private val authCredentialProvider: (suspend (forceRefresh: Boolean) -> GatewayAuthCredential?)? = null
 ) {
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
+
+    private class ProxyHttpException(
+        val httpCode: Int,
+        override val message: String
+    ) : RuntimeException(message)
+
+    private suspend fun resolveGatewayCredential(forceRefresh: Boolean = false): GatewayAuthCredential? {
+        val masterToken = credentialStore.getGatewayClientToken()?.trim().orEmpty()
+        if (masterToken.isNotEmpty()) {
+            return GatewayAuthCredential(
+                token = masterToken,
+                authMode = SmartGatewayAdapter.AUTH_MODE_MASTER_TOKEN
+            )
+        }
+        return authCredentialProvider?.invoke(forceRefresh)?.takeIf { it.token.isNotBlank() }
+    }
 
     suspend fun routeAndGenerate(
         blueprint: VisualBlueprint,
         aspect: LuminaAspectSpec,
         referenceImagePath: String? = null,
         preferredModelOrder: List<String>? = null,
+        thinkingLevel: ThinkingLevelOption = ThinkingLevelOption.AUTO_3_GEAR,
         onStage: (Int, String) -> Unit = { _, _ -> }
     ): Result<RoutedImageOutput> = withContext(Dispatchers.IO) {
         runCatching {
             val paidGeminiKey = credentialStore.getPaidGeminiKey()?.trim().orEmpty()
+                .ifEmpty { credentialStore.getApiKey(HostingProvider.GEMINI_PLATFORM_DIRECT)?.trim().orEmpty() }
             var silentFallbackFromTier1 = false
             var tier1Error: String? = null
 
-            // Tier 1: Flagship BYOK Boost (Gemini Nano Banana 3 -> 2.1 -> Pro Image)
+            // Tier 1: Official 2026 Gemini Nano Banana :generateContent chain (no deprecated :predict/Imagen)
             if (paidGeminiKey.isNotEmpty()) {
-                for ((idx, modelId) in BYOK_GEMINI_CHAIN.withIndex()) {
-                    onStage(
-                        32 + idx * 12,
-                        if (idx == 0) "Sketching it out..." else "Making the first draft..."
-                    )
-                    val res = runCatching {
-                        callGeminiInteractions(
+                val geminiModels = geminiModelChainFor(thinkingLevel)
+                val safePrompt = compressPromptPreservingSubject(blueprint.masterPromptEn, MAX_IMAGE_PROMPT_CHARS)
+                for ((idx, modelId) in geminiModels.withIndex()) {
+                    onStage(26 + idx * 7, "Generating with ${friendlyBackendName(modelId)}...")
+                    val geminiRes = runCatching {
+                        callGeminiGenerateContentImage(
                             apiKey = paidGeminiKey,
                             modelId = modelId,
-                            prompt = blueprint.masterPromptEn,
+                            prompt = safePrompt,
+                            aspect = aspect,
                             referenceImagePath = referenceImagePath
                         )
                     }
-                    if (res.isSuccess) {
-                        val bytes = res.getOrThrow()
+                    if (geminiRes.isSuccess) {
                         onStage(92, "Finalizing high-res image...")
-                        val file = writeImageBytes(bytes, "png")
                         return@runCatching RoutedImageOutput(
-                            file = file,
+                            file = writeImageBytes(geminiRes.getOrThrow(), "png"),
                             backendModel = friendlyBackendName(modelId),
-                            tierLabel = "BYOK Boost",
+                            tierLabel = GEMINI_TIER_LABEL,
                             usedSilentQuotaFallback = false
                         )
                     } else {
-                        val msg = res.exceptionOrNull()?.localizedMessage.orEmpty()
+                        val ex = geminiRes.exceptionOrNull()
+                        val msg = ex?.localizedMessage.orEmpty()
                         tier1Error = msg
+                        com.example.diagnostics.ForensicErrorStore.record(
+                            screenTag = "ImageStudio",
+                            module = "ImageProviderRouter:GeminiImage",
+                            summary = "Model $modelId failed: $msg",
+                            throwable = ex,
+                            providerOrModel = modelId
+                        )
                         if (isQuotaOrFreeTierError(msg)) {
                             silentFallbackFromTier1 = true
-                            break
                         }
                     }
                 }
             }
 
-            // Tier 2A: $0.00 Free Cloud Cluster via Cloudflare Smart Proxy
+            // Tier 2A: $0.00 Free Cloud Cluster via Cloudflare Smart Proxy (dual-auth: Master Token OR Firebase JWT)
             val gatewayUrl = gatewayBaseUrlProvider().trim().trimEnd('/')
-            val gatewayToken = credentialStore.getGatewayClientToken()?.trim().orEmpty()
+            val initialProxyCredential = if (gatewayUrl.startsWith("https://", ignoreCase = true)) {
+                resolveGatewayCredential(forceRefresh = false)
+            } else {
+                null
+            }
             var proxyError: String? = null
 
-            if (gatewayUrl.startsWith("https://", ignoreCase = true) && gatewayToken.isNotEmpty()) {
+            if (gatewayUrl.startsWith("https://", ignoreCase = true) && initialProxyCredential != null) {
                 onStage(52, "Making the first draft...")
                 val preferredModel = if (!referenceImagePath.isNullOrBlank()) CF_FLUX_KLEIN else CF_FLUX_SCHNELL
                 val proxyRes = runCatching {
-                    callCloudflareProxy(
+                    callCloudflareProxyWithRefresh(
                         baseUrl = gatewayUrl,
-                        clientToken = gatewayToken,
+                        initialCredential = initialProxyCredential,
                         blueprint = blueprint,
                         preferredModel = preferredModel,
                         aspect = aspect,
@@ -155,10 +189,13 @@ class ImageProviderRouter(
                         screenTag = "ImageStudio",
                         module = "ImageProviderRouter:Proxy",
                         summary = proxyError ?: "Proxy image route failed",
+                        httpCode = (ex as? ProxyHttpException)?.httpCode,
                         throwable = ex,
                         providerOrModel = preferredModel
                     )
                 }
+            } else if (gatewayUrl.startsWith("https://", ignoreCase = true)) {
+                proxyError = "Smart Gateway authentication required (sign in with Google or set Owner Master Token)."
             }
 
             // Tier 2B: $0.00 Free Cloud Cluster via Direct Cloudflare Workers AI REST
@@ -291,20 +328,22 @@ class ImageProviderRouter(
                 cfError = lastErr
             }
 
-            // Tier 3: Zero-Key Out-of-the-Box Free Fallback (works immediately on first install with zero keys)
-            onStage(72, "Generating via Free Zero-Key Studio...")
+            // Tier 3: Pollinations Flux fallback (optional Bearer API key via gen.pollinations.ai, else unkeyed zero-key fallback)
+            val pollinationsKey = credentialStore.getPollinationsApiKey()?.trim().orEmpty().ifBlank { null }
+            onStage(72, if (pollinationsKey != null) "Generating via Pollinations Flux..." else "Generating via Free Zero-Key Fallback...")
             val freeRes = runCatching {
-                callPollinationsZeroKeyFallback(
+                callPollinationsFallback(
                     prompt = blueprint.masterPromptEn,
-                    aspect = aspect
+                    aspect = aspect,
+                    apiKey = pollinationsKey
                 )
             }
             if (freeRes.isSuccess) {
                 onStage(95, "Finalizing high-res image...")
                 return@runCatching RoutedImageOutput(
                     file = writeImageBytes(freeRes.getOrThrow(), "png"),
-                    backendModel = "Pollinations Flux (Free)",
-                    tierLabel = "Free Zero-Key Fallback",
+                    backendModel = "Pollinations Flux",
+                    tierLabel = if (pollinationsKey != null) "Pollinations Keyed" else FREE_FALLBACK_TIER_LABEL,
                     usedSilentQuotaFallback = true
                 )
             }
@@ -328,29 +367,42 @@ class ImageProviderRouter(
         }
     }
 
-    private fun callPollinationsZeroKeyFallback(
+    private fun callPollinationsFallback(
         prompt: String,
-        aspect: LuminaAspectSpec
+        aspect: LuminaAspectSpec,
+        apiKey: String? = null
     ): ByteArray {
-        val cleanPrompt = prompt.trim().take(700)
-        val encoded = java.net.URLEncoder.encode(cleanPrompt, "UTF-8").replace("+", "%20")
-        val w = alignMultipleOf16(aspect.width.coerceAtMost(1280))
-        val h = alignMultipleOf16(aspect.height.coerceAtMost(1280))
-        val url = "https://image.pollinations.ai/prompt/$encoded?width=$w&height=$h&nologo=true&enhance=true"
+        val url = buildPollinationsUrl(prompt, aspect, apiKey)
         val zeroKeyClient = httpClient.newBuilder()
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(35, TimeUnit.SECONDS)
             .callTimeout(35, TimeUnit.SECONDS)
             .build()
-        val req = Request.Builder()
+        val reqBuilder = Request.Builder()
             .url(url)
             .get()
             .header("Accept", "image/*")
             .header("User-Agent", "SuperMixedMultiModel/1.0")
-            .build()
-        zeroKeyClient.newCall(req).execute().use { resp ->
+        if (!apiKey.isNullOrBlank()) {
+            reqBuilder.header("Authorization", "Bearer $apiKey")
+        }
+        zeroKeyClient.newCall(reqBuilder.build()).execute().use { resp ->
             if (!resp.isSuccessful) {
-                error("HTTP ${resp.code}")
+                val code = resp.code
+                val msg = when (code) {
+                    401 -> "Pollinations HTTP 401: API key rejected or unauthorized."
+                    402 -> "Pollinations HTTP 402: Payment or quota credit required."
+                    429 -> "Pollinations HTTP 429: Free fallback rate limit reached. Add a Gemini or Cloudflare key in Settings."
+                    else -> "Pollinations HTTP $code"
+                }
+                com.example.diagnostics.ForensicErrorStore.record(
+                    screenTag = "ImageStudio",
+                    module = "ImageProviderRouter:Pollinations",
+                    summary = msg,
+                    httpCode = code,
+                    providerOrModel = if (!apiKey.isNullOrBlank()) "gen.pollinations.ai" else "image.pollinations.ai"
+                )
+                error(msg)
             }
             val contentType = resp.header("Content-Type").orEmpty().lowercase()
             val bytes = resp.body?.bytes() ?: error("Empty image body.")
@@ -358,71 +410,98 @@ class ImageProviderRouter(
         }
     }
 
-    private fun callGeminiInteractions(
+    private fun callGeminiGenerateContentImage(
         apiKey: String,
         modelId: String,
         prompt: String,
+        aspect: LuminaAspectSpec,
         referenceImagePath: String?
     ): ByteArray {
-        val inputArray = JSONArray().put(
-            JSONObject()
-                .put("type", "text")
-                .put("text", prompt)
-        )
+        val parts = JSONArray().put(JSONObject().put("text", prompt))
         if (!referenceImagePath.isNullOrBlank()) {
             val refFile = File(referenceImagePath)
             if (refFile.exists() && refFile.length() in 1..(4 * 1024 * 1024)) {
                 val b64 = Base64.encodeToString(refFile.readBytes(), Base64.NO_WRAP)
-                inputArray.put(
-                    JSONObject()
-                        .put("type", "image")
-                        .put("mime_type", "image/png")
-                        .put("data", b64)
+                parts.put(
+                    JSONObject().put(
+                        "inlineData",
+                        JSONObject()
+                            .put("mimeType", "image/png")
+                            .put("data", b64)
+                    )
                 )
             }
         }
-        val payload = JSONObject()
-            .put("model", modelId)
-            .put("input", inputArray)
+        val url = "$GEMINI_MODELS_BASE_URL/$modelId:generateContent"
 
-        val req = Request.Builder()
-            .url(GEMINI_INTERACTIONS_URL)
-            .header("x-goog-api-key", apiKey)
-            .header("Content-Type", "application/json")
-            .header("Api-Revision", GEMINI_API_REVISION)
-            .post(payload.toString().toRequestBody(jsonMedia))
-            .build()
-
-        httpClient.newCall(req).execute().use { resp ->
-            val raw = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
-                error("Gemini HTTP ${resp.code}: ${raw.take(260)}")
+        fun executeRequest(includeImageConfig: Boolean): Pair<Int, String> {
+            val genConfig = JSONObject().put(
+                "responseModalities",
+                JSONArray().put("IMAGE").put("TEXT")
+            )
+            if (includeImageConfig) {
+                genConfig.put("imageConfig", JSONObject().put("aspectRatio", aspect.label))
             }
-            val json = JSONObject(raw)
-            val b64 = extractBase64Image(json)
-            if (b64.isBlank()) {
-                error("Gemini response did not contain output_image.data.")
+            val payload = JSONObject()
+                .put("contents", JSONArray().put(JSONObject().put("parts", parts)))
+                .put("generationConfig", genConfig)
+            val req = Request.Builder()
+                .url(url)
+                .header("x-goog-api-key", apiKey)
+                .header("Content-Type", "application/json")
+                .post(payload.toString().toRequestBody(jsonMedia))
+                .build()
+            return httpClient.newCall(req).execute().use { resp ->
+                resp.code to resp.body?.string().orEmpty()
             }
-            return Base64.decode(b64, Base64.DEFAULT)
         }
+
+        var (code, raw) = executeRequest(includeImageConfig = true)
+        if (code == 400) {
+            // Gracefully retry without imageConfig if the endpoint variant rejects aspectRatio hints
+            val retry = executeRequest(includeImageConfig = false)
+            code = retry.first
+            raw = retry.second
+        }
+        if (code !in 200..299) {
+            error("Gemini Image ($modelId) HTTP $code: ${raw.take(260)}")
+        }
+        return extractGeminiGenerateContentImageBytes(raw)
     }
 
-    private fun extractBase64Image(json: JSONObject): String {
-        val direct = json.optJSONObject("output_image")?.optString("data").orEmpty()
-        if (direct.isNotBlank()) return direct
-        val outputs = json.optJSONArray("outputs")
-        if (outputs != null) {
-            for (i in 0 until outputs.length()) {
-                val item = outputs.optJSONObject(i) ?: continue
-                val imgData = item.optJSONObject("output_image")?.optString("data").orEmpty()
-                if (imgData.isNotBlank()) return imgData
-                if (item.optString("type").equals("image", ignoreCase = true)) {
-                    val data = item.optString("data")
-                    if (data.isNotBlank()) return data
-                }
+    private suspend fun callCloudflareProxyWithRefresh(
+        baseUrl: String,
+        initialCredential: GatewayAuthCredential,
+        blueprint: VisualBlueprint,
+        preferredModel: String,
+        aspect: LuminaAspectSpec,
+        referenceImagePath: String?
+    ): Pair<ByteArray, String> {
+        return try {
+            callCloudflareProxy(
+                baseUrl = baseUrl,
+                clientToken = initialCredential.token,
+                blueprint = blueprint,
+                preferredModel = preferredModel,
+                aspect = aspect,
+                referenceImagePath = referenceImagePath
+            )
+        } catch (err: ProxyHttpException) {
+            if (err.httpCode == 401 && initialCredential.authMode == SmartGatewayAdapter.AUTH_MODE_FIREBASE_JWT) {
+                val refreshed = resolveGatewayCredential(forceRefresh = true)
+                    ?: throw ProxyHttpException(401, "Firebase session expired — please sign in again.")
+                callCloudflareProxy(
+                    baseUrl = baseUrl,
+                    clientToken = refreshed.token,
+                    blueprint = blueprint,
+                    preferredModel = preferredModel,
+                    aspect = aspect,
+                    referenceImagePath = referenceImagePath
+                )
+            } else {
+                throw err
             }
         }
-        return ""
     }
 
     private fun callCloudflareProxy(
@@ -461,7 +540,7 @@ class ImageProviderRouter(
                 val errMsg = runCatching {
                     JSONObject(raw).optJSONObject("error")?.optString("message")
                 }.getOrNull()?.takeIf { it.isNotBlank() } ?: "HTTP ${resp.code}"
-                error("Proxy image error: $errMsg")
+                throw ProxyHttpException(resp.code, "Proxy image error (HTTP ${resp.code}): $errMsg")
             }
             val json = JSONObject(raw)
             val b64 = json.optJSONArray("data")?.optJSONObject(0)?.optString("b64_json").orEmpty()
@@ -590,13 +669,15 @@ class ImageProviderRouter(
     }
 
     companion object {
-        const val GEMINI_INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1beta/interactions"
-        const val GEMINI_API_REVISION = "2026-05-20"
-
-        const val BYOK_NANO_BANANA_3 = "gemini-nano-banana-3"
-        const val BYOK_NANO_BANANA_2_1 = "gemini-nano-banana-2.1"
-        const val BYOK_NANO_BANANA_PRO = "gemini-3-pro-image"
-        val BYOK_GEMINI_CHAIN = listOf(BYOK_NANO_BANANA_3, BYOK_NANO_BANANA_2_1, BYOK_NANO_BANANA_PRO)
+        const val GEMINI_MODELS_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+        const val GEMINI_PRO_IMAGE_MODEL = "gemini-3-pro-image"
+        const val GEMINI_FLASH_IMAGE_MODEL = "gemini-3.1-flash-image"
+        const val GEMINI_FLASH_LITE_IMAGE_MODEL = "gemini-3.1-flash-lite-image"
+        const val GEMINI_TIER_LABEL = "Gemini API"
+        const val FREE_FALLBACK_TIER_LABEL = "Free Zero-Key Fallback"
+        const val FREE_FALLBACK_WARNING =
+            "Low-quota free fallback used. Add a Gemini or Cloudflare key in Settings for HD watermark-free fidelity."
+        const val MAX_IMAGE_PROMPT_CHARS = 1_800
 
         const val CF_FLUX_2_DEV = "@cf/black-forest-labs/flux-2-dev"
         const val CF_FLUX_KLEIN_9B = "@cf/black-forest-labs/flux-2-klein-9b"
@@ -604,6 +685,93 @@ class ImageProviderRouter(
         const val CF_LUCID_ORIGIN = "@cf/leonardo/lucid-origin"
         const val CF_PHOENIX = "@cf/leonardo/phoenix-1.0"
         const val CF_FLUX_SCHNELL = "@cf/black-forest-labs/flux-1-schnell"
+
+        fun geminiModelChainFor(thinkingLevel: ThinkingLevelOption): List<String> =
+            when (thinkingLevel) {
+                ThinkingLevelOption.HIGH,
+                ThinkingLevelOption.EXTREME_SUPER_POWERFUL -> listOf(
+                    GEMINI_PRO_IMAGE_MODEL,
+                    GEMINI_FLASH_IMAGE_MODEL,
+                    GEMINI_FLASH_LITE_IMAGE_MODEL
+                )
+                ThinkingLevelOption.NORMAL,
+                ThinkingLevelOption.AUTO_3_GEAR,
+                ThinkingLevelOption.THINKING -> listOf(
+                    GEMINI_FLASH_IMAGE_MODEL,
+                    GEMINI_FLASH_LITE_IMAGE_MODEL
+                )
+            }
+
+        /**
+         * Parses inline image bytes from a Gemini `:generateContent` JSON response
+         * (`candidates[0].content.parts[]` `inlineData.data` or `inline_data.data`).
+         */
+        fun extractGeminiGenerateContentImageBytes(rawJson: String): ByteArray {
+            val json = JSONObject(rawJson)
+            val b64 = extractBase64Image(json)
+            if (b64.isBlank()) {
+                error("Gemini Image response did not contain inline image bytes.")
+            }
+            return Base64.decode(b64, Base64.DEFAULT)
+        }
+
+        internal fun extractBase64Image(json: JSONObject): String {
+            val candidates = json.optJSONArray("candidates")
+            if (candidates != null) {
+                for (i in 0 until candidates.length()) {
+                    val parts = candidates.optJSONObject(i)
+                        ?.optJSONObject("content")
+                        ?.optJSONArray("parts") ?: continue
+                    for (j in 0 until parts.length()) {
+                        val part = parts.optJSONObject(j) ?: continue
+                        val inlineData = part.optJSONObject("inlineData") ?: part.optJSONObject("inline_data")
+                        val data = inlineData?.optString("data").orEmpty()
+                        if (data.isNotBlank()) return data
+                    }
+                }
+            }
+            val direct = json.optJSONObject("output_image")?.optString("data").orEmpty()
+            if (direct.isNotBlank()) return direct
+            return ""
+        }
+
+        /**
+         * Trims generic trailing quality fluff before cutting user subject tokens, preserving up to [maxChars].
+         */
+        fun compressPromptPreservingSubject(prompt: String, maxChars: Int = MAX_IMAGE_PROMPT_CHARS): String {
+            var cleaned = prompt.trim().replace(Regex("\\s+"), " ")
+            if (cleaned.length <= maxChars) return cleaned
+            val fluffPatterns = listOf(
+                Regex(",?\\s*ultra[- ]?detailed\\s*(?:masterpiece|8k|4k|hdr)?", RegexOption.IGNORE_CASE),
+                Regex(",?\\s*physically[- ]?based surface textures", RegexOption.IGNORE_CASE),
+                Regex(",?\\s*clean artistic studio composition", RegexOption.IGNORE_CASE),
+                Regex(",?\\s*family[- ]?friendly editorial lighting", RegexOption.IGNORE_CASE),
+                Regex(",?\\s*natural color harmony", RegexOption.IGNORE_CASE),
+                Regex(",?\\s*accurate anatomy", RegexOption.IGNORE_CASE),
+                Regex(",?\\s*clean framing\\.?$", RegexOption.IGNORE_CASE)
+            )
+            for (rx in fluffPatterns) {
+                if (cleaned.length <= maxChars) break
+                cleaned = rx.replace(cleaned, "").trim().trimEnd(',')
+            }
+            return cleaned.take(maxChars)
+        }
+
+        fun buildPollinationsUrl(
+            prompt: String,
+            aspect: LuminaAspectSpec,
+            apiKey: String? = null
+        ): String {
+            val cleanPrompt = compressPromptPreservingSubject(prompt, MAX_IMAGE_PROMPT_CHARS)
+            val encoded = java.net.URLEncoder.encode(cleanPrompt, "UTF-8").replace("+", "%20")
+            val w = alignMultipleOf16(aspect.width.coerceAtMost(1280))
+            val h = alignMultipleOf16(aspect.height.coerceAtMost(1280))
+            return if (!apiKey.isNullOrBlank()) {
+                "https://gen.pollinations.ai/image/$encoded?model=flux&width=$w&height=$h&nologo=true&enhance=false"
+            } else {
+                "https://image.pollinations.ai/prompt/$encoded?width=$w&height=$h&model=flux&nologo=true&enhance=false"
+            }
+        }
 
         fun alignMultipleOf16(dimension: Int, minDim: Int = 256, maxDim: Int = 1920): Int {
             val clamped = dimension.coerceIn(minDim, maxDim)
@@ -797,9 +965,12 @@ class ImageProviderRouter(
         }
 
         fun friendlyBackendName(modelId: String): String = when {
+            modelId.contains("gemini-3-pro-image") -> "Nano Banana Pro"
+            modelId.contains("gemini-3.1-flash-lite-image") -> "Nano Banana Lite"
+            modelId.contains("gemini-3.1-flash-image") -> "Nano Banana 2"
+            modelId.contains("gemini-2.5-flash-image") -> "Gemini Flash Image"
             modelId.contains("nano-banana-3") -> "Nano Banana 3"
             modelId.contains("nano-banana-2.1") -> "Nano Banana 2.1"
-            modelId.contains("gemini-3-pro-image") -> "Nano Banana Pro"
             modelId.contains("flux-2-dev") -> "FLUX.2-Dev Flagship"
             modelId.contains("flux-1-schnell") -> "FLUX.1-Schnell"
             modelId.contains("flux-2-klein-9b") -> "FLUX.2-Klein-9B"

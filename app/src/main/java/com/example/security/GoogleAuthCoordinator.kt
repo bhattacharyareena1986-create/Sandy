@@ -249,6 +249,18 @@ class GoogleAuthCoordinator(private val appContext: Context) {
         }
     }
 
+    suspend fun getFreshFirebaseIdToken(forceRefresh: Boolean = false): String? {
+        val user = safeAuthOrNull(appContext)?.currentUser ?: return null
+        return try {
+            user.getIdToken(forceRefresh).await()?.token?.takeIf { it.isNotBlank() }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Log.w(TAG, "Unable to fetch Firebase ID token (forceRefresh=$forceRefresh): ${t.message}")
+            null
+        }
+    }
+
     suspend fun signOut(activityContext: Context = appContext) {
         withContext(NonCancellable) {
             try {
@@ -284,8 +296,18 @@ class GoogleAuthCoordinator(private val appContext: Context) {
             return when (throwable) {
                 is GetCredentialCancellationException -> GoogleSignInOutcome.Cancelled
 
+                is androidx.credentials.exceptions.GetCredentialInterruptedException -> GoogleSignInOutcome.Error(
+                    message = "Google Sign-In was interrupted by the system. Please tap Sign In again or continue in Local Mode.",
+                    code = "INTERRUPTED"
+                )
+
+                is android.os.TransactionTooLargeException -> GoogleSignInOutcome.Error(
+                    message = "Android Credential Manager binder payload exceeded limit on this device (TransactionTooLargeException). Update Google Play Services and retry, or continue in Local Mode.",
+                    code = "TRANSACTION_TOO_LARGE"
+                )
+
                 is NoCredentialException -> GoogleSignInOutcome.Error(
-                    message = "No Google Account available for sign-in on this device. Add a Google account in Android Settings or continue in Local Mode.",
+                    message = "No Google Account available for sign-in on this device. Add a Google account in Android Settings, verify Google Account Sign-In prompt settings, or continue in Local Mode.",
                     code = "NO_CREDENTIAL"
                 )
 
@@ -321,20 +343,41 @@ class GoogleAuthCoordinator(private val appContext: Context) {
 
                 else -> {
                     val rawMsg = throwable.message.orEmpty()
-                    if (rawMsg.contains("DEVELOPER_ERROR", ignoreCase = true) ||
-                        rawMsg.contains(": 10", ignoreCase = true) ||
-                        rawMsg.contains("code 10", ignoreCase = true)
-                    ) {
-                        GoogleSignInOutcome.Error(
-                            message = "Google Sign-In configuration mismatch (DEVELOPER_ERROR / code 10). Add this APK's SHA-1 fingerprint to Firebase Console and confirm the Web Client ID, or continue in Local Mode.",
-                            code = "DEVELOPER_ERROR"
-                        )
-                    } else {
-                        GoogleSignInOutcome.Error(
-                            message = rawMsg.ifBlank { "Google Sign-In could not complete." } +
-                                " You can retry or continue immediately in Local Mode.",
-                            code = throwable::class.java.simpleName
-                        )
+                    when {
+                        throwable is SecurityException && rawMsg.contains("Unknown calling package name", ignoreCase = true) -> {
+                            GoogleSignInOutcome.Error(
+                                message = "Google Play Services visibility error on Android 16 (Unknown calling package name). Confirm <package android:name=\"com.google.android.gms\" /> is declared and Play Services is up to date, or continue in Local Mode.",
+                                code = "PLAY_SERVICES_VISIBILITY_ERROR"
+                            )
+                        }
+                        rawMsg.contains("28444") ||
+                            rawMsg.contains("Developer console is not set up correctly", ignoreCase = true) -> {
+                            GoogleSignInOutcome.Error(
+                                message = "Google Cloud Console mismatch (code 28444). Verify SHA-1 fingerprint, package 'com.aistudio.supermixed.qxmkzv', and OAuth Web Client ID (client_type: 3) in Firebase Console, or continue in Local Mode.",
+                                code = "DEV_CONSOLE_MISMATCH_28444"
+                            )
+                        }
+                        rawMsg.contains("DEVELOPER_ERROR", ignoreCase = true) ||
+                            rawMsg.contains(": 10", ignoreCase = true) ||
+                            rawMsg.contains("code 10", ignoreCase = true) -> {
+                            GoogleSignInOutcome.Error(
+                                message = "Google Sign-In configuration mismatch (DEVELOPER_ERROR / code 10). Add this APK's SHA-1 fingerprint to Firebase Console and confirm the Web Client ID, or continue in Local Mode.",
+                                code = "DEVELOPER_ERROR_10"
+                            )
+                        }
+                        rawMsg.contains("TransactionTooLargeException", ignoreCase = true) -> {
+                            GoogleSignInOutcome.Error(
+                                message = "Android Credential Manager binder payload exceeded limit. Update Google Play Services and retry, or continue in Local Mode.",
+                                code = "TRANSACTION_TOO_LARGE"
+                            )
+                        }
+                        else -> {
+                            GoogleSignInOutcome.Error(
+                                message = rawMsg.ifBlank { "Google Sign-In could not complete." } +
+                                    " You can retry or continue immediately in Local Mode.",
+                                code = throwable::class.java.simpleName
+                            )
+                        }
                     }
                 }
             }

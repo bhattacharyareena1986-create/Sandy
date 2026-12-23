@@ -23,15 +23,36 @@ data class ChronosGenerationResult(
 class ChronosApexVEngine(
     context: Context,
     credentialStore: SecureCredentialStore,
-    gatewayBaseUrlProvider: () -> String
+    gatewayBaseUrlProvider: () -> String,
+    authCredentialProvider: (suspend (forceRefresh: Boolean) -> com.example.providers.GatewayAuthCredential?)? = null
 ) {
     private val director = ChronosSuperMixedFusionDirector(context)
-    private val imageRouter = ImageProviderRouter(context, credentialStore, gatewayBaseUrlProvider)
+    private val imageRouter = ImageProviderRouter(
+        context = context,
+        credentialStore = credentialStore,
+        gatewayBaseUrlProvider = gatewayBaseUrlProvider,
+        authCredentialProvider = { forceRefresh ->
+            authCredentialProvider?.invoke(forceRefresh)
+                ?: runCatching {
+                    com.example.di.AppContainer.getInstance(context)
+                        .smartGatewayAdapter
+                        .resolveCredential(forceRefresh)
+                }.getOrNull()
+        }
+    )
     private val storyboardRenderer = StoryboardMp4Renderer(
         context = context,
         imageRouter = imageRouter,
         credentialStore = credentialStore,
-        gatewayBaseUrlProvider = gatewayBaseUrlProvider
+        gatewayBaseUrlProvider = gatewayBaseUrlProvider,
+        authCredentialProvider = { forceRefresh ->
+            authCredentialProvider?.invoke(forceRefresh)
+                ?: runCatching {
+                    com.example.di.AppContainer.getInstance(context)
+                        .smartGatewayAdapter
+                        .resolveCredential(forceRefresh)
+                }.getOrNull()
+        }
     )
     private val videoRouter = VideoProviderRouter(context, credentialStore, storyboardRenderer)
 
@@ -42,6 +63,7 @@ class ChronosApexVEngine(
         referenceImagePath: String? = null,
         thinkingLevel: com.example.data.models.ThinkingLevelOption = com.example.data.models.ThinkingLevelOption.AUTO_3_GEAR,
         genre: ChronosGenre = ChronosGenre.AUTO,
+        voiceoverMuted: Boolean = false,
         onStage: suspend (status: String, progress: Int, message: String) -> Unit
     ): Result<ChronosGenerationResult> {
         val safeDuration = durationSeconds.coerceIn(
@@ -75,6 +97,7 @@ class ChronosApexVEngine(
             exactSceneDurationsMs = fused.exactSceneDurationsMs,
             chapters = fused.chapters,
             genre = fused.genre,
+            voiceoverMuted = voiceoverMuted,
             onStage = onStage
         )
 

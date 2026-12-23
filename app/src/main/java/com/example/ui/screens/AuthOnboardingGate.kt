@@ -81,6 +81,7 @@ fun AuthOnboardingGate(
     firestoreSyncRepository: FirestoreSyncRepository,
     preferences: AppPreferences,
     onContinueInLocalMode: suspend () -> Unit = {},
+    onGoogleSignInActivated: (suspend () -> Unit)? = null,
     onOnboardingComplete: suspend (uid: String, name: String, email: String) -> Unit
 ) {
     val context = LocalContext.current
@@ -129,6 +130,12 @@ fun AuthOnboardingGate(
             when (val outcome = googleAuthManager.signInInteractive(context)) {
                 is GoogleSignInOutcome.Success -> {
                     isLoading = false
+                    statusNotice = "Signed in — activating Smart Gateway..."
+                    onGoogleSignInActivated?.let { activate ->
+                        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                            runCatching { activate() }
+                        }
+                    }
                 }
                 GoogleSignInOutcome.Cancelled -> {
                     isLoading = false

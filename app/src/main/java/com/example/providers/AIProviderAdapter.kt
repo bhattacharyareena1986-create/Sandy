@@ -64,7 +64,11 @@ data class ProviderCompletionResult(
     val gatewayModel: String? = null,
     val gatewayFallbackCount: Int = 0,
     val gatewayCacheStatus: String? = null,
-    val viaSmartGateway: Boolean = false
+    val viaSmartGateway: Boolean = false,
+    val gatewayAuthStage: String? = null,
+    val gatewayAuthMode: String? = null,
+    val gatewayReasoningApplied: String? = null,
+    val gatewayMaxTokens: Int? = null
 )
 
 data class ConnectionTestResult(

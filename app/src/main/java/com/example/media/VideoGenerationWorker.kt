@@ -37,12 +37,16 @@ class VideoGenerationWorker(
         runCatching { setForeground(createForegroundInfo(jobId, "Chronos Deep Thinking...", 4)) }
 
         val initialGatewayUrl = runCatching {
-            container.preferencesRepository.preferencesFlow.first().gatewayBaseUrl
+            val prefs = container.preferencesRepository.preferencesFlow.first()
+            com.example.repositories.AppPreferences.effectiveGatewayBaseUrl(prefs)
         }.getOrDefault("")
         val engine = ChronosApexVEngine(
             context = applicationContext,
             credentialStore = container.credentialStore,
-            gatewayBaseUrlProvider = { initialGatewayUrl }
+            gatewayBaseUrlProvider = { initialGatewayUrl },
+            authCredentialProvider = { forceRefresh ->
+                container.smartGatewayAdapter.resolveCredential(forceRefresh)
+            }
         )
 
         val updateStage: suspend (String, Int, String) -> Unit = { status, progress, msg ->
@@ -57,6 +61,7 @@ class VideoGenerationWorker(
             val resolvedGenre = com.example.multimodal.video.ChronosGenre.entries
                 .firstOrNull { it.name.equals(job.stylePreset, ignoreCase = true) || it.displayLabel.equals(job.stylePreset, ignoreCase = true) }
                 ?: com.example.multimodal.video.ChronosGenre.AUTO
+            val voiceoverMuted = inputData.getBoolean(KEY_VOICEOVER_MUTED, false)
             val outcome = engine.generate(
                 rawPrompt = job.prompt,
                 aspectRatio = job.aspectRatio,
@@ -64,6 +69,7 @@ class VideoGenerationWorker(
                 referenceImagePath = job.referenceImagePath,
                 thinkingLevel = thinkingLevel,
                 genre = resolvedGenre,
+                voiceoverMuted = voiceoverMuted,
                 onStage = updateStage
             )
 
@@ -186,19 +192,22 @@ class VideoGenerationWorker(
         const val ENGINE_NEURAL_BYOK = "NEURAL_BYOK_VIDEO"
         const val KEY_JOB_ID = "job_id"
         const val KEY_THINKING_LEVEL = "thinking_level"
+        const val KEY_VOICEOVER_MUTED = "voiceover_muted"
         const val KEY_ERROR = "error"
         private const val CHANNEL_ID = "super_mixed_media_jobs"
 
         fun enqueue(
             context: Context,
             jobId: String,
-            thinkingLevel: com.example.data.models.ThinkingLevelOption = com.example.data.models.ThinkingLevelOption.AUTO_3_GEAR
+            thinkingLevel: com.example.data.models.ThinkingLevelOption = com.example.data.models.ThinkingLevelOption.AUTO_3_GEAR,
+            voiceoverMuted: Boolean = false
         ): UUID {
             val req = OneTimeWorkRequestBuilder<VideoGenerationWorker>()
                 .setInputData(
                     Data.Builder()
                         .putString(KEY_JOB_ID, jobId)
                         .putString(KEY_THINKING_LEVEL, thinkingLevel.storageKey)
+                        .putBoolean(KEY_VOICEOVER_MUTED, voiceoverMuted)
                         .build()
                 )
                 .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)

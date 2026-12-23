@@ -126,22 +126,66 @@ class Part1VisualMotionSplashTest {
             }
         }
 
+        // t = 0 ms: BRAND_ENTRY
         composeRule.onNodeWithTag("startup_splash_overlay")
             .assertIsDisplayed()
             .assertContentDescriptionContains("BRAND_ENTRY", substring = true)
+        assertEquals(0, revealCount)
 
-        // Advance into CIRCULAR_ROTATION and past BRAND_RECOGNITION while initialization is still pending
-        composeRule.mainClock.advanceTimeBy(600L)
+        // t = 4,000 ms: CIRCULAR_ROTATION
+        composeRule.mainClock.advanceTimeBy(4_000L)
         composeRule.onNodeWithTag("startup_splash_overlay")
             .assertContentDescriptionContains("CIRCULAR_ROTATION", substring = true)
+        assertEquals(0, revealCount)
 
-        composeRule.mainClock.advanceTimeBy(2_500L)
+        // t = 8,000 ms: FINAL_SETTLEMENT
+        composeRule.mainClock.advanceTimeBy(4_000L)
+        composeRule.onNodeWithTag("startup_splash_overlay")
+            .assertContentDescriptionContains("FINAL_SETTLEMENT", substring = true)
+        assertEquals(0, revealCount)
+
+        // t = 12,000 ms: BRAND_RECOGNITION (title & creator visible, still waiting on init/hold)
+        composeRule.mainClock.advanceTimeBy(4_000L)
         composeRule.onNodeWithTag("startup_splash_overlay")
             .assertContentDescriptionContains("BRAND_RECOGNITION", substring = true)
         composeRule.onNodeWithTag("startup_splash_title").assertIsDisplayed()
+        composeRule.onNodeWithTag("startup_splash_creator").assertIsDisplayed()
         assertEquals(0, revealCount)
 
-        // Complete local initialization and confirm Phase E finishes without double-triggering
+        // Complete local initialization and advance past 15,000 ms total to verify single reveal callback
+        initialized.value = true
+        composeRule.mainClock.advanceTimeBy(4_000L)
+        composeRule.waitForIdle()
+        assertEquals(1, revealCount)
+    }
+
+    @Test
+    fun `branded startup overlay skip button completes reveal once app initialized`() {
+        composeRule.mainClock.autoAdvance = false
+        val initialized = mutableStateOf(false)
+        var revealCount = 0
+
+        composeRule.setContent {
+            SuperMixedTheme(darkTheme = true) {
+                BrandedStartupOverlay(
+                    isAppInitialized = initialized.value,
+                    onRevealComplete = { revealCount += 1 },
+                    forceReducedMotion = false
+                )
+            }
+        }
+
+        // Advance past 1,500 ms so the Skip pill fades in
+        composeRule.mainClock.advanceTimeBy(2_000L)
+        composeRule.onNodeWithTag("startup_splash_skip_button")
+            .assertIsDisplayed()
+            .performClick()
+
+        // Must wait while initialization is still false
+        composeRule.mainClock.advanceTimeBy(600L)
+        assertEquals(0, revealCount)
+
+        // Once initialized, portal exit finishes cleanly once
         initialized.value = true
         composeRule.mainClock.advanceTimeBy(1_000L)
         composeRule.waitForIdle()

@@ -48,12 +48,12 @@ class ChronosFilmDirector(
                 val container = AppContainer.getInstance(context)
                 val configured = container.providerManager.getConfiguredProviders()
                 val preferredOrder = listOf(
+                    HostingProvider.GEMINI_PLATFORM_DIRECT,
                     HostingProvider.GROQ,
                     HostingProvider.CEREBRAS,
                     HostingProvider.FIREBASE_AI_LOGIC,
                     HostingProvider.OPENROUTER_FREE,
-                    HostingProvider.MISTRAL_DIRECT,
-                    HostingProvider.GEMINI_PLATFORM_DIRECT
+                    HostingProvider.MISTRAL_DIRECT
                 )
                 val provider = preferredOrder.firstOrNull { it in configured }
                     ?: configured.firstOrNull()
@@ -143,14 +143,14 @@ class ChronosFilmDirector(
             {
               "title": "Short film title",
               "detected_language": "en-US | bn-IN | hi-IN",
-              "visual_style_lock": "Shared color grade, protagonist look, wardrobe, lighting anchor.",
+              "visual_style_lock": "Shared color grade, protagonist look, wardrobe, lighting anchor matching the user's requested realism or medium (never force Pixar/3D/anime overrides unless requested).",
               "scenes": [
                 {
                   "scene_index": 1,
                   "duration_sec": 6,
-                  "visual_prompt_en": "Detailed English frame prompt incorporating visual_style_lock.",
+                  "visual_prompt_en": "Detailed English frame prompt putting user subject details first and incorporating visual_style_lock.",
                   "camera_motion": "ZOOM_IN_SLOW | ZOOM_OUT_SLOW | PAN_LEFT_TO_RIGHT | PAN_RIGHT_TO_LEFT | DRIFT_UP",
-                  "narration_text": "Spoken voiceover matching user language.",
+                  "narration_text": "Natural spoken voiceover matching user language with ZERO scene labels or chapter numbers.",
                   "subtitle_text": "Short clean caption."
                 }
               ]
