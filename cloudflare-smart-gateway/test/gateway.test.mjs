@@ -672,4 +672,75 @@ describe("5-stage server verification pipeline (dual-auth RS256 JWT + master tok
       assert.equal(r.status, 200, `Request ${i + 1}/20 must not be daily-capped`);
     }
   });
+
+  it("Firebase project sandeep-8cde3 accepts com.sandyos.supermixed.app and legacy paired package", async () => {
+    const { JwksCache, GOOGLE_SECURETOKEN_JWKS_URL } = await import("../.test-dist/verificationPipeline.js");
+    const projectId = "sandeep-8cde3";
+    const nowMs = 1_750_000_000_000;
+    const nowSec = Math.floor(nowMs / 1000);
+    const kp = await generateTestKeypair("sandeep-kid-1");
+
+    const fakeFetch = async (url) => {
+      if (String(url) === GOOGLE_SECURETOKEN_JWKS_URL) {
+        return new Response(JSON.stringify({ keys: [kp.jwk] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=3600" }
+        });
+      }
+      return new Response("unexpected", { status: 500 });
+    };
+
+    const jwt = await signJwt(
+      kp.privateKey,
+      { alg: "RS256", kid: "sandeep-kid-1", typ: "JWT" },
+      {
+        aud: projectId,
+        iss: `https://securetoken.google.com/${projectId}`,
+        exp: nowSec + 3600,
+        iat: nowSec - 10,
+        auth_time: nowSec - 20,
+        sub: "owner-uid-sandeep"
+      }
+    );
+
+    const env = {
+      FIREBASE_PROJECT_ID: projectId,
+      ALLOWED_APP_PACKAGES: "com.sandyos.supermixed.app,com.aistudio.supermixed.qxmkzv",
+      GROQ_API_KEYS: "gsk_dummy_key"
+    };
+
+    for (const pkg of ["com.sandyos.supermixed.app", "com.aistudio.supermixed.qxmkzv"]) {
+      const resp = await handleGatewayRequest(
+        new Request("https://sandy.bhattacharyareena1986.workers.dev/v1/auth/verify", {
+          method: "GET",
+          headers: {
+            Authorization: `Bearer ${jwt}`,
+            "X-App-Package": pkg,
+            "X-App-Version": "1.0"
+          }
+        }),
+        env,
+        { fetchFn: fakeFetch, nowFn: () => nowMs, jwksCache: new JwksCache() }
+      );
+      assert.equal(resp.status, 200, `Package ${pkg} must pass verification`);
+      assert.equal(resp.headers.get("X-Gateway-Auth-Mode"), "firebase_jwt");
+      const json = await resp.json();
+      assert.equal(json.verified, true);
+      assert.equal(json.unlimited_free_access, true);
+    }
+
+    const rejected = await handleGatewayRequest(
+      new Request("https://sandy.bhattacharyareena1986.workers.dev/v1/auth/verify", {
+        method: "GET",
+        headers: {
+          Authorization: `Bearer ${jwt}`,
+          "X-App-Package": "com.evil.clone"
+        }
+      }),
+      env,
+      { fetchFn: fakeFetch, nowFn: () => nowMs, jwksCache: new JwksCache() }
+    );
+    assert.equal(rejected.status, 403);
+  });
 });
+

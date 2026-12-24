@@ -1045,7 +1045,7 @@ fun SettingsScreen(
                                 value = gatewayUrlDraft,
                                 onValueChange = { gatewayUrlDraft = it },
                                 label = { Text("Gateway Base URL (https://...)") },
-                                placeholder = { Text("https://super-mixed-smart-gateway.yourname.workers.dev") },
+                                placeholder = { Text("https://sandy.bhattacharyareena1986.workers.dev") },
                                 singleLine = true,
                                 modifier = Modifier
                                     .fillMaxWidth()

@@ -43,7 +43,10 @@ android {
       ?: localProperties.getProperty("MANUAL_GOOGLE_WEB_CLIENT_ID")?.takeIf { it.isNotBlank() }
       ?: "348151557212-rai2b6c3dpa938mg8e37knoogk3mb27d.apps.googleusercontent.com"
     buildConfigField("String", "MANUAL_GOOGLE_WEB_CLIENT_ID", "\"$manualWebClientId\"")
-    buildConfigField("String", "DEFAULT_SMART_GATEWAY_URL", getSecret("DEFAULT_SMART_GATEWAY_URL"))
+    val defaultSmartGatewayUrl = System.getenv("DEFAULT_SMART_GATEWAY_URL")?.takeIf { it.isNotBlank() }
+      ?: localProperties.getProperty("DEFAULT_SMART_GATEWAY_URL")?.takeIf { it.isNotBlank() }
+      ?: "https://sandy.bhattacharyareena1986.workers.dev"
+    buildConfigField("String", "DEFAULT_SMART_GATEWAY_URL", "\"$defaultSmartGatewayUrl\"")
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,

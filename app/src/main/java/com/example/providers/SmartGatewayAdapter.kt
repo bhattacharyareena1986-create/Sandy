@@ -1017,7 +1017,7 @@ open class SmartGatewayAdapter(
     companion object {
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         private val secureRandom = SecureRandom()
-        const val DEFAULT_APP_PACKAGE = "com.aistudio.supermixed.qxmkzv"
+        const val DEFAULT_APP_PACKAGE = "com.sandyos.supermixed.app"
         const val AUTH_MODE_MASTER_TOKEN = "master_token"
         const val AUTH_MODE_FIREBASE_JWT = "firebase_jwt"
         const val GATEWAY_BUSY_FALLBACK_NOTICE = "Gateway busy — switched to Direct Mode"
