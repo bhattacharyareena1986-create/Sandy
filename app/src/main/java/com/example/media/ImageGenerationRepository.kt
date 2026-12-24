@@ -25,7 +25,7 @@ data class GeneratedImageResult(
 enum class ImageModelOption(val id: String, val label: String, val isFreeTier: Boolean) {
     FLUX_SCHNELL("@cf/black-forest-labs/flux-1-schnell", "FLUX.1 Schnell (Free)", true),
     FLUX_KLEIN("@cf/black-forest-labs/flux-2-klein-4b", "FLUX.2 Klein 4B (Free)", true),
-    GEMINI_IMAGEN("imagen-3.0-generate-002", "Gemini Imagen (BYOK)", false)
+    GEMINI_IMAGEN("gemini-2.5-flash-image", "Gemini Flash Image (BYOK)", false)
 }
 
 enum class ImageAspectRatio(val label: String, val width: Int, val height: Int, val ratioFloat: Float) {
@@ -106,15 +106,15 @@ class ImageGenerationRepository(
 
             onStage(20, "Sketching it out...")
 
-            // BYOK Gemini Imagen explicitly requested
+            // BYOK Gemini Image explicitly requested
             if (modelOption == ImageModelOption.GEMINI_IMAGEN) {
                 val paidKey = credentialStore.getPaidGeminiKey()
-                    ?: error("Gemini Imagen requires your BYOK Gemini API key in Settings.")
+                    ?: error("Gemini Flash Image requires your BYOK Gemini API key in Settings.")
                 onStage(55, "Making the first draft...")
                 val bytes = callGeminiImagen(cleanPrompt, aspectRatio, paidKey)
                 onStage(92, "Finalizing high-res image...")
-                val file = writeImageBytes(bytes, "png")
-                return@runCatching GeneratedImageResult(file, "Gemini Imagen (BYOK)")
+                val file = writeImageBytes(bytes)
+                return@runCatching GeneratedImageResult(file, "Gemini Flash Image (BYOK)")
             }
 
             // 1. Primary $0.00 backend: Cloudflare Worker Smart Proxy `/v1/images/generations` (dual-auth)
@@ -141,7 +141,7 @@ class ImageGenerationRepository(
                 if (proxyRes.isSuccess) {
                     val (bytes, usedModel) = proxyRes.getOrThrow()
                     onStage(92, "Finalizing high-res image...")
-                    return@runCatching GeneratedImageResult(writeImageBytes(bytes, "png"), usedModel)
+                    return@runCatching GeneratedImageResult(writeImageBytes(bytes), usedModel)
                 } else {
                     proxyError = proxyRes.exceptionOrNull()?.localizedMessage
                 }
@@ -162,11 +162,11 @@ class ImageGenerationRepository(
                 for ((idx, modelId) in chain.withIndex()) {
                     onStage(55 + idx * 15, if (idx == 0) "Refining details..." else "Switching to backup FLUX model...")
                     val directRes = runCatching {
-                        callCloudflareDirect(accountId, cfToken, modelId, cleanPrompt, aspectRatio.width, aspectRatio.height)
+                        callCloudflareDirect(accountId, cfToken, modelId, cleanPrompt, aspectRatio.width, aspectRatio.height, referenceImagePath)
                     }
                     if (directRes.isSuccess) {
                         onStage(94, "Finalizing high-res image...")
-                        return@runCatching GeneratedImageResult(writeImageBytes(directRes.getOrThrow(), "png"), modelId)
+                        return@runCatching GeneratedImageResult(writeImageBytes(directRes.getOrThrow()), modelId)
                     } else {
                         lastErr = directRes.exceptionOrNull()?.localizedMessage ?: lastErr
                     }
@@ -271,20 +271,41 @@ class ImageGenerationRepository(
         modelId: String,
         prompt: String,
         width: Int,
-        height: Int
+        height: Int,
+        referenceImagePath: String? = null
     ): ByteArray {
         val url = "https://api.cloudflare.com/client/v4/accounts/$accountId/ai/run/$modelId"
-        val payload = JSONObject()
-            .put("prompt", prompt)
-            .put("num_steps", 4)
-            .put("width", width)
-            .put("height", height)
-        val req = Request.Builder()
-            .url(url)
-            .header("Authorization", "Bearer $apiToken")
-            .header("Content-Type", "application/json")
-            .post(payload.toString().toRequestBody(jsonMedia))
-            .build()
+        val alignedW = com.example.multimodal.image.ImageProviderRouter.alignMultipleOf16(width)
+        val alignedH = com.example.multimodal.image.ImageProviderRouter.alignMultipleOf16(height)
+        val refFile = referenceImagePath?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
+        val req = if (modelId.contains("flux-2", ignoreCase = true)) {
+            com.example.multimodal.image.ImageProviderRouter.buildFlux2KleinMultipartRequest(
+                url = url,
+                apiToken = apiToken,
+                prompt = prompt,
+                width = alignedW,
+                height = alignedH,
+                referenceImageFile = refFile
+            )
+        } else {
+            val payload = if (modelId.contains("flux-1-schnell", ignoreCase = true)) {
+                JSONObject()
+                    .put("prompt", prompt)
+                    .put("steps", 4)
+            } else {
+                JSONObject()
+                    .put("prompt", prompt)
+                    .put("num_steps", 12)
+                    .put("width", alignedW)
+                    .put("height", alignedH)
+            }
+            Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $apiToken")
+                .header("Content-Type", "application/json")
+                .post(payload.toString().toRequestBody(jsonMedia))
+                .build()
+        }
 
         httpClient.newCall(req).execute().use { resp ->
             val contentType = resp.header("Content-Type").orEmpty().lowercase()
@@ -307,15 +328,14 @@ class ImageGenerationRepository(
         aspectRatio: ImageAspectRatio,
         apiKey: String
     ): ByteArray {
-        val url = "https://generativelanguage.googleapis.com/v1beta/models/imagen-3.0-generate-002:predict"
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image:generateContent"
+        val parts = org.json.JSONArray().put(JSONObject().put("text", prompt))
+        val genConfig = JSONObject()
+            .put("responseModalities", org.json.JSONArray().put("IMAGE").put("TEXT"))
+            .put("imageConfig", JSONObject().put("aspectRatio", aspectRatio.label))
         val payload = JSONObject()
-            .put("instances", org.json.JSONArray().put(JSONObject().put("prompt", prompt)))
-            .put(
-                "parameters",
-                JSONObject()
-                    .put("sampleCount", 1)
-                    .put("aspectRatio", aspectRatio.label)
-            )
+            .put("contents", org.json.JSONArray().put(JSONObject().put("parts", parts)))
+            .put("generationConfig", genConfig)
         val req = Request.Builder()
             .url(url)
             .header("x-goog-api-key", apiKey)
@@ -325,18 +345,13 @@ class ImageGenerationRepository(
 
         httpClient.newCall(req).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) error("Gemini Imagen HTTP ${resp.code}: ${raw.take(200)}")
-            val b64 = JSONObject(raw)
-                .optJSONArray("predictions")
-                ?.optJSONObject(0)
-                ?.optString("bytesBase64Encoded")
-                .orEmpty()
-            if (b64.isBlank()) error("Gemini Imagen returned empty predictions.")
-            return Base64.decode(b64, Base64.DEFAULT)
+            if (!resp.isSuccessful) error("Gemini Flash Image HTTP ${resp.code}: ${raw.take(200)}")
+            return com.example.multimodal.image.ImageProviderRouter.extractGeminiGenerateContentImageBytes(raw)
         }
     }
 
-    private fun writeImageBytes(bytes: ByteArray, ext: String): File {
+    private fun writeImageBytes(bytes: ByteArray): File {
+        val ext = com.example.multimodal.image.ImageProviderRouter.detectImageExtension(bytes)
         val outFile = File(MediaExportHelper.imagesDir(context), "img_${UUID.randomUUID()}.$ext")
         FileOutputStream(outFile).use { it.write(bytes) }
         return outFile

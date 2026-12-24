@@ -45,7 +45,8 @@ class ChronosSuperMixedFusionDirector(
         aspectRatio: String,
         durationSeconds: Int,
         requestedGenre: ChronosGenre = ChronosGenre.AUTO,
-        thinkingLevel: ThinkingLevelOption = ThinkingLevelOption.AUTO_3_GEAR
+        thinkingLevel: ThinkingLevelOption = ThinkingLevelOption.AUTO_3_GEAR,
+        voiceoverMuted: Boolean = false
     ): ChronosFusedBlueprint {
         val safeSec = durationSeconds.coerceIn(MIN_DURATION_SEC, MAX_DURATION_SEC)
         val targetDurationMs = safeSec * 1_000L
@@ -65,12 +66,20 @@ class ChronosSuperMixedFusionDirector(
             exactSceneDurationsMs = exactSceneDurationsMs,
             chapters = chapters,
             genre = resolvedGenre,
-            storyTitle = basePlan.title
+            storyTitle = basePlan.title,
+            rawPrompt = rawPrompt,
+            voiceoverMuted = voiceoverMuted
         )
 
+        val resolvedAudioMode = when {
+            voiceoverMuted -> ChronosAudioMode.SCENIC_AMBIENT
+            isVisualScenicPromptWithoutStory(rawPrompt) -> ChronosAudioMode.SCENIC_AMBIENT
+            else -> basePlan.audioMode
+        }
         val fusedPlan = basePlan.copy(
             visualStyleLock = "${basePlan.visualStyleLock}. ${resolvedGenre.styleLockTokens}".take(420),
-            scenes = fusedScenes
+            scenes = fusedScenes,
+            audioMode = resolvedAudioMode
         )
 
         return ChronosFusedBlueprint(
@@ -90,82 +99,137 @@ class ChronosSuperMixedFusionDirector(
         const val CHAPTER_MAX_MS = 60_000L
         const val DURATION_TOLERANCE_MS = 500L
         const val MAX_UNIQUE_KEYFRAME_SLOTS = 12
+        const val MAX_SUBTITLE_CHARS = 90
 
         private data class NarrativeAct(
             val label: String,
             val lightingShift: String,
-            val cameraHint: String,
-            val beatTemplates: List<String>
+            val cameraHint: String
         )
 
         private val FOUR_ACT_ARCS = listOf(
             NarrativeAct(
                 label = "Act 1 • World Setup",
                 lightingShift = "soft golden dawn mist and wide atmospheric depth",
-                cameraHint = "slow establishing reveal",
-                beatTemplates = listOf(
-                    "As the story opens",
-                    "Beneath the shifting light",
-                    "Every quiet detail sets the stage",
-                    "Stepping deeper into this opening moment"
-                )
+                cameraHint = "slow establishing reveal"
             ),
             NarrativeAct(
                 label = "Act 2 • Rising Momentum",
                 lightingShift = "crisp directional rim lighting with dynamic contrast",
-                cameraHint = "sweeping kinetic tracking shot",
-                beatTemplates = listOf(
-                    "Momentum begins to build",
-                    "New layers of motion unfold",
-                    "Tension ripples across the scene",
-                    "Each frame pushes the journey forward"
-                )
+                cameraHint = "sweeping kinetic tracking shot"
             ),
             NarrativeAct(
                 label = "Act 3 • Dramatic Climax",
                 lightingShift = "high-contrast dramatic volumetric flares and saturated highlights",
-                cameraHint = "heroic close-up push-in",
-                beatTemplates = listOf(
-                    "Everything converges at the turning point",
-                    "At peak intensity the world transforms",
-                    "A decisive surge reshapes the horizon",
-                    "In the heart of the climax"
-                )
+                cameraHint = "heroic close-up push-in"
             ),
             NarrativeAct(
                 label = "Act 4 • Resolution & Outro",
                 lightingShift = "serene twilight glow fading into cinematic amber warmth",
-                cameraHint = "wide reflective pull-back",
-                beatTemplates = listOf(
-                    "As the storm settles",
-                    "A calm horizon welcomes the aftermath",
-                    "Echoes of the journey linger softly",
-                    "Finally, the frame holds on a timeless close"
-                )
+                cameraHint = "wide reflective pull-back"
             )
         )
 
-        private val ROTATING_CAMERA_MOTIONS = listOf(
-            CameraMotion.ZOOM_IN_SLOW,
-            CameraMotion.PAN_LEFT_TO_RIGHT,
-            CameraMotion.PAN_RIGHT_TO_LEFT,
-            CameraMotion.DRIFT_UP,
-            CameraMotion.ZOOM_OUT_SLOW
+        private val DISTINCT_SHOT_VARIATIONS = listOf(
+            "wide establishing vista",
+            "low-angle foreground silhouette",
+            "lateral tracking mid-shot",
+            "intimate macro texture detail",
+            "golden-hour side angle",
+            "high overhead aerial view",
+            "over-the-shoulder depth framing",
+            "backlit atmospheric rim-light shot",
+            "mirror-reflection twilight composition",
+            "upward vertical scale tilt",
+            "balanced environmental portrait",
+            "serene distant horizon pull-back"
         )
+
+        private val ROTATING_CAMERA_MOTIONS = listOf(
+            CameraMotion.PUSH_IN,
+            CameraMotion.PAN_RIGHT,
+            CameraMotion.ORBIT_DRIFT,
+            CameraMotion.TILT_UP,
+            CameraMotion.PAN_LEFT,
+            CameraMotion.PULL_OUT,
+            CameraMotion.LOCKED_CINEMA
+        )
+
+        private val EXPLICIT_NARRATION_REGEX = Regex(
+            """\b(narrat\w*|voice\s*over|voiceover|story\s*about|tell\s+a\s+story|say|speak|dialogue|documentary\s+about|explain|describe|golpo|kahani|katha|bol[eo])\b|গল্প|বর্ণনা|কাহিনি|সংলাপ|কথা\s+বলো|कहानी|वर्णन|संवाद|बोलो""",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val CAMERA_DIRECTION_REGEX = Regex(
+            """\b(slow\s+pan|drone\s+shot|aerial\s+shot|tracking\s+shot|dolly|zoom\s+in|zoom\s+out|close[- ]?up|wide\s+shot|establishing\s+shot|4k|8k|hdr|cinematic\s+lighting|depth\s+of\s+field|bokeh|anamorphic|35mm|unreal\s+engine|photorealistic|hyperrealistic|film\s+grain|volumetric|fps|aspect\s+ratio)\b""",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val SCENIC_KEYWORDS_REGEX = Regex(
+            """\b(beach|sunset|sunrise|ocean|sea|mountain|mountains|forest|waterfall|river|lake|sky|clouds|rain|snow|desert|meadow|island|cliff|stars|nebula|galaxy|cityscape|skyline|nature|landscape|horizon|aurora|mist|fog|garden|valley|canyon|waves|shore|surjasto|surjodoy|somudro|pahar|bristi|nodi|akash|jhorna|jongol|bagan|suryast|suryoday|samudra|pahad|barish|nadi|badal|jharna|himalaya\w*|sundarbans)\b|সূর্যাস্ত|সূর্যোদয়|সমুদ্র|পাহাড়|পাহাড়|নদী|বৃষ্টি|আকাশ|জঙ্গল|ঝর্ণা|মেঘ|সৈকত|ভোর|গোধূলি|सूर्यास्त|सूर्योदय|समुद्र|पहाड़|पहाड़|नदी|बारिश|आकाश|जंगल|झरना|बादल|समुद्र\s*तट|प्रकृति|पर्वत""",
+            RegexOption.IGNORE_CASE
+        )
+
+        fun looksLikeCameraDirectionOnly(text: String): Boolean {
+            val cleaned = text.trim()
+            if (cleaned.isEmpty()) return true
+            val stripped = CAMERA_DIRECTION_REGEX.replace(cleaned, "")
+                .replace(Regex("[^a-zA-Z0-9\\u0980-\\u09FF\\u0900-\\u097F]+"), " ")
+                .trim()
+            return stripped.split(Regex("\\s+")).count { it.length >= 3 } <= 2
+        }
+
+        /**
+         * Returns true when a prompt describes pure visual scenery/camera mood without explicitly
+         * requesting spoken narration, dialogue, or a story arc.
+         */
+        fun isVisualScenicPromptWithoutStory(prompt: String): Boolean {
+            val trimmed = prompt.trim()
+            if (trimmed.isEmpty()) return true
+            if (EXPLICIT_NARRATION_REGEX.containsMatchIn(trimmed)) return false
+            // Multi-sentence story prompts or quoted dialogue imply storytelling narration
+            val sentenceCount = trimmed.split(Regex("[.!?।]+")).count { it.trim().split(Regex("\\s+")).size >= 4 }
+            if (sentenceCount >= 3 || trimmed.contains("\"")) return false
+            return SCENIC_KEYWORDS_REGEX.containsMatchIn(trimmed) || CAMERA_DIRECTION_REGEX.containsMatchIn(trimmed)
+        }
+
+        fun trimToWordBudget(text: String, maxWords: Int): String {
+            val clean = NarrationSanitizer.cleanNarrationForSpeech(text)
+            if (clean.isEmpty() || maxWords <= 0) return ""
+            val words = clean.split(Regex("\\s+")).filter { it.isNotBlank() }
+            if (words.size <= maxWords) return clean
+            val sliced = words.take(maxWords).joinToString(" ")
+            val clauseEnd = maxOf(
+                sliced.lastIndexOf('.'),
+                sliced.lastIndexOf('!'),
+                sliced.lastIndexOf('?'),
+                sliced.lastIndexOf('।'),
+                sliced.lastIndexOf(';'),
+                sliced.lastIndexOf(',')
+            )
+            return if (clauseEnd >= sliced.length / 2) {
+                sliced.substring(0, clauseEnd).trim() + if (sliced[clauseEnd] in listOf('.', '!', '?', '।')) sliced[clauseEnd] else ""
+            } else {
+                sliced.trimEnd(',', ';', ':', '-')
+            }
+        }
 
         /**
          * Expands base storyboard scenes across 1–10 minute chapters with:
-         * - 4-Act narrative progression (Setup -> Rising Action -> Climax -> Resolution)
+         * - 4-Act visual progression (lighting & shot variation per scene)
          * - Distinct camera motion rotation per scene
-         * - Unique chapter-specific spoken narration (never repeats verbatim across consecutive chapters)
-         * - Quota-safe visual keyframe grouping (`<= MAX_UNIQUE_KEYFRAME_SLOTS` unique base visual prompts)
+         * - Zero hardcoded filler prefixes & zero repeated consecutive narration/subtitles
+         * - Blank narration/subtitle when voiceover is muted or prompt is purely scenic
+         * - Quota-safe visual keyframe grouping (`<= MAX_UNIQUE_KEYFRAME_SLOTS` unique visual slots)
          */
         fun buildFusedScenes(
             baseScenes: List<CinemaScene>,
             exactSceneDurationsMs: List<Long>,
             chapters: List<VideoChapterPlan>,
             genre: ChronosGenre,
-            storyTitle: String = "Story"
+            storyTitle: String = "Story",
+            rawPrompt: String = "",
+            voiceoverMuted: Boolean = false
         ): List<CinemaScene> {
             val safeBase = if (baseScenes.isNotEmpty()) baseScenes else listOf(
                 CinemaScene(
@@ -173,13 +237,11 @@ class ChronosSuperMixedFusionDirector(
                     durationSec = 5,
                     visualPromptEn = "Cinematic wide shot of $storyTitle",
                     cameraMotion = CameraMotion.ZOOM_IN_SLOW,
-                    narrationText = storyTitle,
-                    subtitleText = storyTitle
+                    narrationText = "",
+                    subtitleText = ""
                 )
             )
             val totalScenes = exactSceneDurationsMs.size
-            val totalChapters = chapters.size.coerceAtLeast(1)
-
             val chapterBySceneIdx = IntArray(totalScenes)
             chapters.forEach { ch ->
                 ch.sceneIndices.forEach { sIdx ->
@@ -187,12 +249,15 @@ class ChronosSuperMixedFusionDirector(
                 }
             }
 
-            // Cap unique base visual prompts to protect Cloudflare 10,000 neurons/day free quota
+            val scenicSilence = rawPrompt.isNotBlank() && isVisualScenicPromptWithoutStory(rawPrompt)
             val uniqueKeyframeCount = minOf(safeBase.size, MAX_UNIQUE_KEYFRAME_SLOTS).coerceAtLeast(1)
+            val seenNarrations = mutableSetOf<String>()
+            var lastNarration = ""
 
             return (0 until totalScenes).map { idx ->
                 val src = safeBase[idx % uniqueKeyframeCount]
-                val durSec = ((exactSceneDurationsMs[idx] + 500L) / 1_000L).toInt().coerceAtLeast(1)
+                val sceneDurMs = exactSceneDurationsMs[idx]
+                val durSec = ((sceneDurMs + 500L) / 1_000L).toInt().coerceAtLeast(1)
                 val chapterNum = chapterBySceneIdx[idx].coerceAtLeast(1)
                 val progress = if (totalScenes <= 1) 0f else idx.toFloat() / (totalScenes - 1).toFloat()
                 val actIndex = when {
@@ -202,36 +267,58 @@ class ChronosSuperMixedFusionDirector(
                     else -> 3
                 }
                 val act = FOUR_ACT_ARCS[actIndex]
+                val shotVariation = DISTINCT_SHOT_VARIATIONS[idx % DISTINCT_SHOT_VARIATIONS.size]
                 val motion = ROTATING_CAMERA_MOTIONS[(idx + chapterNum) % ROTATING_CAMERA_MOTIONS.size]
 
-                // When expanding beyond safeBase.size, keep the base visual prompt cleanly mapped to its keyframe slot
-                // so StoryboardMp4Renderer reuses the <=12 rendered AI keyframes instead of burning 120 daily calls.
                 val baseVisualWithGenre = if (src.visualPromptEn.contains(genre.displayLabel, ignoreCase = true)) {
                     src.visualPromptEn
                 } else {
                     "${src.visualPromptEn}. ${genre.styleLockTokens}"
                 }
                 val finalVisual = if (totalScenes <= MAX_UNIQUE_KEYFRAME_SLOTS) {
-                    "$baseVisualWithGenre, ${act.lightingShift}, ${act.cameraHint}".take(1_600)
+                    "$baseVisualWithGenre, $shotVariation, ${act.lightingShift}, ${act.cameraHint}".take(1_600)
                 } else {
                     baseVisualWithGenre.take(1_600)
                 }
 
-                // Guarantee distinct natural storytelling across chapters without robotic "(Ch.1)" or "— advancing toward..." tags
-                val cleanBaseNarration = NarrationSanitizer.cleanNarrationForSpeech(
-                    src.narrationText.trim().ifBlank { storyTitle }
-                ).removeSuffix(".")
-                val cycle = idx / safeBase.size
-                val beatPrefix = act.beatTemplates[(idx + chapterNum) % act.beatTemplates.size]
-                val uniqueNarration = if (totalChapters == 1 && cycle == 0) {
-                    cleanBaseNarration.take(260)
+                val wordBudget = ((sceneDurMs / 1_000.0) * 2.1).toInt().coerceIn(5, 22)
+                val candidateNarration = if (voiceoverMuted || scenicSilence) {
+                    ""
                 } else {
-                    "$beatPrefix, ${cleanBaseNarration.replaceFirstChar { it.lowercase() }}.".take(260)
+                    val cleaned = NarrationSanitizer.cleanNarrationForSpeech(src.narrationText)
+                    if (cleaned.isBlank() || looksLikeCameraDirectionOnly(cleaned)) {
+                        ""
+                    } else {
+                        trimToWordBudget(cleaned, wordBudget)
+                    }
                 }
-                val uniqueSubtitle = if (totalChapters == 1 && cycle == 0) {
-                    NarrationSanitizer.sanitizeForSubtitle(src.subtitleText.trim().ifBlank { uniqueNarration }, 160)
+
+                val normalizedKey = candidateNarration.lowercase()
+                val uniqueNarration = if (
+                    candidateNarration.isBlank() ||
+                    normalizedKey == lastNarration ||
+                    (idx >= safeBase.size && normalizedKey in seenNarrations)
+                ) {
+                    ""
                 } else {
-                    NarrationSanitizer.sanitizeForSubtitle(cleanBaseNarration, 160)
+                    candidateNarration
+                }
+                if (uniqueNarration.isNotBlank()) {
+                    lastNarration = uniqueNarration.lowercase()
+                    seenNarrations.add(lastNarration)
+                }
+
+                val uniqueSubtitle = if (voiceoverMuted || uniqueNarration.isBlank()) {
+                    ""
+                } else {
+                    val subSource = src.subtitleText.trim().ifBlank { uniqueNarration }
+                    NarrationSanitizer.sanitizeForSubtitle(trimToWordBudget(subSource, wordBudget), MAX_SUBTITLE_CHARS)
+                }
+
+                val resolvedShotAudioMode = if (voiceoverMuted || scenicSilence || uniqueNarration.isBlank()) {
+                    ChronosAudioMode.SCENIC_AMBIENT
+                } else {
+                    src.audioMode
                 }
 
                 CinemaScene(
@@ -240,7 +327,11 @@ class ChronosSuperMixedFusionDirector(
                     visualPromptEn = finalVisual,
                     cameraMotion = motion,
                     narrationText = uniqueNarration,
-                    subtitleText = uniqueSubtitle
+                    subtitleText = uniqueSubtitle,
+                    lightingMood = src.lightingMood.ifBlank { act.lightingShift },
+                    colorGradePreset = src.colorGradePreset.ifBlank { genre.shaderName },
+                    audioMode = resolvedShotAudioMode,
+                    soundscapeCue = src.soundscapeCue.ifBlank { if (scenicSilence) rawPrompt.take(80) else "" }
                 )
             }
         }

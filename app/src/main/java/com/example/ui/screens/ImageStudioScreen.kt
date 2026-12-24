@@ -46,6 +46,7 @@ import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Brush
+import androidx.compose.material.icons.outlined.CheckCircle
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Crop
 import androidx.compose.material.icons.outlined.Download
@@ -153,6 +154,9 @@ fun ImageStudioScreen(
     }
     var referencePath by remember { mutableStateOf<String?>(null) }
     var viewerJob by remember { mutableStateOf<MediaJobEntity?>(null) }
+    var savedFilePaths by remember { mutableStateOf(setOf<String>()) }
+    var lastSaveClickMs by remember { mutableStateOf(mapOf<String, Long>()) }
+    var isSavingFile by remember { mutableStateOf(false) }
 
     val refPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -293,7 +297,8 @@ fun ImageStudioScreen(
                             progressPercent = job.progressPercent,
                             aspectRatioFloat = ratioFloat,
                             subtitle = brief ?: "Generating in background • Safe to switch tabs",
-                            testTag = "image_job_progress_card"
+                            testTag = "image_job_progress_card",
+                            jobKey = job.id
                         )
                     } else if (job.status == "COMPLETED" && !job.outputFilePath.isNullOrBlank()) {
                         val file = File(job.outputFilePath)
@@ -403,15 +408,52 @@ fun ImageStudioScreen(
                                                 }
                                             }
                                         }
-                                        IconButton(
-                                            onClick = {
-                                                val res = MediaExportHelper.saveImageFileToGallery(context, file)
-                                                val msg = if (res.isSuccess) "Saved HD to Pictures/SuperMixedAI" else "Save failed"
-                                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                                            },
-                                            modifier = Modifier.minimumInteractiveComponentSize()
+                                        val alreadySaved = file.absolutePath in savedFilePaths
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(2.dp)
                                         ) {
-                                            Icon(Icons.Outlined.Download, contentDescription = "Download HD")
+                                            if (alreadySaved) {
+                                                Text(
+                                                    text = "Saved to Gallery",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = MaterialTheme.colorScheme.primary
+                                                )
+                                            }
+                                            IconButton(
+                                                enabled = !isSavingFile,
+                                                onClick = {
+                                                    val now = android.os.SystemClock.elapsedRealtime()
+                                                    val key = file.absolutePath
+                                                    val lastClick = lastSaveClickMs[key] ?: 0L
+                                                    if (now - lastClick < 1_500L) return@IconButton
+                                                    if (key in savedFilePaths) {
+                                                        Toast.makeText(context, "Already saved to Pictures/SuperMixedAI", Toast.LENGTH_SHORT).show()
+                                                        return@IconButton
+                                                    }
+                                                    lastSaveClickMs = lastSaveClickMs + (key to now)
+                                                    isSavingFile = true
+                                                    try {
+                                                        val res = MediaExportHelper.saveImageFileToGallery(context, file)
+                                                        if (res.isSuccess) {
+                                                            savedFilePaths = savedFilePaths + key
+                                                            Toast.makeText(context, "Saved HD to Pictures/SuperMixedAI", Toast.LENGTH_SHORT).show()
+                                                        } else {
+                                                            Toast.makeText(context, "Save failed", Toast.LENGTH_SHORT).show()
+                                                        }
+                                                    } finally {
+                                                        isSavingFile = false
+                                                    }
+                                                },
+                                                modifier = Modifier.minimumInteractiveComponentSize().testTag("image_save_gallery_button")
+                                            ) {
+                                                Icon(
+                                                    imageVector = if (alreadySaved) Icons.Outlined.CheckCircle else Icons.Outlined.Download,
+                                                    contentDescription = if (alreadySaved) "Saved to Gallery" else "Download HD",
+                                                    tint = if (alreadySaved) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -796,28 +838,49 @@ private fun FullScreenImageViewerDialog(
                     modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
                     horizontalArrangement = Arrangement.SpaceEvenly
                 ) {
+                    val viewerSavedPaths = remember { mutableStateOf(setOf<String>()) }
+                    val viewerLastSaveMs = remember { mutableStateOf(0L) }
+                    val viewerIsSaving = remember { mutableStateOf(false) }
                     ViewerActionItem(Icons.Outlined.Download, "Download") {
-                        if (file != null && file.exists()) {
-                            val res = if (strokes.isNotEmpty()) {
-                                val painted = flattenMarkupToBitmap(file, strokes)
-                                if (painted != null) {
-                                    val r = MediaExportHelper.saveBitmapToGallery(context, painted, "SuperMixed_Markup")
-                                    painted.recycle()
-                                    r
-                                } else MediaExportHelper.saveImageFileToGallery(context, file)
-                            } else {
-                                MediaExportHelper.saveImageFileToGallery(context, file)
+                        if (file != null && file.exists() && !viewerIsSaving.value) {
+                            val now = android.os.SystemClock.elapsedRealtime()
+                            if (now - viewerLastSaveMs.value < 1_500L) return@ViewerActionItem
+                            val key = file.absolutePath
+                            val hasMarkup = strokes.isNotEmpty()
+                            if (!hasMarkup && key in viewerSavedPaths.value) {
+                                Toast.makeText(context, "Already saved to Pictures/SuperMixedAI", Toast.LENGTH_SHORT).show()
+                                return@ViewerActionItem
                             }
-                            Toast.makeText(
-                                context,
-                                if (res.isSuccess) "Saved HD to Pictures/SuperMixedAI" else "Save failed",
-                                Toast.LENGTH_SHORT
-                            ).show()
+                            viewerLastSaveMs.value = now
+                            viewerIsSaving.value = true
+                            try {
+                                val res = if (hasMarkup) {
+                                    val painted = flattenMarkupToBitmap(file, strokes)
+                                    if (painted != null) {
+                                        val r = MediaExportHelper.saveBitmapToGallery(context, painted, "SuperMixed_Markup")
+                                        painted.recycle()
+                                        r
+                                    } else MediaExportHelper.saveImageFileToGallery(context, file)
+                                } else {
+                                    MediaExportHelper.saveImageFileToGallery(context, file)
+                                }
+                                if (res.isSuccess) {
+                                    if (!hasMarkup) {
+                                        viewerSavedPaths.value = viewerSavedPaths.value + key
+                                    }
+                                    Toast.makeText(context, "Saved HD to Pictures/SuperMixedAI", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    Toast.makeText(context, "Save failed", Toast.LENGTH_SHORT).show()
+                                }
+                            } finally {
+                                viewerIsSaving.value = false
+                            }
                         }
                     }
                     ViewerActionItem(Icons.Outlined.Share, "Share") {
                         if (file != null && file.exists()) {
-                            MediaExportHelper.shareFile(context, file, "image/png", "Share AI Image")
+                            val (mime, _) = MediaExportHelper.detectImageMimeAndExtension(file)
+                            MediaExportHelper.shareFile(context, file, mime, "Share AI Image")
                         }
                     }
                     ViewerActionItem(Icons.Outlined.Edit, "Edit") {

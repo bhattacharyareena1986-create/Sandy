@@ -11,6 +11,7 @@ import androidx.credentials.exceptions.GetCredentialCancellationException
 import androidx.credentials.exceptions.GetCredentialProviderConfigurationException
 import androidx.credentials.exceptions.GetCredentialUnsupportedException
 import androidx.credentials.exceptions.NoCredentialException
+import com.example.BuildConfig
 import com.example.crash.CrashGuard
 import com.google.android.gms.common.ConnectionResult
 import com.google.android.gms.common.GoogleApiAvailability
@@ -353,7 +354,7 @@ class GoogleAuthCoordinator(private val appContext: Context) {
                         rawMsg.contains("28444") ||
                             rawMsg.contains("Developer console is not set up correctly", ignoreCase = true) -> {
                             GoogleSignInOutcome.Error(
-                                message = "Google Cloud Console mismatch (code 28444). Verify SHA-1 fingerprint, package 'com.aistudio.supermixed.qxmkzv', and OAuth Web Client ID (client_type: 3) in Firebase Console, or continue in Local Mode.",
+                                message = "Google Cloud Console mismatch (code 28444). Verify SHA-1 fingerprint, package '${BuildConfig.APPLICATION_ID}', and OAuth Web Client ID (client_type: 3) in Firebase Console, or continue in Local Mode.",
                                 code = "DEV_CONSOLE_MISMATCH_28444"
                             )
                         }

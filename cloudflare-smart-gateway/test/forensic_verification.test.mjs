@@ -506,4 +506,138 @@ describe("Forensic W1-W8 Anti-Fake & Full-Power Verification Suite", () => {
     }
     assert.equal(aiCalls.length, 2, "Unauthorized requests must never invoke Workers AI");
   });
+
+  it("W11: images.ts enforces multipart FormData for flux-2-klein-4b/flux-2-dev, strict JSON for schnell/leonardo, magic-byte Content-Type, X-Sandy-Image-* headers, and /v1/images/generate alias", async () => {
+    const captured = [];
+    // Minimal JPEG magic bytes base64 (FF D8 FF E0)
+    const jpegB64 = btoa(String.fromCharCode(0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10));
+    const pngB64 = btoa(String.fromCharCode(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a));
+    const env = {
+      GATEWAY_CLIENT_TOKEN: "tok-w11",
+      AI: {
+        async run(model, input) {
+          if (input && typeof input === "object" && "multipart" in input) {
+            const form = await new Response(input.multipart.body, {
+              headers: { "Content-Type": input.multipart.contentType }
+            }).formData();
+            captured.push({ model, isMultipart: true, contentType: input.multipart.contentType, form });
+            return { image: jpegB64 };
+          }
+          captured.push({ model, isMultipart: false, input });
+          return { image: pngB64 };
+        }
+      }
+    };
+
+    // flux-1-schnell: MUST send JSON { prompt, steps }, NO num_steps, NO width, NO height
+    const schnellResp = await handleGatewayRequest(
+      new Request("https://gw.example/v1/images/generate", {
+        method: "POST",
+        headers: { Authorization: "Bearer tok-w11", "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "@cf/black-forest-labs/flux-1-schnell",
+          prompt: "dramatic mountain dawn",
+          width: 1275,
+          height: 713,
+          steps: 4
+        })
+      }),
+      env,
+      { nowFn: () => NOW_MS, jwksCache: new JwksCache() }
+    );
+    assert.equal(schnellResp.status, 200);
+    assert.equal(schnellResp.headers.get("X-Sandy-Image-Model"), "@cf/black-forest-labs/flux-1-schnell");
+    assert.ok(Number(schnellResp.headers.get("X-Sandy-Image-Seed")) > 0);
+    assert.equal(captured[0].isMultipart, false);
+    assert.equal(captured[0].model, "@cf/black-forest-labs/flux-1-schnell");
+    assert.equal(captured[0].input.steps, 4);
+    assert.equal("num_steps" in captured[0].input, false);
+    assert.equal("width" in captured[0].input, false);
+    assert.equal("height" in captured[0].input, false);
+
+    // flux-2-klein-4b: MUST use multipart FormData Response, align width/height to 16, include seed, omit steps, support input_image_0
+    const kleinResp = await handleGatewayRequest(
+      new Request("https://gw.example/v1/images/generate", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer tok-w11",
+          "Content-Type": "application/json",
+          Accept: "image/*"
+        },
+        body: JSON.stringify({
+          model: "@cf/black-forest-labs/flux-2-klein-4b",
+          prompt: "cyberpunk street reflection",
+          width: 1275,
+          height: 713,
+          steps: 6,
+          seed: 4242,
+          image: pngB64
+        })
+      }),
+      env,
+      { nowFn: () => NOW_MS, jwksCache: new JwksCache() }
+    );
+    assert.equal(kleinResp.status, 200);
+    assert.equal(kleinResp.headers.get("Content-Type"), "image/jpeg");
+    assert.equal(kleinResp.headers.get("X-Sandy-Image-Model"), "@cf/black-forest-labs/flux-2-klein-4b");
+    assert.equal(kleinResp.headers.get("X-Sandy-Image-Seed"), "4242");
+    assert.equal(captured[1].isMultipart, true);
+    assert.ok(captured[1].contentType.includes("multipart/form-data"));
+    assert.equal(captured[1].form.get("prompt"), "cyberpunk street reflection");
+    assert.equal(Number(captured[1].form.get("width")) % 16, 0);
+    assert.equal(Number(captured[1].form.get("height")) % 16, 0);
+    assert.equal(captured[1].form.get("seed"), "4242");
+    assert.equal(captured[1].form.get("steps"), null);
+    assert.ok(captured[1].form.get("input_image_0") instanceof Blob);
+
+    // flux-2-dev: MUST use multipart FormData Response and clamp steps to 1..28
+    const devResp = await handleGatewayRequest(
+      new Request("https://gw.example/v1/images/generations", {
+        method: "POST",
+        headers: { Authorization: "Bearer tok-w11", "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "@cf/black-forest-labs/flux-2-dev",
+          prompt: "ultra realistic coastal lighthouse",
+          width: 1280,
+          height: 720,
+          steps: 40,
+          seed: 7919
+        })
+      }),
+      env,
+      { nowFn: () => NOW_MS, jwksCache: new JwksCache() }
+    );
+    assert.equal(devResp.status, 200);
+    assert.equal(captured[2].isMultipart, true);
+    assert.equal(captured[2].model, "@cf/black-forest-labs/flux-2-dev");
+    assert.equal(captured[2].form.get("steps"), "28");
+    assert.equal(captured[2].form.get("seed"), "7919");
+
+    // phoenix-1.0: sends JSON width/height aligned to 16, guidance, num_steps <= 25, seed, and negative_prompt
+    const phoenixResp = await handleGatewayRequest(
+      new Request("https://gw.example/v1/images/generations", {
+        method: "POST",
+        headers: { Authorization: "Bearer tok-w11", "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "@cf/leonardo/phoenix-1.0",
+          prompt: "epic lighthouse storm",
+          negative_prompt: "blurry, watermark",
+          width: 1020,
+          height: 1020,
+          steps: 6,
+          seed: 9001
+        })
+      }),
+      env,
+      { nowFn: () => NOW_MS, jwksCache: new JwksCache() }
+    );
+    assert.equal(phoenixResp.status, 200);
+    assert.equal(captured[3].isMultipart, false);
+    assert.equal(captured[3].model, "@cf/leonardo/phoenix-1.0");
+    assert.equal(captured[3].input.width % 16, 0);
+    assert.equal(captured[3].input.height % 16, 0);
+    assert.equal(captured[3].input.num_steps, 18);
+    assert.equal(captured[3].input.seed, 9001);
+    assert.equal(captured[3].input.negative_prompt, "blurry, watermark");
+  });
 });

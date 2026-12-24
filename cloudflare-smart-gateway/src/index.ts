@@ -92,6 +92,7 @@ export async function handleGatewayRequest(
     path === "/v1/models" ||
     path === "/v1/chat/completions" ||
     path === "/v1/images/generations" ||
+    path === "/v1/images/generate" ||
     path === "/v1/audio/speech";
 
   if (!isProtectedRoute) {
@@ -105,6 +106,7 @@ export async function handleGatewayRequest(
     method === "POST" &&
     (path === "/v1/chat/completions" ||
       path === "/v1/images/generations" ||
+      path === "/v1/images/generate" ||
       path === "/v1/audio/speech");
 
   const authResult = await runVerificationPipeline(request, env, {
@@ -271,7 +273,7 @@ export async function handleGatewayRequest(
     });
   }
 
-  if (method === "POST" && path === "/v1/images/generations") {
+  if (method === "POST" && (path === "/v1/images/generations" || path === "/v1/images/generate")) {
     let body: ImageGenerationRequestBody;
     try {
       body = (await request.json()) as ImageGenerationRequestBody;
@@ -289,7 +291,8 @@ export async function handleGatewayRequest(
         authHeaders
       );
     }
-    const resp = await handleImageGeneration(body, env);
+    const wantsRawImage = (request.headers.get("Accept") ?? "").toLowerCase().includes("image/");
+    const resp = await handleImageGeneration(body, env, { returnRawBytes: wantsRawImage });
     return withExtraHeaders(resp, authHeaders);
   }
 

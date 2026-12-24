@@ -32,9 +32,11 @@ class VideoGenerationWorker(
         val container = AppContainer.getInstance(applicationContext)
         val dao = container.database.mediaJobDao()
         val job = dao.getJobById(jobId) ?: return Result.failure()
+        if (job.status == "COMPLETED") return Result.success()
 
         ImageGenerationWorker.ensureChannel(applicationContext)
-        runCatching { setForeground(createForegroundInfo(jobId, "Chronos Deep Thinking...", 4)) }
+        var highestProgress = maxOf(job.progressPercent, 4)
+        runCatching { setForeground(createForegroundInfo(jobId, "Chronos Deep Thinking...", highestProgress)) }
 
         val initialGatewayUrl = runCatching {
             val prefs = container.preferencesRepository.preferencesFlow.first()
@@ -50,8 +52,10 @@ class VideoGenerationWorker(
         )
 
         val updateStage: suspend (String, Int, String) -> Unit = { status, progress, msg ->
-            dao.updateProgress(jobId, status, msg, progress)
-            runCatching { setForeground(createForegroundInfo(jobId, msg, progress)) }
+            val nextPct = maxOf(highestProgress, progress.coerceIn(0, 100))
+            highestProgress = nextPct
+            dao.updateProgress(jobId, status, msg, nextPct)
+            runCatching { setForeground(createForegroundInfo(jobId, msg, nextPct)) }
         }
 
         return try {
@@ -115,12 +119,13 @@ class VideoGenerationWorker(
                         )
                     )
                 }
+                val singleFrameNote = if (out.usedSingleKeyframeFallback) " • $SINGLE_KEYFRAME_BANNER_MARKER" else ""
                 dao.markCompleted(
                     id = jobId,
                     outputPath = out.file.absolutePath,
                     thumbnailPath = null,
                     modelUsed = out.provenanceChip,
-                    message = "${out.plan.title}$durationSuffix"
+                    message = "${out.plan.title}$durationSuffix$singleFrameNote"
                 )
                 postDoneNotification(jobId, "Video Ready", "${out.plan.title}$durationSuffix — tap to watch.")
                 Result.success(Data.Builder().putString(KEY_JOB_ID, jobId).build())
@@ -194,6 +199,7 @@ class VideoGenerationWorker(
         const val KEY_THINKING_LEVEL = "thinking_level"
         const val KEY_VOICEOVER_MUTED = "voiceover_muted"
         const val KEY_ERROR = "error"
+        const val SINGLE_KEYFRAME_BANNER_MARKER = "Single-keyframe fallback"
         private const val CHANNEL_ID = "super_mixed_media_jobs"
 
         fun enqueue(

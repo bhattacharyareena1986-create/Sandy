@@ -48,7 +48,7 @@ class LuminaApexXEngine(
         styleHint: String? = null,
         referenceImagePath: String? = null,
         thinkingLevel: com.example.data.models.ThinkingLevelOption = com.example.data.models.ThinkingLevelOption.AUTO_3_GEAR,
-        onStage: (progress: Int, statusLabel: String, thinkingBrief: String?) -> Unit = { _, _, _ -> }
+        onStage: suspend (progress: Int, statusLabel: String, thinkingBrief: String?) -> Unit = { _, _, _ -> }
     ): Result<LuminaGenerationResult> {
         val aspect = LuminaAspectSpec.fromLabel(aspectRatioLabel)
 
@@ -65,7 +65,7 @@ class LuminaApexXEngine(
         onStage(24, "Sketching ${fused.detectedGenre.displayLabel}...", blueprint.thinkingSummary)
 
         // Stage 2: Multi-Engine Routing (Nano Banana :generateContent -> Cloudflare 2026 Roster -> Pollinations Flux)
-        val routed = router.routeAndGenerate(
+        var routed = router.routeAndGenerate(
             blueprint = blueprint,
             aspect = aspect,
             referenceImagePath = referenceImagePath,
@@ -74,11 +74,50 @@ class LuminaApexXEngine(
             onStage = { pct, label -> onStage(pct, label, blueprint.thinkingSummary) }
         )
 
+        // Stage 3: Vision self-audit + strict max 1 auto-retry on HIGH / EXTREME_SUPER_POWERFUL
+        var activeBlueprint = blueprint
+        val shouldSelfAudit = routed.isSuccess &&
+            (thinkingLevel == com.example.data.models.ThinkingLevelOption.HIGH ||
+                thinkingLevel == com.example.data.models.ThinkingLevelOption.EXTREME_SUPER_POWERFUL) &&
+            fused.qualityRubric.isNotBlank()
+        if (shouldSelfAudit) {
+            val firstOut = routed.getOrThrow()
+            var retriesUsed = 0
+            if (retriesUsed < VisionQualityRefiner.MAX_AUTO_RETRIES) {
+                val critique = refiner.critiqueAndUpgrade(
+                    imageFile = firstOut.file,
+                    originalPrompt = activeBlueprint.masterPromptEn,
+                    qualityRubric = fused.qualityRubric
+                )
+                val usedRealVision = critique.auditorUsed != "Local Refiner"
+                if (usedRealVision && (!critique.passesRubric || critique.qualityScore < VisionQualityRefiner.AUTO_RETRY_SCORE_THRESHOLD)) {
+                    retriesUsed++
+                    onStage(88, "Refining image via Vision Audit (score ${critique.qualityScore}/10)...", critique.detectedDefects)
+                    val upgradedBlueprint = activeBlueprint.copy(
+                        masterPromptEn = critique.upgradedPrompt,
+                        thinkingSummary = "${activeBlueprint.thinkingSummary} • Audit fix: ${critique.detectedDefects}".take(200)
+                    )
+                    val retryOut = router.routeAndGenerate(
+                        blueprint = upgradedBlueprint,
+                        aspect = aspect,
+                        referenceImagePath = referenceImagePath,
+                        preferredModelOrder = fused.modelRoutingOrder,
+                        thinkingLevel = thinkingLevel,
+                        onStage = { pct, label -> onStage(maxOf(88, pct), label, upgradedBlueprint.thinkingSummary) }
+                    )
+                    if (retryOut.isSuccess) {
+                        routed = retryOut
+                        activeBlueprint = upgradedBlueprint
+                    }
+                }
+            }
+        }
+
         return routed.map { out ->
             val tierSuffix = if (out.tierLabel.isNotBlank()) " • ${out.tierLabel}" else ""
             LuminaGenerationResult(
                 file = out.file,
-                blueprint = blueprint,
+                blueprint = activeBlueprint,
                 backendModel = out.backendModel,
                 tierLabel = out.tierLabel,
                 provenanceChip = "${out.backendModel}$tierSuffix",
@@ -89,8 +128,9 @@ class LuminaApexXEngine(
 
     suspend fun auditAndUpgradePrompt(
         imageFile: File,
-        originalPrompt: String
-    ): VisionAuditCritique = refiner.critiqueAndUpgrade(imageFile, originalPrompt)
+        originalPrompt: String,
+        qualityRubric: String? = null
+    ): VisionAuditCritique = refiner.critiqueAndUpgrade(imageFile, originalPrompt, qualityRubric)
 
     companion object {
         const val ENGINE_ID = "lumina_apex_x"

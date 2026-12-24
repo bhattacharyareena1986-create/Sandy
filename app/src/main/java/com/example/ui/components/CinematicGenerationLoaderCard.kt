@@ -27,6 +27,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -44,6 +47,7 @@ import com.example.ui.theme.rememberReducedMotion
 
 /**
  * Smooth cinematic shimmer + orbiting gradient pulse card for active Video & Image generation jobs.
+ * Guarantees displayed progress never animates backward for the same [jobKey].
  */
 @Composable
 fun CinematicGenerationLoaderCard(
@@ -53,10 +57,16 @@ fun CinematicGenerationLoaderCard(
     aspectRatioFloat: Float = 16f / 9f,
     subtitle: String = "Running in background • Safe to switch tabs",
     modifier: Modifier = Modifier,
-    testTag: String = "video_job_progress_card"
+    testTag: String = "video_job_progress_card",
+    jobKey: String? = null
 ) {
     val reducedMotion = rememberReducedMotion()
-    val safeProgress = progressPercent.coerceIn(0, 100)
+    var highWaterProgress by remember(jobKey) { mutableIntStateOf(progressPercent.coerceIn(0, 100)) }
+    val clampedIncoming = progressPercent.coerceIn(0, 100)
+    if (clampedIncoming > highWaterProgress) {
+        highWaterProgress = clampedIncoming
+    }
+    val safeProgress = highWaterProgress
     val transition = rememberInfiniteTransition(label = "cinematic_gen_loader")
     val shimmerOffset by transition.animateFloat(
         initialValue = -1f,

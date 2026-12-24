@@ -10,7 +10,10 @@ data class ChronosGenerationResult(
     val plan: CinemaProductionPlan,
     val backendLabel: String,
     val provenanceChip: String,
-    val usedSilentFallbackToStoryboard: Boolean
+    val usedSilentFallbackToStoryboard: Boolean,
+    val usedSingleKeyframeFallback: Boolean = false,
+    val fallbackBannerMessage: String? = null,
+    val omniInteractionId: String? = null
 )
 
 /**
@@ -78,7 +81,8 @@ class ChronosApexVEngine(
             aspectRatio = aspectRatio,
             durationSeconds = safeDuration,
             requestedGenre = genre,
-            thinkingLevel = thinkingLevel
+            thinkingLevel = thinkingLevel,
+            voiceoverMuted = voiceoverMuted
         )
         val plan = fused.plan
         val chapterNote = if (fused.chapters.size > 1) " • ${fused.chapters.size} chapters" else ""
@@ -107,7 +111,10 @@ class ChronosApexVEngine(
                 plan = plan,
                 backendLabel = out.backendLabel,
                 provenanceChip = "Engine: $DISPLAY_NAME • Core: ${out.backendLabel}",
-                usedSilentFallbackToStoryboard = out.usedSilentFallbackToStoryboard
+                usedSilentFallbackToStoryboard = out.usedSilentFallbackToStoryboard,
+                usedSingleKeyframeFallback = out.usedSingleKeyframeFallback,
+                fallbackBannerMessage = out.fallbackBannerMessage,
+                omniInteractionId = out.omniInteractionId
             )
         }
     }

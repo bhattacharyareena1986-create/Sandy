@@ -184,10 +184,10 @@ class LocalFirstAuthAndBackupTest {
             IllegalStateException("28444: Developer console is not set up correctly")
         ) as GoogleSignInOutcome.Error
         assertEquals("DEV_CONSOLE_MISMATCH_28444", devConsole28444.code)
-        assertTrue(devConsole28444.message.contains("com.aistudio.supermixed.qxmkzv"))
+        assertTrue(devConsole28444.message.contains("com.sandyos.supermixed.app"))
 
         val visibilityError = GoogleAuthCoordinator.mapCredentialException(
-            SecurityException("Unknown calling package name 'com.aistudio.supermixed.qxmkzv'")
+            SecurityException("Unknown calling package name 'com.sandyos.supermixed.app'")
         ) as GoogleSignInOutcome.Error
         assertEquals("PLAY_SERVICES_VISIBILITY_ERROR", visibilityError.code)
         assertTrue(visibilityError.message.contains("com.google.android.gms"))

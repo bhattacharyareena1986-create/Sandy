@@ -90,6 +90,10 @@ class StoryboardMp4Renderer(
     }
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
+    @Volatile
+    var lastRenderUsedSingleKeyframeFallback: Boolean = false
+        private set
+
     suspend fun render(
         plan: CinemaProductionPlan,
         aspectRatio: String,
@@ -102,6 +106,7 @@ class StoryboardMp4Renderer(
         onStage: suspend (status: String, progress: Int, message: String) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
         VideoRenderPipeline.withExclusiveRenderSession {
+            lastRenderUsedSingleKeyframeFallback = false
             runCatching {
                 val (videoW, videoH) = VideoRenderPipeline.resolveAlignedDimensions(aspectRatio)
                 val aspectSpec = when (aspectRatio.trim()) {
@@ -129,15 +134,21 @@ class StoryboardMp4Renderer(
                 try {
                     // Step 1: Generate cohesive HD AI keyframes with 2x exponential backoff (1500ms, 3000ms)
                     val totalScenes = plan.scenes.size
+                    val gatewayBaseUrl = gatewayBaseUrlProvider().trim().trimEnd('/')
+                    val hasGatewayAuth = gatewayBaseUrl.startsWith("https://", ignoreCase = true) &&
+                        resolveGatewayCredential(forceRefresh = false) != null
                     val hasCloudImageKey = !credentialStore.getPaidGeminiKey().isNullOrBlank() ||
                         (!credentialStore.getCloudflareAccountId().isNullOrBlank() &&
-                            !credentialStore.getCloudflareAiToken().isNullOrBlank())
-                    val maxUniqueFetches = if (hasCloudImageKey || keyframeGenerator != null) MAX_UNIQUE_KEYFRAMES else 2
+                            !credentialStore.getCloudflareAiToken().isNullOrBlank()) ||
+                        !credentialStore.getPollinationsApiKey().isNullOrBlank() ||
+                        hasGatewayAuth
+                    val maxUniqueFetches = if (hasCloudImageKey || keyframeGenerator != null) totalScenes else 4
                     val generatedByPrompt = linkedMapOf<String, File>()
-                    val realAiFiles = ArrayList<File>(MAX_UNIQUE_KEYFRAMES)
+                    val realAiFiles = ArrayList<File>(totalScenes)
                     val frameFiles = ArrayList<File>(totalScenes)
                     var lastKeyframeError: Throwable? = null
                     val frameIsReused = ArrayList<Boolean>(totalScenes)
+                    val baseSeed = (plan.title.hashCode() * 31) and 0x7FFFFFFF
 
                     for ((idx, scene) in plan.scenes.withIndex()) {
                         val promptKey = if (idx == 0 && !referenceImagePath.isNullOrBlank()) {
@@ -158,8 +169,9 @@ class StoryboardMp4Renderer(
                             continue
                         }
 
-                        val pct = 14 + (((realAiFiles.size + 1).toFloat() / minOf(totalScenes, maxUniqueFetches).coerceAtLeast(1)) * 44f).toInt()
+                        val pct = 14 + (((idx + 1).toFloat() / totalScenes.coerceAtLeast(1)) * 44f).toInt()
                         onStage("GENERATING_FRAMES", pct.coerceIn(14, 58), "Generating AI visuals (${idx + 1}/$totalScenes)...")
+                        val sceneSeed = ((baseSeed + idx * 7919) and 0x7FFFFFFF).let { if (it <= 0) 1 else it }
                         val blueprint = VisualBlueprint(
                             detectedLanguage = "English",
                             intentMode = if (idx == 0 && !referenceImagePath.isNullOrBlank()) {
@@ -181,11 +193,17 @@ class StoryboardMp4Renderer(
                                 imageRouter.routeAndGenerate(
                                     blueprint = blueprint,
                                     aspect = aspectSpec,
-                                    referenceImagePath = if (idx == 0) referenceImagePath else null
+                                    referenceImagePath = if (idx == 0) referenceImagePath else null,
+                                    seed = sceneSeed
                                 ).map { it.file }
                             }
                             if (res.isSuccess) break
                             lastKeyframeError = res.exceptionOrNull()
+                            val errText = lastKeyframeError?.localizedMessage.orEmpty()
+                            if (errText.contains("429") && !hasCloudImageKey && realAiFiles.isNotEmpty()) {
+                                onStage("GENERATING_FRAMES", pct.coerceIn(14, 58), "Free limit hit — using distinct crop-pan framing...")
+                                break
+                            }
                             if (attempt < backoffMs.size && keyframeGenerator == null) {
                                 delay(backoffMs[attempt])
                             } else if (attempt < backoffMs.size && keyframeGenerator != null) {
@@ -261,11 +279,17 @@ class StoryboardMp4Renderer(
                         frameFiles.add(pool[frameFiles.size % pool.size])
                         frameIsReused.add(true)
                     }
+                    val singleKeyframeCropMode = realAiFiles.size == 1 && totalScenes > 1
+                    lastRenderUsedSingleKeyframeFallback = singleKeyframeCropMode && !hasCloudImageKey
 
-                    // Step 2: Synthesize voiceover audio (or clean digital silence when muted)
+                    // Step 2: Synthesize voiceover audio (or clean digital silence when muted or scenic-only)
                     val expectedTotalDurationMs = sceneDurationsMs.sum().coerceAtLeast(5_000L)
-                    val audioFiles = if (voiceoverMuted) {
-                        onStage("SYNTHESIZING_AUDIO", 64, "Voiceover muted — clean silent audio bed...")
+                    val hasAnyNarration = !voiceoverMuted && plan.scenes.any {
+                        NarrationSanitizer.sanitizeForSpeech(it.narrationText, 260).isNotBlank()
+                    }
+                    val audioFiles = if (!hasAnyNarration) {
+                        val msg = if (voiceoverMuted) "Voiceover muted — clean silent audio bed..." else "Scenic visuals — clean silent audio bed..."
+                        onStage("SYNTHESIZING_AUDIO", 64, msg)
                         List<File?>(plan.scenes.size) { null }
                     } else {
                         onStage("SYNTHESIZING_AUDIO", 60, "Synthesizing 44.1kHz stereo narration...")
@@ -282,6 +306,20 @@ class StoryboardMp4Renderer(
                         )
                     }
 
+                    // Extend individual visual shot duration whenever spoken TTS audio exceeds nominal shot length
+                    // so ZERO words are ever truncated mid-syllable.
+                    val effectiveSceneDurationsMs = sceneDurationsMs.mapIndexed { idx, baseDurMs ->
+                        val wavFile = audioFiles.getOrNull(idx)
+                        if (wavFile != null && wavFile.exists() && wavFile.length() > 44L) {
+                            val audioMs = runCatching {
+                                ChronosAudioMixer.measureWavDurationMs(wavFile.readBytes())
+                            }.getOrDefault(0L)
+                            if (audioMs > 0L) maxOf(baseDurMs, audioMs + 400L) else baseDurMs
+                        } else {
+                            baseDurMs
+                        }
+                    }
+
                     // Step 3: Chunked <=60s chapter H.264/AAC encoding with streaming 2-bitmap memory safety
                     val chapterMp4Files = ArrayList<File>(resolvedChapters.size)
                     val totalChapters = resolvedChapters.size.coerceAtLeast(1)
@@ -290,7 +328,7 @@ class StoryboardMp4Renderer(
                         val chapterFrames = chapter.sceneIndices.map { frameFiles[it] }
                         val chapterReusedFlags = chapter.sceneIndices.map { frameIsReused.getOrElse(it) { false } }
                         val chapterAudios = chapter.sceneIndices.map { audioFiles.getOrNull(it) }
-                        val chapterDurationsMs = chapter.sceneIndices.map { sceneDurationsMs[it] }
+                        val chapterDurationsMs = chapter.sceneIndices.map { effectiveSceneDurationsMs[it] }
                         val chapterOut = File(tempDir, "chapter_${chapter.chapterIndex}.mp4")
 
                         val basePct = 68 + ((cIdx * 24) / totalChapters)
@@ -309,6 +347,8 @@ class StoryboardMp4Renderer(
                                 genre = resolvedGenre,
                                 width = videoW,
                                 height = videoH,
+                                voiceoverMuted = voiceoverMuted,
+                                singleKeyframeCropMode = singleKeyframeCropMode,
                                 onProgress = { ratio ->
                                     val p = (basePct + (ratio * spanPct)).toInt().coerceIn(68, 92)
                                     onStage("RENDERING_MP4", p, "Rendering $chapterLabel (${(ratio * 100).toInt()}%)...")
@@ -331,6 +371,7 @@ class StoryboardMp4Renderer(
                     onStage("RENDERING_MP4", 91, "Preparing final cinema stream...")
                     val outMp4 = File(MediaExportHelper.videosDir(context), "chronos_${UUID.randomUUID()}.mp4")
                     onStage("RENDERING_MP4", 94, "Applying VFX shaders & stitching MP4...")
+                    val effectiveTotalDurationMs = effectiveSceneDurationsMs.sum().coerceAtLeast(expectedTotalDurationMs)
                     try {
                         VideoRenderPipeline.stitchChaptersWithMedia3(
                             context = context,
@@ -338,7 +379,7 @@ class StoryboardMp4Renderer(
                             outputFile = outMp4,
                             genre = resolvedGenre,
                             applyGlEffect = true,
-                            expectedTotalDurationMs = expectedTotalDurationMs
+                            expectedTotalDurationMs = effectiveTotalDurationMs
                         )
                     } catch (t: Throwable) {
                         com.example.diagnostics.ForensicErrorStore.record(
@@ -446,6 +487,11 @@ class StoryboardMp4Renderer(
                 val elapsedMs = android.os.SystemClock.elapsedRealtime() - startMs
                 val budgetExceeded = elapsedMs >= totalAudioBudgetMs
                 val cleanLine = NarrationSanitizer.sanitizeForSpeech(scene.narrationText, 260)
+                if (cleanLine.isBlank()) {
+                    results.add(null)
+                    onProgress(idx, scenes.size)
+                    continue
+                }
                 val cached = narrationCache[cleanLine]
                 if (cached != null && cached.exists() && cached.length() > 44L) {
                     results.add(cached)
@@ -465,7 +511,18 @@ class StoryboardMp4Renderer(
                     continue
                 }
 
-                val wavOk = if (usableTts && tts != null && cleanLine.isNotEmpty()) {
+                val sceneDurMs = sceneDurationsMs.getOrElse(idx) { 5_000L }
+                val wordCount = cleanLine.split(Regex("\\s+")).count { it.isNotBlank() }
+                val targetWps = wordCount.toFloat() / (sceneDurMs / 1_000f).coerceAtLeast(1f)
+                val speechRate = when {
+                    targetWps > 2.4f -> 1.15f
+                    targetWps > 2.0f -> 1.08f
+                    targetWps < 1.3f -> 0.95f
+                    else -> 1.0f
+                }.coerceIn(0.95f, 1.15f)
+
+                val wavOk = if (usableTts && tts != null) {
+                    runCatching { tts.setSpeechRate(speechRate) }
                     withTimeoutOrNull(14_000L) {
                         suspendCancellableCoroutine<Boolean> { cont ->
                             val uttId = "chronos_vo_${idx + 1}_${System.nanoTime()}"
@@ -489,19 +546,18 @@ class StoryboardMp4Renderer(
                 } else false
 
                 if (wavOk && wavFile.exists() && wavFile.length() > 44L) {
-                    if (cleanLine.isNotEmpty()) narrationCache[cleanLine] = wavFile
+                    narrationCache[cleanLine] = wavFile
                     results.add(wavFile)
                 } else {
-                    if (cleanLine.isNotEmpty()) {
-                        com.example.diagnostics.ForensicErrorStore.record(
-                            screenTag = "VideoStudio",
-                            module = "TTS_AUDIO",
-                            summary = "Scene ${idx + 1} voiceover synthesis failed or timed out (usableTts=$usableTts, lang=$languageTag)",
-                            providerOrModel = "AndroidTTS"
-                        )
-                    }
+                    com.example.diagnostics.ForensicErrorStore.record(
+                        screenTag = "VideoStudio",
+                        module = "TTS_AUDIO",
+                        summary = "Scene ${idx + 1} voiceover synthesis failed or timed out (usableTts=$usableTts, lang=$languageTag)",
+                        providerOrModel = "AndroidTTS"
+                    )
                     var meloDecodedWav: File? = null
-                    if (canTryMelo && initialGatewayCred != null && cleanLine.isNotEmpty()) {
+                    val meloCred = if (canTryMelo) initialGatewayCred else null
+                    if (meloCred != null) {
                         meloDecodedWav = withTimeoutOrNull(14_000L) {
                             runCatching {
                                 fun executeMeloCall(bearerToken: String): Pair<Int, File?> {
@@ -531,9 +587,9 @@ class StoryboardMp4Renderer(
                                     }
                                 }
 
-                                var (code, decoded) = executeMeloCall(initialGatewayCred.token)
+                                var (code, decoded) = executeMeloCall(meloCred.token)
                                 if (code == 401 &&
-                                    initialGatewayCred.authMode == SmartGatewayAdapter.AUTH_MODE_FIREBASE_JWT
+                                    meloCred.authMode == SmartGatewayAdapter.AUTH_MODE_FIREBASE_JWT
                                 ) {
                                     val refreshed = resolveGatewayCredential(forceRefresh = true)
                                     if (refreshed != null) {
@@ -730,6 +786,8 @@ class StoryboardMp4Renderer(
         genre: ChronosGenre,
         width: Int,
         height: Int,
+        voiceoverMuted: Boolean,
+        singleKeyframeCropMode: Boolean,
         onProgress: suspend (Float) -> Unit
     ) {
         val parentDir = outputFile.parentFile ?: context.cacheDir
@@ -744,6 +802,8 @@ class StoryboardMp4Renderer(
                 frameReusedFlags = frameReusedFlags,
                 width = width,
                 height = height,
+                voiceoverMuted = voiceoverMuted,
+                singleKeyframeCropMode = singleKeyframeCropMode,
                 onProgress = onProgress
             )
             if (framesWritten <= 0 || !rawVideoFile.exists() || rawVideoFile.length() <= 1_000L) {
@@ -796,10 +856,16 @@ class StoryboardMp4Renderer(
         frameReusedFlags: List<Boolean>,
         width: Int,
         height: Int,
+        voiceoverMuted: Boolean,
+        singleKeyframeCropMode: Boolean,
         onProgress: suspend (Float) -> Unit
     ): Int {
-        val fps = 15
-        val bitRate = if (width >= 1280) 3_000_000 else 2_200_000
+        val fps = 24
+        val bitRate = when {
+            maxOf(width, height) >= 1920 -> 8_000_000
+            width >= 1280 || height >= 1280 -> 4_500_000
+            else -> 3_500_000
+        }
         val videoFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
@@ -834,7 +900,7 @@ class StoryboardMp4Renderer(
             ((durMs * fps) / 1_000.0).roundToInt().coerceAtLeast(fps * 2)
         }
         val totalFrames = sceneFrameCounts.sum().coerceAtLeast(1)
-        val fadeFrames = (fps * 0.45f).toInt().coerceAtLeast(4)
+        val fadeFrames = (fps * 0.6f).toInt().coerceAtLeast(6)
 
         var currentBmp: Bitmap? = null
         var nextBmp: Bitmap? = null
@@ -852,13 +918,15 @@ class StoryboardMp4Renderer(
                     null
                 }
 
-                // Subtle color-grade shift when reusing a keyframe across beats so cuts feel intentional
-                val colorGradeShift = if (frameReusedFlags.getOrElse(sceneIdx) { false }) {
-                    val shift = (sceneIdx % 3)
+                // Time-of-day color progression when reusing keyframes so cuts feel cinematic & distinct
+                val isReused = frameReusedFlags.getOrElse(sceneIdx) { false } || singleKeyframeCropMode
+                val colorGradeShift = if (isReused) {
+                    val shift = (sceneIdx % 4)
                     val mat = android.graphics.ColorMatrix().apply {
                         when (shift) {
-                            1 -> setScale(1.04f, 1.01f, 0.96f, 1.0f) // subtle warm grade
-                            2 -> setScale(0.96f, 1.00f, 1.05f, 1.0f) // subtle cool grade
+                            1 -> setScale(1.05f, 1.01f, 0.94f, 1.0f) // golden hour warm
+                            2 -> setScale(0.95f, 0.99f, 1.06f, 1.0f) // twilight cool
+                            3 -> setScale(1.02f, 0.98f, 0.96f, 1.0f) // soft amber dusk
                             else -> setSaturation(1.08f)
                         }
                     }
@@ -866,6 +934,7 @@ class StoryboardMp4Renderer(
                 } else {
                     null
                 }
+                val cropVariant = if (isReused) sceneIdx % 4 else -1
 
                 val sceneFrames = sceneFrameCounts[sceneIdx]
                 for (f in 0 until sceneFrames) {
@@ -874,18 +943,25 @@ class StoryboardMp4Renderer(
                     try {
                         canvas.drawColor(Color.BLACK)
                         framePaint.colorFilter = colorGradeShift
-                        drawKenBurnsFrame(canvas, bmp, width, height, scene.cameraMotion, t, framePaint, 255)
+                        drawKenBurnsFrame(canvas, bmp, width, height, scene.cameraMotion, t, framePaint, 255, cropVariant)
                         val upcoming = nextBmp
                         if (upcoming != null && f >= sceneFrames - fadeFrames) {
                             val alpha = (((f - (sceneFrames - fadeFrames)).toFloat() / fadeFrames) * 255f)
                                 .toInt().coerceIn(0, 255)
                             framePaint.colorFilter = null
-                            drawKenBurnsFrame(canvas, upcoming, width, height, scenes[sceneIdx + 1].cameraMotion, 0f, framePaint, alpha)
+                            val nextCropVariant = if (frameReusedFlags.getOrElse(sceneIdx + 1) { false } || singleKeyframeCropMode) {
+                                (sceneIdx + 1) % 4
+                            } else {
+                                -1
+                            }
+                            drawKenBurnsFrame(canvas, upcoming, width, height, scenes[sceneIdx + 1].cameraMotion, 0f, framePaint, alpha, nextCropVariant)
                         }
                         framePaint.colorFilter = null
-                        val cleanSubtitle = NarrationSanitizer.sanitizeForSubtitle(scene.subtitleText)
-                        if (cleanSubtitle.isNotBlank()) {
-                            drawSubtitleBar(canvas, width, height, cleanSubtitle, subPaint, subBgPaint)
+                        if (!voiceoverMuted && scene.narrationText.isNotBlank()) {
+                            val cleanSubtitle = NarrationSanitizer.sanitizeForSubtitle(scene.subtitleText, ChronosSuperMixedFusionDirector.MAX_SUBTITLE_CHARS)
+                            if (cleanSubtitle.isNotBlank()) {
+                                drawSubtitleBar(canvas, width, height, cleanSubtitle, subPaint, subBgPaint)
+                            }
                         }
                     } finally {
                         inputSurface.unlockCanvasAndPost(canvas)
@@ -1060,14 +1136,21 @@ class StoryboardMp4Renderer(
         width: Int,
         height: Int,
         motion: CameraMotion,
-        t: Float,
+        rawT: Float,
         paint: Paint,
-        alpha: Int
+        alpha: Int,
+        cropVariant: Int = -1
     ) {
+        val tClamped = rawT.coerceIn(0f, 1f)
+        // Smoothstep cubic ease-in-out for cinema-grade camera glide
+        val t = tClamped * tClamped * (3f - 2f * tClamped)
+        val extraZoom = if (cropVariant >= 0) 0.14f else 0f
         val zoom = when (motion) {
-            CameraMotion.ZOOM_IN_SLOW -> 1.0f + 0.14f * t
-            CameraMotion.ZOOM_OUT_SLOW -> 1.14f - 0.14f * t
-            else -> 1.12f
+            CameraMotion.ZOOM_IN_SLOW, CameraMotion.PUSH_IN -> 1.0f + extraZoom + 0.14f * t
+            CameraMotion.ZOOM_OUT_SLOW, CameraMotion.PULL_OUT -> 1.14f + extraZoom - 0.14f * t
+            CameraMotion.ORBIT_DRIFT -> 1.10f + extraZoom + 0.05f * kotlin.math.sin(t * Math.PI).toFloat()
+            CameraMotion.LOCKED_CINEMA -> 1.02f + extraZoom + 0.02f * t
+            else -> 1.12f + extraZoom
         }
         val baseScale = maxOf(width.toFloat() / bmp.width, height.toFloat() / bmp.height)
         val drawW = bmp.width * baseScale * zoom
@@ -1075,14 +1158,31 @@ class StoryboardMp4Renderer(
         val extraX = (drawW - width).coerceAtLeast(0f)
         val extraY = (drawH - height).coerceAtLeast(0f)
 
+        val anchorX = when (cropVariant) {
+            0 -> 0.15f
+            1 -> 0.85f
+            2 -> 0.50f
+            3 -> 0.28f
+            else -> 0.50f
+        }
+        val anchorY = when (cropVariant) {
+            0 -> 0.22f
+            1 -> 0.72f
+            2 -> 0.18f
+            3 -> 0.68f
+            else -> 0.50f
+        }
+
         val offsetX = when (motion) {
-            CameraMotion.PAN_LEFT_TO_RIGHT -> -extraX * t
-            CameraMotion.PAN_RIGHT_TO_LEFT -> -extraX * (1f - t)
-            else -> -extraX * 0.5f
+            CameraMotion.PAN_LEFT_TO_RIGHT, CameraMotion.PAN_RIGHT -> -extraX * t
+            CameraMotion.PAN_RIGHT_TO_LEFT, CameraMotion.PAN_LEFT -> -extraX * (1f - t)
+            CameraMotion.ORBIT_DRIFT -> -extraX * (0.5f + 0.35f * kotlin.math.sin(t * Math.PI * 2.0).toFloat()).coerceIn(0f, 1f)
+            else -> -extraX * anchorX
         }
         val offsetY = when (motion) {
-            CameraMotion.DRIFT_UP -> -extraY * (1f - t)
-            else -> -extraY * 0.5f
+            CameraMotion.DRIFT_UP, CameraMotion.TILT_UP -> -extraY * (1f - t)
+            CameraMotion.ORBIT_DRIFT -> -extraY * (0.5f + 0.22f * kotlin.math.cos(t * Math.PI * 2.0).toFloat()).coerceIn(0f, 1f)
+            else -> -extraY * anchorY
         }
 
         paint.alpha = alpha

@@ -33,6 +33,7 @@ object ChronosAudioMixer {
     /** -1.5 dBFS ceiling (10^(-1.5/20) ≈ 0.841395). */
     const val LIMITER_CEILING_LINEAR = 0.841395
     const val FADE_MS = 25L
+    const val TAIL_FADE_MS = 120L
 
     /**
      * Parses a 16-bit RIFF/WAVE file payload cleanly without throwing on trailing metadata chunks.
@@ -80,9 +81,20 @@ object ChronosAudioMixer {
     }
 
     /**
+     * Measures exact spoken audio duration in milliseconds from a 16-bit RIFF/WAVE buffer.
+     * Returns 0L if invalid or empty.
+     */
+    fun measureWavDurationMs(wavBytes: ByteArray): Long {
+        val pcm = decodeWavPcm16(wavBytes) ?: return 0L
+        val frames = pcm.samples.size / pcm.channels.coerceIn(1, 2)
+        if (frames <= 0 || pcm.sampleRateHz <= 0) return 0L
+        return (frames.toLong() * 1_000L) / pcm.sampleRateHz.toLong()
+    }
+
+    /**
      * Converts any mono/stereo 8k–96k PCM stream into exact 44,100 Hz stereo via linear interpolation
-     * followed by a 2-pole gentle low-pass anti-aliasing filter, smooth 25ms fade-in/fade-out per clip,
-     * and an RMS peak limiter / soft-clipping guard capped at `-1.5 dBFS`.
+     * followed by a 2-pole gentle low-pass anti-aliasing filter, smooth 25ms fade-in + 120ms exponential
+     * fade-out per clip, and an RMS peak limiter / soft-clipping guard capped at `-1.5 dBFS`.
      *
      * Background bed is strictly pure digital silence (`0`) — zero synthetic sine-wave drones.
      */
@@ -97,7 +109,8 @@ object ChronosAudioMixer {
         val totalStereoFrames = ((totalMs * STANDARD_SAMPLE_RATE) / 1_000L).toInt().coerceAtLeast(1)
         val outShorts = ShortArray(totalStereoFrames * STANDARD_CHANNELS)
 
-        val fadeFrames = ((STANDARD_SAMPLE_RATE * FADE_MS) / 1_000L).toInt().coerceAtLeast(1)
+        val fadeInFrames = ((STANDARD_SAMPLE_RATE * FADE_MS) / 1_000L).toInt().coerceAtLeast(1)
+        val fadeOutFrames = ((STANDARD_SAMPLE_RATE * TAIL_FADE_MS) / 1_000L).toInt().coerceAtLeast(1)
         val ceilingSample = 32767.0 * LIMITER_CEILING_LINEAR
         val targetRms = 32767.0 * 0.22 // comfortable, crisp speech loudness (~-13 dBFS RMS)
 
@@ -124,12 +137,17 @@ object ChronosAudioMixer {
                         val rmsNorm = if (rms > 250.0) (targetRms / rms) else peakNorm
                         val normGain = minOf(peakNorm, rmsNorm).coerceIn(0.25, 3.5)
 
+                        val effFadeOut = minOf(fadeOutFrames, copyFrames / 3).coerceAtLeast(1)
                         for (f in 0 until copyFrames) {
-                            val env = minOf(
-                                1.0,
-                                f.toDouble() / fadeFrames.toDouble(),
-                                (copyFrames - 1 - f).toDouble() / fadeFrames.toDouble()
-                            ).coerceIn(0.0, 1.0)
+                            val envIn = (f.toDouble() / fadeInFrames.toDouble()).coerceIn(0.0, 1.0)
+                            val rem = copyFrames - 1 - f
+                            val envOut = if (rem < effFadeOut) {
+                                val norm = (rem.toDouble() / effFadeOut.toDouble()).coerceIn(0.0, 1.0)
+                                norm * norm
+                            } else {
+                                1.0
+                            }
+                            val env = minOf(envIn, envOut)
                             val rawL = resampled[f * 2].toDouble() * normGain * env
                             val rawR = resampled[f * 2 + 1].toDouble() * normGain * env
                             outShorts[(cursorFrame + f) * 2] = softLimitSample(rawL, ceilingSample)

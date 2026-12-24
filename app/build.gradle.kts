@@ -15,7 +15,7 @@ android {
   compileSdk { version = release(36) { minorApiLevel = 1 } }
 
   defaultConfig {
-    applicationId = "com.aistudio.supermixed.qxmkzv"
+    applicationId = "com.sandyos.supermixed.app"
     minSdk = 24
     targetSdk = 36
     versionCode = 1
@@ -39,7 +39,10 @@ android {
     buildConfigField("String", "GROQ_API_KEY", getSecret("GROQ_API_KEY"))
     buildConfigField("String", "MISTRAL_API_KEY", getSecret("MISTRAL_API_KEY"))
     buildConfigField("String", "CEREBRAS_API_KEY", getSecret("CEREBRAS_API_KEY"))
-    buildConfigField("String", "MANUAL_GOOGLE_WEB_CLIENT_ID", getSecret("MANUAL_GOOGLE_WEB_CLIENT_ID"))
+    val manualWebClientId = System.getenv("MANUAL_GOOGLE_WEB_CLIENT_ID")?.takeIf { it.isNotBlank() }
+      ?: localProperties.getProperty("MANUAL_GOOGLE_WEB_CLIENT_ID")?.takeIf { it.isNotBlank() }
+      ?: "348151557212-rai2b6c3dpa938mg8e37knoogk3mb27d.apps.googleusercontent.com"
+    buildConfigField("String", "MANUAL_GOOGLE_WEB_CLIENT_ID", "\"$manualWebClientId\"")
     buildConfigField("String", "DEFAULT_SMART_GATEWAY_URL", getSecret("DEFAULT_SMART_GATEWAY_URL"))
   }
 

@@ -8,17 +8,43 @@ import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 
+enum class ChronosAudioMode(val wireName: String) {
+    SCENIC_AMBIENT("SCENIC_AMBIENT"),
+    NARRATED("NARRATED"),
+    DIALOGUE("DIALOGUE");
+
+    companion object {
+        fun parse(raw: String?, fallback: ChronosAudioMode = NARRATED): ChronosAudioMode =
+            entries.firstOrNull { it.wireName.equals(raw?.trim(), ignoreCase = true) } ?: fallback
+    }
+}
+
 enum class CameraMotion(val wireName: String) {
     ZOOM_IN_SLOW("ZOOM_IN_SLOW"),
     ZOOM_OUT_SLOW("ZOOM_OUT_SLOW"),
     PAN_LEFT_TO_RIGHT("PAN_LEFT_TO_RIGHT"),
     PAN_RIGHT_TO_LEFT("PAN_RIGHT_TO_LEFT"),
-    DRIFT_UP("DRIFT_UP");
+    DRIFT_UP("DRIFT_UP"),
+    PUSH_IN("PUSH_IN"),
+    PULL_OUT("PULL_OUT"),
+    PAN_LEFT("PAN_LEFT"),
+    PAN_RIGHT("PAN_RIGHT"),
+    TILT_UP("TILT_UP"),
+    ORBIT_DRIFT("ORBIT_DRIFT"),
+    LOCKED_CINEMA("LOCKED_CINEMA");
 
     companion object {
-        fun parse(raw: String?, fallbackIndex: Int): CameraMotion =
-            entries.firstOrNull { it.wireName.equals(raw?.trim(), ignoreCase = true) }
-                ?: entries[fallbackIndex % entries.size]
+        fun parse(raw: String?, fallbackIndex: Int): CameraMotion {
+            val clean = raw?.trim().orEmpty()
+            return entries.firstOrNull { it.wireName.equals(clean, ignoreCase = true) }
+                ?: when (clean.uppercase()) {
+                    "DOLLY_IN" -> PUSH_IN
+                    "DOLLY_OUT" -> PULL_OUT
+                    "ORBIT" -> ORBIT_DRIFT
+                    "STATIC", "LOCKED" -> LOCKED_CINEMA
+                    else -> entries[fallbackIndex % entries.size]
+                }
+        }
     }
 }
 
@@ -28,7 +54,11 @@ data class CinemaScene(
     val visualPromptEn: String,
     val cameraMotion: CameraMotion,
     val narrationText: String,
-    val subtitleText: String
+    val subtitleText: String,
+    val lightingMood: String = "",
+    val colorGradePreset: String = "",
+    val audioMode: ChronosAudioMode = ChronosAudioMode.NARRATED,
+    val soundscapeCue: String = ""
 )
 
 data class CinemaProductionPlan(
@@ -36,7 +66,9 @@ data class CinemaProductionPlan(
     val detectedLanguage: String,
     val visualStyleLock: String,
     val scenes: List<CinemaScene>,
-    val usedFallbackDirector: Boolean = false
+    val usedFallbackDirector: Boolean = false,
+    val audioMode: ChronosAudioMode = ChronosAudioMode.NARRATED,
+    val brainMode: String = "DETERMINISTIC_FALLBACK"
 )
 
 /**
@@ -175,28 +207,53 @@ class CinemaDirectorBrain(
         secPerScene: Int
     ): CinemaProductionPlan {
         val lang = detectLanguage(cleanPrompt)
-        val styleLock = "Consistent cinematic film photography, rich natural color grade, soft atmospheric depth, coherent protagonist and lighting across all shots, $aspectRatio framing, zero watermarks."
+        val styleLock = "Consistent cinematic film photography, rich natural color grade, soft atmospheric depth, coherent subject and lighting across all shots, $aspectRatio framing, zero watermarks."
+        val isScenicOnly = ChronosSuperMixedFusionDirector.isVisualScenicPromptWithoutStory(cleanPrompt)
         val sentences = cleanPrompt
             .split(Regex("[.!?।\\n]+"))
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .ifEmpty { listOf(cleanPrompt.ifBlank { "A peaceful sunrise over misty mountains" }) }
+            .map { NarrationSanitizer.cleanNarrationForSpeech(it).trim() }
+            .filter { it.isNotEmpty() && !ChronosSuperMixedFusionDirector.looksLikeCameraDirectionOnly(it) }
 
+        val shotProgressions = listOf(
+            "sweeping wide establishing vista from a high vantage point",
+            "low-angle foreground silhouette framing depth into the environment",
+            "lateral tracking mid-shot revealing rich surface textures and movement",
+            "intimate macro close-up capturing light glinting across key details",
+            "sun-drenched golden-hour side angle with atmospheric volumetric haze",
+            "overhead aerial drift showing expansive scale and natural patterns",
+            "over-the-shoulder perspective drawing focus toward the distant horizon",
+            "crisp backlit rim-light frame with drifting particles in the air",
+            "reflective mirror-surface composition at twilight blue hour",
+            "gentle upward tilt emphasizing vertical scale and open sky",
+            "quiet medium-wide counterbalance shot bathed in soft amber glow",
+            "serene pulled-back closing tableau fading gently into horizon mist"
+        )
+
+        var previousNarration = ""
         val scenes = (0 until sceneCount).map { idx ->
-            val narration = sentences[idx % sentences.size].take(220)
-            val beatLabel = when {
-                idx == 0 -> "opening establishing wide shot"
-                idx == sceneCount - 1 -> "final emotional closing shot"
-                idx % 2 == 0 -> "medium storytelling frame with expressive lighting"
-                else -> "close-up cinematic detail shot"
+            val rawNarration = if (isScenicOnly || sentences.isEmpty()) {
+                ""
+            } else if (idx < sentences.size) {
+                sentences[idx].take(200)
+            } else {
+                ""
             }
+            val narration = if (rawNarration.equals(previousNarration, ignoreCase = true)) {
+                ""
+            } else {
+                rawNarration
+            }
+            if (narration.isNotBlank()) previousNarration = narration
+            val subtitle = if (narration.isBlank()) "" else NarrationSanitizer.sanitizeForSubtitle(narration, maxChars = 90)
+            val shotDescriptor = shotProgressions[idx % shotProgressions.size]
+            val baseSubject = cleanPrompt.ifBlank { "A peaceful sunrise over misty mountains" }
             CinemaScene(
                 sceneIndex = idx + 1,
                 durationSec = secPerScene,
-                visualPromptEn = "$cleanPrompt, scene ${idx + 1} of $sceneCount, $beatLabel. Style lock: $styleLock",
+                visualPromptEn = "$baseSubject, $shotDescriptor, distinct composition variation ${idx + 1}. Style lock: $styleLock",
                 cameraMotion = CameraMotion.entries[idx % CameraMotion.entries.size],
                 narrationText = narration,
-                subtitleText = narration.take(120)
+                subtitleText = subtitle
             )
         }
 
@@ -228,11 +285,11 @@ class CinemaDirectorBrain(
               "scenes": [
                 {
                   "scene_index": 1,
-                  "duration_sec": 6,
-                  "visual_prompt_en": "Detailed English frame prompt for FLUX/Nano Banana with visual_style_lock woven in.",
+                  "duration_sec": 5,
+                  "visual_prompt_en": "Detailed English frame prompt for a genuinely DISTINCT visual shot with visual_style_lock woven in.",
                   "camera_motion": "ZOOM_IN_SLOW | ZOOM_OUT_SLOW | PAN_LEFT_TO_RIGHT | PAN_RIGHT_TO_LEFT | DRIFT_UP",
-                  "narration_text": "Natural spoken narration matching the user's requested language (Bengali, Hindi, or English).",
-                  "subtitle_text": "Short clean subtitle text."
+                  "narration_text": "Natural spoken narration matching the user's language (zero camera directions, zero repetition, or empty string \"\" for pure scenic visuals).",
+                  "subtitle_text": "Short clean subtitle (<=90 chars), or empty string \"\" when narration_text is empty."
                 }
               ]
             }

@@ -48,7 +48,9 @@ enum class LuminaAestheticGenre(
 data class LuminaFusedDirection(
     val blueprint: VisualBlueprint,
     val detectedGenre: LuminaAestheticGenre,
-    val modelRoutingOrder: List<String>
+    val modelRoutingOrder: List<String>,
+    val qualityRubric: String = "",
+    val brainMode: String = "DETERMINISTIC_FALLBACK"
 )
 
 /**
@@ -76,13 +78,14 @@ class LuminaSuperMixedFusionDirector(
         val genre = detectGenre(rawPrompt, if (exactAuto) null else styleHint)
         val explicitStyle = resolveExplicitStyleHint(styleHint, genre)
 
-        val baseBlueprint = promptDirector.direct(
+        val masterPlan = promptDirector.directMasterPlan(
             rawPrompt = rawPrompt.trim().take(MAX_USER_PROMPT_CHARS),
             styleHint = explicitStyle,
             aspectRatioLabel = aspectRatioLabel,
             hasReferenceImage = hasReferenceImage,
             thinkingLevel = thinkingLevel
         )
+        val baseBlueprint = masterPlan.blueprint
 
         val enrichedPrompt = buildEnrichedPrompt(
             baseMasterPrompt = baseBlueprint.masterPromptEn,
@@ -109,7 +112,9 @@ class LuminaSuperMixedFusionDirector(
         return LuminaFusedDirection(
             blueprint = enrichedBlueprint,
             detectedGenre = genre,
-            modelRoutingOrder = routingOrder
+            modelRoutingOrder = routingOrder,
+            qualityRubric = masterPlan.qualityRubric,
+            brainMode = masterPlan.brainMode
         )
     }
 

@@ -18,7 +18,6 @@ import com.example.R
 import com.example.di.AppContainer
 import com.example.multimodal.image.LuminaApexXEngine
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.runBlocking
 import java.util.UUID
 
 typealias LuminaImageWorker = ImageGenerationWorker
@@ -33,10 +32,12 @@ class ImageGenerationWorker(
         val container = AppContainer.getInstance(applicationContext)
         val dao = container.database.mediaJobDao()
         val job = dao.getJobById(jobId) ?: return Result.failure()
+        if (job.status == "COMPLETED") return Result.success()
 
         ensureChannel(applicationContext)
-        runCatching { setForeground(createForegroundInfo(jobId, "Lumina Deep Thinking...", 8)) }
-        dao.updateProgress(jobId, "DEEP_THINKING", "Lumina Deep Thinking...", 8)
+        val initialProgress = maxOf(job.progressPercent, 8)
+        runCatching { setForeground(createForegroundInfo(jobId, "Lumina Deep Thinking...", initialProgress)) }
+        dao.updateProgress(jobId, "DEEP_THINKING", "Lumina Deep Thinking...", initialProgress)
 
         val initialGatewayUrl = runCatching {
             val prefs = container.preferencesRepository.preferencesFlow.first()
@@ -63,11 +64,9 @@ class ImageGenerationWorker(
             onStage = { pct, label, brief ->
                 val stageStatus = if (pct < 24) "DEEP_THINKING" else "GENERATING_FRAMES"
                 val encodedMessage = if (!brief.isNullOrBlank()) "$label||$brief" else label
-                runBlocking {
-                    runCatching {
-                        dao.updateProgress(jobId, stageStatus, encodedMessage, pct)
-                        setForeground(createForegroundInfo(jobId, label, pct))
-                    }
+                runCatching {
+                    dao.updateProgress(jobId, stageStatus, encodedMessage, pct)
+                    setForeground(createForegroundInfo(jobId, label, pct))
                 }
             }
         )

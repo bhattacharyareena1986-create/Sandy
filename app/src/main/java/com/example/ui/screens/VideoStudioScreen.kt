@@ -141,11 +141,25 @@ fun VideoStudioScreen(
         context.getSharedPreferences("chronos_studio_prefs", android.content.Context.MODE_PRIVATE)
     }
     var prompt by remember { mutableStateOf("") }
-    var aspectRatio by remember { mutableStateOf("16:9") }
-    var durationSec by remember { mutableIntStateOf(30) }
-    var selectedGenre by remember { mutableStateOf(ChronosGenre.AUTO) }
+    var aspectRatio by remember(videoPrefs) {
+        mutableStateOf(videoPrefs.getString("aspect_ratio", "16:9")?.takeIf { it.isNotBlank() } ?: "16:9")
+    }
+    var durationSec by remember(videoPrefs) {
+        mutableIntStateOf(videoPrefs.getInt("duration_sec", 30).coerceIn(5, 600))
+    }
+    var selectedGenre by remember(videoPrefs) {
+        val saved = videoPrefs.getString("selected_genre", null)
+        mutableStateOf(ChronosGenre.entries.firstOrNull { it.name == saved } ?: ChronosGenre.AUTO)
+    }
     var voiceoverMuted by remember(videoPrefs) {
-        mutableStateOf(videoPrefs.getBoolean("voiceover_muted", false))
+        val savedAudioPref = videoPrefs.getString("audio_mode_preference", null)
+        mutableStateOf(
+            when (savedAudioPref) {
+                "SCENIC_AMBIENT", "MUTED" -> true
+                "NARRATED" -> false
+                else -> videoPrefs.getBoolean("voiceover_muted", false)
+            }
+        )
     }
     var thinkingLevel by remember(context) {
         mutableStateOf(ThinkingLevelPreferences.load(context, ThinkingLevelMode.VIDEO))
@@ -385,17 +399,34 @@ fun VideoStudioScreen(
                             progressPercent = job.progressPercent,
                             aspectRatioFloat = ratioFloat,
                             subtitle = "Rendering in background • Safe to switch tabs",
-                            testTag = "video_job_progress_card"
+                            testTag = "video_job_progress_card",
+                            jobKey = job.id
                         )
                     } else if (job.status == "COMPLETED" && !job.outputFilePath.isNullOrBlank()) {
                         val mp4 = File(job.outputFilePath)
                         if (mp4.exists() && mp4.length() > 10_000L) {
-                            VideoPlayerCard(
-                                videoFile = mp4,
-                                title = job.prompt,
-                                modelBadge = job.modelUsed.ifBlank { ChronosApexVEngine.DISPLAY_NAME },
-                                aspectRatio = job.aspectRatio
-                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                VideoPlayerCard(
+                                    videoFile = mp4,
+                                    title = job.prompt,
+                                    modelBadge = job.modelUsed.ifBlank { ChronosApexVEngine.DISPLAY_NAME },
+                                    aspectRatio = job.aspectRatio
+                                )
+                                if (job.statusMessage.contains(ChronosVideoWorker.SINGLE_KEYFRAME_BANNER_MARKER, ignoreCase = true)) {
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.secondaryContainer,
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier.fillMaxWidth().testTag("video_single_keyframe_banner")
+                                    ) {
+                                        Text(
+                                            text = "Free tier rate-limited to 1 keyframe — animated with multi-angle crop-pan & color shifts. Add a free Cloudflare Workers AI token in Settings for multi-scene HD visuals.",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                        )
+                                    }
+                                }
+                            }
                         } else {
                             Surface(
                                 color = MaterialTheme.colorScheme.errorContainer,
@@ -627,7 +658,10 @@ fun VideoStudioScreen(
                     listOf("16:9" to "Landscape (16:9)", "9:16" to "Portrait (9:16)", "1:1" to "Square (1:1)").forEach { (ratio, label) ->
                         FilterChip(
                             selected = aspectRatio == ratio,
-                            onClick = { aspectRatio = ratio },
+                            onClick = {
+                                aspectRatio = ratio
+                                videoPrefs.edit().putString("aspect_ratio", ratio).apply()
+                            },
                             label = { Text(label) },
                             modifier = Modifier.minimumInteractiveComponentSize()
                         )
@@ -642,7 +676,10 @@ fun VideoStudioScreen(
                     ChronosGenre.entries.forEach { genre ->
                         FilterChip(
                             selected = selectedGenre == genre,
-                            onClick = { selectedGenre = genre },
+                            onClick = {
+                                selectedGenre = genre
+                                videoPrefs.edit().putString("selected_genre", genre.name).apply()
+                            },
                             label = { Text(genre.displayLabel) },
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
@@ -659,7 +696,10 @@ fun VideoStudioScreen(
                     VIDEO_DURATIONS.forEach { (sec, label) ->
                         FilterChip(
                             selected = durationSec == sec,
-                            onClick = { durationSec = sec },
+                            onClick = {
+                                durationSec = sec
+                                videoPrefs.edit().putInt("duration_sec", sec).apply()
+                            },
                             label = { Text(label) },
                             modifier = Modifier.minimumInteractiveComponentSize()
                         )
@@ -692,7 +732,10 @@ fun VideoStudioScreen(
                         checked = voiceoverMuted,
                         onCheckedChange = { checked ->
                             voiceoverMuted = checked
-                            videoPrefs.edit().putBoolean("voiceover_muted", checked).apply()
+                            videoPrefs.edit()
+                                .putBoolean("voiceover_muted", checked)
+                                .putString("audio_mode_preference", if (checked) "SCENIC_AMBIENT" else "NARRATED")
+                                .apply()
                         },
                         modifier = Modifier.testTag("video_voiceover_mute_switch")
                     )

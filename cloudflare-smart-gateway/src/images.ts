@@ -1,11 +1,15 @@
 /**
  * Cloudflare Workers AI Free Multimodal handlers ($0.00 / 10,000 daily Neurons).
- *  - LUMINA APEX-X : `@cf/black-forest-labs/flux-1-schnell` -> `flux-2-klein-4b` -> `@cf/leonardo/phoenix-1.0`
+ *  - LUMINA APEX-X :
+ *      `@cf/black-forest-labs/flux-2-klein-4b` (multipart FormData wrapped in Response)
+ *      `@cf/black-forest-labs/flux-2-dev` (multipart FormData wrapped in Response, steps 1..28)
+ *      `@cf/leonardo/lucid-origin` & `@cf/leonardo/phoenix-1.0` (JSON with guidance, num_steps, seed)
+ *      `@cf/black-forest-labs/flux-1-schnell` (JSON strictly { prompt, steps })
  *  - CHRONOS APEX-V: `@cf/myshell-ai/melotts` free TTS boost
  */
 
 import type { GatewayEnv } from "./providers.js";
-import { jsonResponse } from "./security.js";
+import { buildCorsHeaders, jsonResponse } from "./security.js";
 
 export interface ImageGenerationRequestBody {
   prompt?: string;
@@ -13,8 +17,12 @@ export interface ImageGenerationRequestBody {
   width?: number;
   height?: number;
   steps?: number;
+  guidance?: number;
+  seed?: number;
   negative_prompt?: string;
   image?: string;
+  images?: string[];
+  input_images?: string[];
 }
 
 export interface SpeechRequestBody {
@@ -24,38 +32,181 @@ export interface SpeechRequestBody {
   language?: string;
 }
 
+export interface ImageHandlerOptions {
+  returnRawBytes?: boolean;
+}
+
 const IMAGE_MODEL_CHAIN = [
-  "@cf/black-forest-labs/flux-1-schnell",
   "@cf/black-forest-labs/flux-2-klein-4b",
+  "@cf/black-forest-labs/flux-2-dev",
+  "@cf/leonardo/lucid-origin",
+  "@cf/black-forest-labs/flux-1-schnell",
   "@cf/leonardo/phoenix-1.0"
 ] as const;
 
 const TTS_MODEL = "@cf/myshell-ai/melotts";
 
-function toBase64(data: unknown): string | null {
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.byteLength; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+function base64ToBytes(b64: string): Uint8Array | null {
+  const cleaned = b64.trim().replace(/^data:[^;]+;base64,/, "");
+  if (!cleaned) return null;
+  try {
+    const binary = atob(cleaned);
+    const out = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      out[i] = binary.charCodeAt(i);
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+function toBase64AndBytes(data: unknown): { b64: string; bytes: Uint8Array } | null {
   if (typeof data === "string" && data.trim().length > 0) {
-    return data.trim();
+    const b64 = data.trim().replace(/^data:[^;]+;base64,/, "");
+    const bytes = base64ToBytes(b64);
+    if (bytes && bytes.byteLength > 0) return { b64, bytes };
+    return null;
   }
   if (data && typeof data === "object") {
     const obj = data as { image?: unknown; audio?: unknown };
-    if (typeof obj.image === "string" && obj.image.trim().length > 0) return obj.image.trim();
-    if (typeof obj.audio === "string" && obj.audio.trim().length > 0) return obj.audio.trim();
+    if (typeof obj.image === "string" && obj.image.trim().length > 0) {
+      return toBase64AndBytes(obj.image);
+    }
+    if (typeof obj.audio === "string" && obj.audio.trim().length > 0) {
+      return toBase64AndBytes(obj.audio);
+    }
   }
   if (data instanceof Uint8Array || data instanceof ArrayBuffer) {
     const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
-    let binary = "";
-    const chunk = 0x8000;
-    for (let i = 0; i < bytes.byteLength; i += chunk) {
-      binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
-    }
-    return btoa(binary);
+    if (bytes.byteLength === 0) return null;
+    return { b64: bytesToBase64(bytes), bytes };
   }
   return null;
 }
 
+export function detectImageMimeFromBytes(bytes: Uint8Array): string {
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (
+    bytes.length >= 4 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47
+  ) {
+    return "image/png";
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return "image/webp";
+  }
+  return "image/png";
+}
+
+function collectReferenceImages(body: ImageGenerationRequestBody): string[] {
+  const list: string[] = [];
+  if (typeof body.image === "string" && body.image.trim().length > 0) {
+    list.push(body.image.trim());
+  }
+  if (Array.isArray(body.images)) {
+    for (const item of body.images) {
+      if (typeof item === "string" && item.trim().length > 0) list.push(item.trim());
+    }
+  }
+  if (Array.isArray(body.input_images)) {
+    for (const item of body.input_images) {
+      if (typeof item === "string" && item.trim().length > 0) list.push(item.trim());
+    }
+  }
+  return list.slice(0, 4);
+}
+
+function align16(val: number): number {
+  const clamped = Math.max(256, Math.min(Math.floor(val), 1280));
+  const rounded = Math.round(clamped / 16) * 16;
+  return Math.max(256, Math.min(rounded, 1280));
+}
+
+function resolveUniqueSeed(rawSeed?: number): number {
+  if (typeof rawSeed === "number" && Number.isFinite(rawSeed)) {
+    const normalized = Math.floor(Math.abs(rawSeed)) & 0x7fffffff;
+    return normalized > 0 ? normalized : 1;
+  }
+  const buf = new Uint32Array(1);
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    crypto.getRandomValues(buf);
+    return (buf[0] & 0x7fffffff) || 1;
+  }
+  return ((Date.now() ^ Math.floor(Math.random() * 0x7fffffff)) & 0x7fffffff) || 1;
+}
+
+export function buildFlux2MultipartInput(params: {
+  prompt: string;
+  width: number;
+  height: number;
+  seed: number;
+  guidance: number;
+  includeSteps: boolean;
+  steps: number;
+  refImagesB64: string[];
+}): { multipart: { body: ReadableStream<Uint8Array>; contentType: string } } {
+  const form = new FormData();
+  form.set("prompt", params.prompt);
+  form.set("width", String(params.width));
+  form.set("height", String(params.height));
+  form.set("seed", String(params.seed));
+  form.set("guidance", String(params.guidance));
+  if (params.includeSteps) {
+    form.set("steps", String(Math.max(1, Math.min(Math.floor(params.steps), 28))));
+  }
+  params.refImagesB64.slice(0, 4).forEach((b64, idx) => {
+    const bytes = base64ToBytes(b64);
+    if (bytes && bytes.byteLength > 0) {
+      const mime = detectImageMimeFromBytes(bytes);
+      const ext = mime === "image/jpeg" ? "jpg" : mime === "image/webp" ? "webp" : "png";
+      const copy = new Uint8Array(bytes.byteLength);
+      copy.set(bytes);
+      form.set(`input_image_${idx}`, new Blob([copy], { type: mime }), `ref_${idx}.${ext}`);
+    }
+  });
+
+  const formResponse = new Response(form);
+  const contentType = formResponse.headers.get("content-type") ?? "multipart/form-data";
+  if (!formResponse.body) {
+    throw new Error("Failed to create multipart FormData body stream.");
+  }
+  return {
+    multipart: {
+      body: formResponse.body,
+      contentType
+    }
+  };
+}
+
 export async function handleImageGeneration(
   body: ImageGenerationRequestBody,
-  env: GatewayEnv
+  env: GatewayEnv,
+  options: ImageHandlerOptions = {}
 ): Promise<Response> {
   const prompt = (body.prompt ?? "").trim();
   if (!prompt) {
@@ -78,24 +229,36 @@ export async function handleImageGeneration(
     );
   }
 
-  const safeSteps =
+  const rawSteps =
     typeof body.steps === "number" && Number.isFinite(body.steps)
-      ? Math.max(4, Math.min(Math.floor(body.steps), 8))
+      ? Math.floor(body.steps)
       : 4;
-  const requestedWidth =
+  const schnellSteps = Math.max(1, Math.min(rawSteps, 8));
+  const flux2DevSteps = Math.max(1, Math.min(rawSteps <= 8 ? rawSteps * 3 : rawSteps, 28));
+  const guidance =
+    typeof body.guidance === "number" && Number.isFinite(body.guidance)
+      ? Math.max(1, Math.min(body.guidance, 15))
+      : 4.0;
+  const alignedWidth =
     typeof body.width === "number" && Number.isFinite(body.width)
-      ? Math.max(256, Math.min(Math.floor(body.width), 1280))
+      ? align16(body.width)
       : 1024;
-  const requestedHeight =
+  const alignedHeight =
     typeof body.height === "number" && Number.isFinite(body.height)
-      ? Math.max(256, Math.min(Math.floor(body.height), 1280))
+      ? align16(body.height)
       : 1024;
+  const seed = resolveUniqueSeed(body.seed);
   const negativePrompt = (body.negative_prompt ?? "").trim();
-  const refImageB64 = (body.image ?? "").trim();
+  const refImages = collectReferenceImages(body);
   const preferred = (body.model ?? "").trim();
 
-  const ordered = refImageB64
-    ? [preferred, "@cf/black-forest-labs/flux-2-klein-4b", ...IMAGE_MODEL_CHAIN]
+  const ordered = refImages.length > 0
+    ? [
+        preferred,
+        "@cf/black-forest-labs/flux-2-klein-4b",
+        "@cf/black-forest-labs/flux-2-dev",
+        ...IMAGE_MODEL_CHAIN
+      ]
     : [preferred, ...IMAGE_MODEL_CHAIN];
   const candidates = ordered
     .filter((m) => m && m.startsWith("@cf/"))
@@ -104,31 +267,81 @@ export async function handleImageGeneration(
   let lastError = "Image generation failed.";
   for (const model of candidates) {
     try {
-      const inputs: Record<string, unknown> = {
-        prompt,
-        width: requestedWidth,
-        height: requestedHeight
-      };
-      if (model.includes("flux-1-schnell") || model.includes("flux-2")) {
-        inputs.num_steps = safeSteps;
-      } else {
-        inputs.num_steps = Math.min(safeSteps * 3, 25);
-        if (negativePrompt) inputs.negative_prompt = negativePrompt;
-      }
-      if (refImageB64 && model.includes("flux-2")) {
-        inputs.image = refImageB64;
-      }
-      const result = await aiBinding.run(model, inputs);
-      const b64 = toBase64(result);
-      if (b64) {
-        return jsonResponse({
-          created: Math.floor(Date.now() / 1000),
-          engine: "LUMINA APEX-X",
-          backend_model: model,
-          model_used: model,
-          free_tier: true,
-          data: [{ b64_json: b64 }]
+      let inputs: Record<string, unknown>;
+      if (model.includes("flux-1-schnell")) {
+        inputs = {
+          prompt,
+          steps: schnellSteps
+        };
+      } else if (model.includes("flux-2-dev")) {
+        inputs = buildFlux2MultipartInput({
+          prompt,
+          width: alignedWidth,
+          height: alignedHeight,
+          seed,
+          guidance,
+          includeSteps: true,
+          steps: flux2DevSteps,
+          refImagesB64: refImages
         });
+      } else if (model.includes("flux-2-klein")) {
+        inputs = buildFlux2MultipartInput({
+          prompt,
+          width: alignedWidth,
+          height: alignedHeight,
+          seed,
+          guidance,
+          includeSteps: false,
+          steps: 4,
+          refImagesB64: refImages
+        });
+      } else {
+        inputs = {
+          prompt,
+          width: alignedWidth,
+          height: alignedHeight,
+          guidance,
+          num_steps: Math.max(8, Math.min(rawSteps * 3, 25)),
+          seed,
+          ...(negativePrompt ? { negative_prompt: negativePrompt } : {})
+        };
+      }
+
+      const result = await aiBinding.run(model, inputs);
+      const parsed = toBase64AndBytes(result);
+      if (parsed) {
+        const mimeType = detectImageMimeFromBytes(parsed.bytes);
+        const extraHeaders: Record<string, string> = {
+          "X-Sandy-Image-Model": model,
+          "X-Sandy-Image-Seed": String(seed),
+          "X-Sandy-Image-Mime": mimeType
+        };
+        if (options.returnRawBytes) {
+          const outCopy = new Uint8Array(parsed.bytes.byteLength);
+          outCopy.set(parsed.bytes);
+          return new Response(outCopy, {
+            status: 200,
+            headers: {
+              ...buildCorsHeaders(),
+              ...extraHeaders,
+              "Content-Type": mimeType
+            }
+          });
+        }
+        return jsonResponse(
+          {
+            created: Math.floor(Date.now() / 1000),
+            engine: "LUMINA APEX-X",
+            backend_model: model,
+            model_used: model,
+            seed,
+            mime_type: mimeType,
+            free_tier: true,
+            data: [{ b64_json: parsed.b64 }]
+          },
+          200,
+          extraHeaders
+        );
       }
       lastError = `Model ${model} returned an empty image payload.`;
     } catch (err) {
@@ -170,15 +383,15 @@ export async function handleSpeechSynthesis(
       prompt: text.slice(0, 600),
       lang: allowedLang
     });
-    const b64 = toBase64(result);
-    if (!b64) {
+    const parsed = toBase64AndBytes(result);
+    if (!parsed) {
       return jsonResponse({ error: { message: "TTS returned empty audio payload." } }, 502);
     }
     return jsonResponse({
       created: Math.floor(Date.now() / 1000),
       engine: "CHRONOS APEX-V",
       backend_model: TTS_MODEL,
-      audio_b64: b64,
+      audio_b64: parsed.b64,
       format: "mp3"
     });
   } catch (err) {

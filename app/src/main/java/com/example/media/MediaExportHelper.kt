@@ -21,12 +21,61 @@ object MediaExportHelper {
     fun videosDir(context: Context): File =
         File(context.filesDir, "generated_videos").apply { if (!exists()) mkdirs() }
 
+    fun detectImageMimeAndExtension(headerBytes: ByteArray): Pair<String, String> {
+        if (headerBytes.size >= 3 &&
+            headerBytes[0] == 0xFF.toByte() &&
+            headerBytes[1] == 0xD8.toByte() &&
+            headerBytes[2] == 0xFF.toByte()
+        ) {
+            return "image/jpeg" to "jpg"
+        }
+        if (headerBytes.size >= 4 &&
+            headerBytes[0] == 0x89.toByte() &&
+            headerBytes[1] == 0x50.toByte() &&
+            headerBytes[2] == 0x4E.toByte() &&
+            headerBytes[3] == 0x47.toByte()
+        ) {
+            return "image/png" to "png"
+        }
+        if (headerBytes.size >= 12 &&
+            headerBytes[0] == 'R'.code.toByte() &&
+            headerBytes[1] == 'I'.code.toByte() &&
+            headerBytes[2] == 'F'.code.toByte() &&
+            headerBytes[3] == 'F'.code.toByte() &&
+            headerBytes[8] == 'W'.code.toByte() &&
+            headerBytes[9] == 'E'.code.toByte() &&
+            headerBytes[10] == 'B'.code.toByte() &&
+            headerBytes[11] == 'P'.code.toByte()
+        ) {
+            return "image/webp" to "webp"
+        }
+        return "image/png" to "png"
+    }
+
+    fun detectImageMimeAndExtension(file: File): Pair<String, String> {
+        val header = ByteArray(12)
+        val read = runCatching {
+            FileInputStream(file).use { it.read(header) }
+        }.getOrDefault(0)
+        return if (read >= 3) {
+            detectImageMimeAndExtension(header.copyOf(read))
+        } else {
+            when (file.extension.lowercase()) {
+                "jpg", "jpeg" -> "image/jpeg" to "jpg"
+                "webp" -> "image/webp" to "webp"
+                else -> "image/png" to "png"
+            }
+        }
+    }
+
     fun saveImageFileToGallery(context: Context, sourceFile: File, displayName: String? = null): Result<Uri> =
         runCatching {
             require(sourceFile.exists() && sourceFile.length() > 0L) { "Image file not found." }
-            val ext = sourceFile.extension.lowercase().ifBlank { "png" }
-            val mime = if (ext == "jpg" || ext == "jpeg") "image/jpeg" else "image/png"
-            val name = displayName ?: "SuperMixed_${System.currentTimeMillis()}.$ext"
+            val (mime, ext) = detectImageMimeAndExtension(sourceFile)
+            val name = displayName?.let { raw ->
+                val base = raw.substringBeforeLast('.')
+                "$base.$ext"
+            } ?: "SuperMixed_${System.currentTimeMillis()}.$ext"
             val values = ContentValues().apply {
                 put(MediaStore.Images.Media.DISPLAY_NAME, name)
                 put(MediaStore.Images.Media.MIME_TYPE, mime)

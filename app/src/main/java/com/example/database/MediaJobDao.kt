@@ -22,7 +22,8 @@ interface MediaJobDao {
 
     @Query(
         "UPDATE media_jobs SET status = :status, statusMessage = :message, " +
-            "progressPercent = :progress, updatedAtEpochMs = :updatedAt WHERE id = :id"
+            "progressPercent = CASE WHEN :progress > progressPercent THEN :progress ELSE progressPercent END, " +
+            "updatedAtEpochMs = :updatedAt WHERE id = :id"
     )
     suspend fun updateProgress(
         id: String,
