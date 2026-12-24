@@ -184,6 +184,28 @@ class StoryboardMp4Renderer(
                             recommendedSteps = 4,
                             thinkingSummary = NarrationSanitizer.sanitizeForSubtitle(plan.title, 80)
                         )
+                        val genrePreferredModels = when (resolvedGenre) {
+                            ChronosGenre.ANIME_SAKUGA, ChronosGenre.VFX_ACTION -> listOf(
+                                ImageProviderRouter.CF_LUCID_ORIGIN,
+                                ImageProviderRouter.CF_PHOENIX,
+                                ImageProviderRouter.CF_FLUX_2_DEV,
+                                ImageProviderRouter.CF_FLUX_KLEIN_9B,
+                                ImageProviderRouter.CF_FLUX_SCHNELL
+                            )
+                            ChronosGenre.CINEMATIC_MOVIE, ChronosGenre.THREE_D_ANIMATION -> listOf(
+                                ImageProviderRouter.CF_FLUX_2_DEV,
+                                ImageProviderRouter.CF_FLUX_KLEIN_9B,
+                                ImageProviderRouter.CF_FLUX_KLEIN,
+                                ImageProviderRouter.CF_PHOENIX,
+                                ImageProviderRouter.CF_FLUX_SCHNELL
+                            )
+                            ChronosGenre.DOCUMENTARY, ChronosGenre.AUTO -> listOf(
+                                ImageProviderRouter.CF_FLUX_KLEIN_9B,
+                                ImageProviderRouter.CF_FLUX_2_DEV,
+                                ImageProviderRouter.CF_FLUX_KLEIN,
+                                ImageProviderRouter.CF_FLUX_SCHNELL
+                            )
+                        }
                         val backoffMs = longArrayOf(1_500L, 3_000L)
                         var res: Result<File> = Result.failure(IllegalStateException("Not started"))
                         for (attempt in 0..backoffMs.size) {
@@ -194,6 +216,7 @@ class StoryboardMp4Renderer(
                                     blueprint = blueprint,
                                     aspect = aspectSpec,
                                     referenceImagePath = if (idx == 0) referenceImagePath else null,
+                                    preferredModelOrder = genrePreferredModels,
                                     seed = sceneSeed
                                 ).map { it.file }
                             }

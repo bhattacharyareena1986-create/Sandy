@@ -14,6 +14,8 @@ import { buildCorsHeaders, jsonResponse } from "./security.js";
 export interface ImageGenerationRequestBody {
   prompt?: string;
   model?: string;
+  models?: string[];
+  strict_model?: boolean;
   width?: number;
   height?: number;
   steps?: number;
@@ -34,14 +36,16 @@ export interface SpeechRequestBody {
 
 export interface ImageHandlerOptions {
   returnRawBytes?: boolean;
+  nowFn?: () => number;
 }
 
-const IMAGE_MODEL_CHAIN = [
-  "@cf/black-forest-labs/flux-2-klein-4b",
+export const IMAGE_MODEL_CHAIN = [
   "@cf/black-forest-labs/flux-2-dev",
+  "@cf/black-forest-labs/flux-2-klein-9b",
+  "@cf/black-forest-labs/flux-2-klein-4b",
   "@cf/leonardo/lucid-origin",
-  "@cf/black-forest-labs/flux-1-schnell",
-  "@cf/leonardo/phoenix-1.0"
+  "@cf/leonardo/phoenix-1.0",
+  "@cf/black-forest-labs/flux-1-schnell"
 ] as const;
 
 const TTS_MODEL = "@cf/myshell-ai/melotts";
@@ -251,68 +255,80 @@ export async function handleImageGeneration(
   const negativePrompt = (body.negative_prompt ?? "").trim();
   const refImages = collectReferenceImages(body);
   const preferred = (body.model ?? "").trim();
+  const strictModel = body.strict_model === true && preferred.startsWith("@cf/");
 
-  const ordered = refImages.length > 0
-    ? [
-        preferred,
-        "@cf/black-forest-labs/flux-2-klein-4b",
-        "@cf/black-forest-labs/flux-2-dev",
-        ...IMAGE_MODEL_CHAIN
-      ]
-    : [preferred, ...IMAGE_MODEL_CHAIN];
-  const candidates = ordered
-    .filter((m) => m && m.startsWith("@cf/"))
-    .filter((m, idx, arr) => arr.indexOf(m) === idx);
+  const candidates = strictModel
+    ? [preferred]
+    : (
+        refImages.length > 0
+          ? [
+              preferred,
+              "@cf/black-forest-labs/flux-2-klein-9b",
+              "@cf/black-forest-labs/flux-2-klein-4b",
+              "@cf/black-forest-labs/flux-2-dev",
+              ...IMAGE_MODEL_CHAIN
+            ]
+          : [preferred, ...IMAGE_MODEL_CHAIN]
+      )
+        .filter((m) => m && m.startsWith("@cf/"))
+        .filter((m, idx, arr) => arr.indexOf(m) === idx);
+
+  const buildInputsForModel = (model: string, modelSeed: number): Record<string, unknown> => {
+    if (model.includes("flux-1-schnell")) {
+      return {
+        prompt,
+        steps: schnellSteps
+      };
+    }
+    if (model.includes("flux-2-dev")) {
+      return buildFlux2MultipartInput({
+        prompt,
+        width: alignedWidth,
+        height: alignedHeight,
+        seed: modelSeed,
+        guidance,
+        includeSteps: true,
+        steps: flux2DevSteps,
+        refImagesB64: refImages
+      });
+    }
+    if (model.includes("flux-2-klein")) {
+      return buildFlux2MultipartInput({
+        prompt,
+        width: alignedWidth,
+        height: alignedHeight,
+        seed: modelSeed,
+        guidance,
+        includeSteps: false,
+        steps: 4,
+        refImagesB64: refImages
+      });
+    }
+    return {
+      prompt,
+      width: alignedWidth,
+      height: alignedHeight,
+      guidance,
+      num_steps: Math.max(8, Math.min(rawSteps * 3, 25)),
+      seed: modelSeed,
+      ...(negativePrompt ? { negative_prompt: negativePrompt } : {})
+    };
+  };
 
   let lastError = "Image generation failed.";
   for (const model of candidates) {
     try {
-      let inputs: Record<string, unknown>;
-      if (model.includes("flux-1-schnell")) {
-        inputs = {
-          prompt,
-          steps: schnellSteps
-        };
-      } else if (model.includes("flux-2-dev")) {
-        inputs = buildFlux2MultipartInput({
-          prompt,
-          width: alignedWidth,
-          height: alignedHeight,
-          seed,
-          guidance,
-          includeSteps: true,
-          steps: flux2DevSteps,
-          refImagesB64: refImages
-        });
-      } else if (model.includes("flux-2-klein")) {
-        inputs = buildFlux2MultipartInput({
-          prompt,
-          width: alignedWidth,
-          height: alignedHeight,
-          seed,
-          guidance,
-          includeSteps: false,
-          steps: 4,
-          refImagesB64: refImages
-        });
-      } else {
-        inputs = {
-          prompt,
-          width: alignedWidth,
-          height: alignedHeight,
-          guidance,
-          num_steps: Math.max(8, Math.min(rawSteps * 3, 25)),
-          seed,
-          ...(negativePrompt ? { negative_prompt: negativePrompt } : {})
-        };
-      }
-
+      const inputs = buildInputsForModel(model, seed);
       const result = await aiBinding.run(model, inputs);
       const parsed = toBase64AndBytes(result);
       if (parsed) {
         const mimeType = detectImageMimeFromBytes(parsed.bytes);
+        const requestedModel = preferred.startsWith("@cf/") ? preferred : model;
+        const fallbackUsed = Boolean(preferred.startsWith("@cf/") && model !== preferred);
         const extraHeaders: Record<string, string> = {
           "X-Sandy-Image-Model": model,
+          "X-Sandy-Requested-Model": requestedModel,
+          "X-Sandy-Image-Fallback-Used": fallbackUsed ? "true" : "false",
           "X-Sandy-Image-Seed": String(seed),
           "X-Sandy-Image-Mime": mimeType
         };
@@ -332,8 +348,10 @@ export async function handleImageGeneration(
           {
             created: Math.floor(Date.now() / 1000),
             engine: "LUMINA APEX-X",
+            requested_model: requestedModel,
             backend_model: model,
             model_used: model,
+            fallback_used: fallbackUsed,
             seed,
             mime_type: mimeType,
             free_tier: true,
@@ -345,13 +363,176 @@ export async function handleImageGeneration(
       }
       lastError = `Model ${model} returned an empty image payload.`;
     } catch (err) {
-      lastError = err instanceof Error ? err.message : String(err);
+      lastError = `Model ${model} failed: ${err instanceof Error ? err.message : String(err)}`;
     }
   }
 
   return jsonResponse(
     { error: { message: lastError.slice(0, 400), type: "image_generation_error" } },
     502
+  );
+}
+
+export async function handleMultiModelImageGeneration(
+  body: ImageGenerationRequestBody,
+  env: GatewayEnv,
+  options: ImageHandlerOptions = {}
+): Promise<Response> {
+  const prompt = (body.prompt ?? "").trim();
+  if (!prompt) {
+    return jsonResponse(
+      { error: { message: "prompt is required.", type: "invalid_request_error" } },
+      400
+    );
+  }
+
+  const aiBinding = env.AI;
+  if (!aiBinding || typeof aiBinding.run !== "function") {
+    return jsonResponse(
+      {
+        error: {
+          message: "Workers AI binding 'AI' is not configured. Add [ai] binding = \"AI\" in wrangler.toml.",
+          type: "configuration_error"
+        }
+      },
+      503
+    );
+  }
+
+  const nowFn = options.nowFn ?? Date.now;
+  const startMs = nowFn();
+  const rawSteps =
+    typeof body.steps === "number" && Number.isFinite(body.steps)
+      ? Math.floor(body.steps)
+      : 4;
+  const schnellSteps = Math.max(1, Math.min(rawSteps, 8));
+  const flux2DevSteps = Math.max(1, Math.min(rawSteps <= 8 ? rawSteps * 3 : rawSteps, 28));
+  const guidance =
+    typeof body.guidance === "number" && Number.isFinite(body.guidance)
+      ? Math.max(1, Math.min(body.guidance, 15))
+      : 4.0;
+  const alignedWidth =
+    typeof body.width === "number" && Number.isFinite(body.width)
+      ? align16(body.width)
+      : 1024;
+  const alignedHeight =
+    typeof body.height === "number" && Number.isFinite(body.height)
+      ? align16(body.height)
+      : 1024;
+  const baseSeed = resolveUniqueSeed(body.seed);
+  const negativePrompt = (body.negative_prompt ?? "").trim();
+  const refImages = collectReferenceImages(body);
+
+  const requestedModels = Array.isArray(body.models) && body.models.length > 0
+    ? body.models.map((m) => String(m).trim()).filter((m) => m.startsWith("@cf/"))
+    : [
+        "@cf/black-forest-labs/flux-2-dev",
+        "@cf/black-forest-labs/flux-2-klein-9b",
+        "@cf/leonardo/lucid-origin",
+        "@cf/black-forest-labs/flux-1-schnell"
+      ];
+  const uniqueModels = requestedModels.filter((m, idx, arr) => arr.indexOf(m) === idx).slice(0, 6);
+  if (uniqueModels.length === 0) {
+    return jsonResponse(
+      { error: { message: "At least one valid @cf/ model id is required in models[].", type: "invalid_request_error" } },
+      400
+    );
+  }
+
+  const settled = await Promise.allSettled(
+    uniqueModels.map(async (model, idx) => {
+      const mStart = nowFn();
+      const modelSeed = ((baseSeed + idx * 977) & 0x7fffffff) || 1;
+      let inputs: Record<string, unknown>;
+      if (model.includes("flux-1-schnell")) {
+        inputs = { prompt, steps: schnellSteps };
+      } else if (model.includes("flux-2-dev")) {
+        inputs = buildFlux2MultipartInput({
+          prompt,
+          width: alignedWidth,
+          height: alignedHeight,
+          seed: modelSeed,
+          guidance,
+          includeSteps: true,
+          steps: flux2DevSteps,
+          refImagesB64: refImages
+        });
+      } else if (model.includes("flux-2-klein")) {
+        inputs = buildFlux2MultipartInput({
+          prompt,
+          width: alignedWidth,
+          height: alignedHeight,
+          seed: modelSeed,
+          guidance,
+          includeSteps: false,
+          steps: 4,
+          refImagesB64: refImages
+        });
+      } else {
+        inputs = {
+          prompt,
+          width: alignedWidth,
+          height: alignedHeight,
+          guidance,
+          num_steps: Math.max(8, Math.min(rawSteps * 3, 25)),
+          seed: modelSeed,
+          ...(negativePrompt ? { negative_prompt: negativePrompt } : {})
+        };
+      }
+
+      const timeoutMs = 30_000;
+      const runPromise = aiBinding.run(model, inputs);
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        setTimeout(() => reject(new Error(`Model ${model} timed out after ${timeoutMs}ms`)), timeoutMs);
+      });
+      const result = await Promise.race([runPromise, timeoutPromise]);
+      const parsed = toBase64AndBytes(result);
+      if (!parsed) {
+        return {
+          model,
+          ok: false as const,
+          latency_ms: Math.max(0, nowFn() - mStart),
+          error: `Model ${model} returned an empty image payload.`
+        };
+      }
+      const mimeType = detectImageMimeFromBytes(parsed.bytes);
+      return {
+        model,
+        ok: true as const,
+        seed: modelSeed,
+        mime_type: mimeType,
+        latency_ms: Math.max(0, nowFn() - mStart),
+        b64_json: parsed.b64
+      };
+    })
+  );
+
+  const results = settled.map((item, idx) => {
+    if (item.status === "fulfilled") return item.value;
+    const msg = item.reason instanceof Error ? item.reason.message : String(item.reason);
+    return {
+      model: uniqueModels[idx],
+      ok: false as const,
+      latency_ms: Math.max(0, nowFn() - startMs),
+      error: msg.slice(0, 260)
+    };
+  });
+
+  const succeededCount = results.filter((r) => r.ok).length;
+  const status = succeededCount > 0 ? 200 : 502;
+  return jsonResponse(
+    {
+      created: Math.floor(Date.now() / 1000),
+      engine: "LUMINA APEX-X",
+      parallel: true,
+      requested_models: uniqueModels,
+      models_attempted: results.length,
+      models_succeeded: succeededCount,
+      latency_ms: Math.max(0, nowFn() - startMs),
+      free_tier: true,
+      results
+    },
+    status
   );
 }
 

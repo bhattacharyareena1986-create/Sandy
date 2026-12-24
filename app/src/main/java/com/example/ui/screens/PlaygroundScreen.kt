@@ -86,6 +86,14 @@ import com.example.ui.components.StarterTemplateGrid
 import com.example.ui.components.ThinkingDrawer
 import com.example.ui.components.ThinkingLevelDropdown
 import com.example.ui.components.VoiceInputButton
+import androidx.compose.material3.Button
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
+import com.example.fusion.CarbonEngineType
+import com.example.fusion.CarbonThinkingTier
+import com.example.fusion.OmniRouteDecision
 import com.example.ui.state.ChatViewModel
 import java.util.Locale
 
@@ -97,15 +105,20 @@ import java.util.Locale
 @Composable
 fun PlaygroundScreen(
     viewModel: ChatViewModel,
+    isOmniAutoMode: Boolean = false,
+    onRouteToImageStudio: ((String) -> Unit)? = null,
+    onRouteToVideoStudio: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val messages by viewModel.messages.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
     val haptics = LocalHapticFeedback.current
     val listState = rememberLazyListState()
     var showLiveVoiceDialog by remember { mutableStateOf(false) }
+    var pendingOmniRoute by remember { mutableStateOf<Pair<String, OmniRouteDecision>?>(null) }
 
     val appContainer = remember(context) { com.example.di.AppContainer.getInstance(context) }
     val readAloudEngine = remember(context) {
@@ -526,6 +539,74 @@ fun PlaygroundScreen(
             }
         }
 
+        pendingOmniRoute?.let { (routedPrompt, decision) ->
+            Surface(
+                color = MaterialTheme.colorScheme.primaryContainer,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .testTag("omni_auto_route_card")
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = "OMNI-AUTO -> ${decision.targetEngine.displayName} (${(decision.confidence * 100).toInt()}%)",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = decision.reason,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (decision.targetEngine == CarbonEngineType.IMAGE_LUMINA_APEX_X && onRouteToImageStudio != null) {
+                            Button(
+                                onClick = {
+                                    pendingOmniRoute = null
+                                    viewModel.updatePromptInput("")
+                                    onRouteToImageStudio(routedPrompt)
+                                },
+                                modifier = Modifier.minimumInteractiveComponentSize().testTag("omni_route_open_image_button")
+                            ) {
+                                Text("Open LUMINA Image")
+                            }
+                        } else if (decision.targetEngine == CarbonEngineType.VIDEO_CHRONOS_APEX_V && onRouteToVideoStudio != null) {
+                            Button(
+                                onClick = {
+                                    pendingOmniRoute = null
+                                    viewModel.updatePromptInput("")
+                                    onRouteToVideoStudio(routedPrompt)
+                                },
+                                modifier = Modifier.minimumInteractiveComponentSize().testTag("omni_route_open_video_button")
+                            ) {
+                                Text("Open CHRONOS Video")
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                pendingOmniRoute = null
+                                viewModel.sendPrompt(routedPrompt)
+                            },
+                            modifier = Modifier.minimumInteractiveComponentSize().testTag("omni_route_core_fallback_button")
+                        ) {
+                            Text("Answer in Core Chat")
+                        }
+                        TextButton(
+                            onClick = { pendingOmniRoute = null },
+                            modifier = Modifier.minimumInteractiveComponentSize()
+                        ) {
+                            Text("Cancel")
+                        }
+                    }
+                }
+            }
+        }
+
         // Error line if present
         uiState.errorBanner?.let { err ->
             LaunchedEffect(err) {
@@ -644,8 +725,37 @@ fun PlaygroundScreen(
                     IconButton(
                         onClick = {
                             haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            if (uiState.isGenerating) viewModel.stopGeneration()
-                            else if (canSend) viewModel.sendPrompt()
+                            if (uiState.isGenerating) {
+                                viewModel.stopGeneration()
+                            } else if (canSend) {
+                                val rawPrompt = uiState.promptInput.trim()
+                                val hasAttachments = uiState.attachedBitmap != null || uiState.attachedFiles.isNotEmpty()
+                                if (isOmniAutoMode && !hasAttachments && rawPrompt.isNotEmpty() && (onRouteToImageStudio != null || onRouteToVideoStudio != null)) {
+                                    scope.launch {
+                                        val tier = CarbonThinkingTier.fromThinkingLevelOption(uiState.thinkingLevelOverride)
+                                        val decision = appContainer.carbonFusionRepository.routePrompt(
+                                            prompt = rawPrompt,
+                                            preferredEngine = CarbonEngineType.OMNI_AUTO,
+                                            thinkingTier = tier
+                                        ).getOrElse {
+                                            appContainer.carbonFusionRepository.classifyOffline(rawPrompt, CarbonEngineType.OMNI_AUTO, tier)
+                                        }
+                                        when (decision.targetEngine) {
+                                            CarbonEngineType.IMAGE_LUMINA_APEX_X,
+                                            CarbonEngineType.VIDEO_CHRONOS_APEX_V -> {
+                                                pendingOmniRoute = rawPrompt to decision
+                                            }
+                                            else -> {
+                                                pendingOmniRoute = null
+                                                viewModel.sendPrompt()
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    pendingOmniRoute = null
+                                    viewModel.sendPrompt()
+                                }
+                            }
                         },
                         enabled = uiState.isGenerating || canSend,
                         colors = IconButtonDefaults.iconButtonColors(

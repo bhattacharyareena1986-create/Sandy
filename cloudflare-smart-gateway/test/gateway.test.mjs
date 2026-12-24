@@ -742,5 +742,246 @@ describe("5-stage server verification pipeline (dual-auth RS256 JWT + master tok
     );
     assert.equal(rejected.status, 403);
   });
+
+  it("supports NVIDIA_API_KEYS alias and reports honest workers_ai_bound status on /v1/health & /v1/auth/verify", async () => {
+    const { JwksCache } = await import("../.test-dist/verificationPipeline.js");
+    const envWithoutAi = {
+      GATEWAY_CLIENT_TOKEN: "owner-tok",
+      GEMINI_API_KEYS: "AIza_test_pool_key_1",
+      NVIDIA_API_KEYS: "nvapi-alias-test-key",
+      GROQ_API_KEYS: "gsk_test_pool_key_1",
+      OPENROUTER_API_KEYS: "sk-or-test-pool-key"
+    };
+    const fakeFetch = async () =>
+      new Response(JSON.stringify({ data: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+
+    const healthNoAi = await handleGatewayRequest(
+      new Request("https://sandy.bhattacharyareena1986.workers.dev/v1/health", { method: "GET" }),
+      envWithoutAi
+    );
+    assert.equal(healthNoAi.status, 200);
+    const healthNoAiJson = await healthNoAi.json();
+    assert.equal(healthNoAiJson.workers_ai_bound, false);
+    assert.equal(healthNoAiJson.configured_providers.nvidia_nim, true);
+    assert.equal(healthNoAiJson.configured_providers.gemini, true);
+    assert.equal(healthNoAiJson.configured_providers.groq, true);
+    assert.equal(healthNoAiJson.configured_providers.openrouter, true);
+
+    const verifyWithAi = await handleGatewayRequest(
+      new Request("https://sandy.bhattacharyareena1986.workers.dev/v1/auth/verify?live_probe=true", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer owner-tok",
+          "Content-Type": "application/json",
+          "X-Verify-Nonce": "nonce-nvidia-alias-check"
+        },
+        body: JSON.stringify({ live_probe: true })
+      }),
+      {
+        ...envWithoutAi,
+        AI: { run: async () => new Uint8Array([1, 2, 3]) }
+      },
+      { fetchFn: fakeFetch, nowFn: () => 10_000, jwksCache: new JwksCache() }
+    );
+    assert.equal(verifyWithAi.status, 200);
+    const verifyJson = await verifyWithAi.json();
+    assert.equal(verifyJson.workers_ai_bound, true);
+    assert.equal(verifyJson.unlimited_free_access, true);
+    assert.ok(verifyJson.active_providers.includes("nvidia_nim"));
+    assert.equal(verifyJson.live_probe.length, 4);
+    assert.ok(verifyJson.live_probe.every((p) => p.ok === true));
+  });
+
+  it("runs /v1/chat/super-mixed concurrently across all 4 configured pools with partial-failure tolerance", async () => {
+    const { JwksCache } = await import("../.test-dist/verificationPipeline.js");
+    const env = {
+      GATEWAY_CLIENT_TOKEN: "owner-parallel-tok",
+      GEMINI_API_KEYS: "AIza_gemini_secret_1",
+      NVIDIA_API_KEYS: "nvapi-secret-1",
+      GROQ_API_KEYS: "gsk_secret_1",
+      OPENROUTER_API_KEYS: "sk-or-secret-1"
+    };
+
+    let currentInFlight = 0;
+    let maxInFlight = 0;
+    const seenUrls = [];
+
+    const fakeFetch = async (url, init) => {
+      const s = String(url);
+      seenUrls.push(s);
+      currentInFlight += 1;
+      maxInFlight = Math.max(maxInFlight, currentInFlight);
+      try {
+        // Artificial delay so concurrent Promise.allSettled overlaps all 4 calls
+        await new Promise((r) => setTimeout(r, s.includes("nvidia.com") ? 60 : 25));
+        if (s.includes("groq.com")) {
+          return new Response("Rate limit hit for key gsk_secret_1", { status: 429 });
+        }
+        const payload = JSON.parse(init.body);
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: `Answer from ${s} (${payload.model})` } }]
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        );
+      } finally {
+        currentInFlight -= 1;
+      }
+    };
+
+    const resp = await handleGatewayRequest(
+      new Request("https://sandy.bhattacharyareena1986.workers.dev/v1/chat/super-mixed", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer owner-parallel-tok",
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          model: "super-mixed",
+          messages: [{ role: "user", content: "Compare distributed consensus protocols" }]
+        })
+      }),
+      env,
+      { fetchFn: fakeFetch, jwksCache: new JwksCache(), attemptTimeoutMs: 5_000 }
+    );
+
+    assert.equal(resp.status, 200);
+    assert.equal(resp.headers.get("X-Gateway-Parallel"), "true");
+    assert.ok(maxInFlight >= 4, `Expected all 4 providers to run concurrently, maxInFlight=${maxInFlight}`);
+    assert.equal(seenUrls.length, 4);
+
+    const json = await resp.json();
+    assert.equal(json.engine, "SUPER MIXED MULTI MODEL");
+    assert.equal(json.parallel, true);
+    assert.equal(json.providers_attempted, 4);
+    assert.equal(json.providers_succeeded, 3);
+    assert.equal(json.results.length, 4);
+
+    const groqRes = json.results.find((r) => r.provider === "groq");
+    assert.equal(groqRes.ok, false);
+    assert.equal(groqRes.http_status, 429);
+    assert.equal((groqRes.error ?? "").includes("gsk_secret_1"), false, "Must redact leaked upstream keys");
+
+    for (const provider of ["gemini", "nvidia_nim", "openrouter"]) {
+      const r = json.results.find((item) => item.provider === provider);
+      assert.ok(r && r.ok === true, `Expected ${provider} to succeed`);
+      assert.ok((r.content ?? "").length > 0);
+    }
+  });
+
+  it("preserves distinct @cf image models, strict_model lock, and parallel /v1/images/multi comparison", async () => {
+    const { JwksCache } = await import("../.test-dist/verificationPipeline.js");
+    // Minimal 1x1 PNG bytes
+    const pngBytes = new Uint8Array([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+      0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52
+    ]);
+    const aiCalls = [];
+    const env = {
+      GATEWAY_CLIENT_TOKEN: "owner-img-tok",
+      AI: {
+        run: async (model, input) => {
+          aiCalls.push({ model, input });
+          await new Promise((r) => setTimeout(r, 15));
+          if (model === "@cf/leonardo/phoenix-1.0") {
+            throw new Error("Simulated Phoenix capacity error");
+          }
+          return pngBytes;
+        }
+      }
+    };
+
+    // Strict distinct model selection must not silently collapse to another model
+    for (const distinctModel of [
+      "@cf/black-forest-labs/flux-2-dev",
+      "@cf/black-forest-labs/flux-2-klein-9b",
+      "@cf/black-forest-labs/flux-2-klein-4b",
+      "@cf/leonardo/lucid-origin",
+      "@cf/black-forest-labs/flux-1-schnell"
+    ]) {
+      const r = await handleGatewayRequest(
+        new Request("https://sandy.bhattacharyareena1986.workers.dev/v1/images/generations", {
+          method: "POST",
+          headers: {
+            Authorization: "Bearer owner-img-tok",
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify({
+            prompt: "Sunset skyline",
+            model: distinctModel,
+            strict_model: true,
+            width: 1024,
+            height: 1024
+          })
+        }),
+        env,
+        { jwksCache: new JwksCache() }
+      );
+      assert.equal(r.status, 200);
+      assert.equal(r.headers.get("X-Sandy-Image-Model"), distinctModel);
+      assert.equal(r.headers.get("X-Sandy-Image-Fallback-Used"), "false");
+      const j = await r.json();
+      assert.equal(j.requested_model, distinctModel);
+      assert.equal(j.backend_model, distinctModel);
+      assert.equal(j.fallback_used, false);
+    }
+
+    // Strict mode on failing model returns HTTP 502 naming that exact model (no silent collapse)
+    const strictFail = await handleGatewayRequest(
+      new Request("https://sandy.bhattacharyareena1986.workers.dev/v1/images/generations", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer owner-img-tok",
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          prompt: "Sunset skyline",
+          model: "@cf/leonardo/phoenix-1.0",
+          strict_model: true
+        })
+      }),
+      env,
+      { jwksCache: new JwksCache() }
+    );
+    assert.equal(strictFail.status, 502);
+    const strictFailJson = await strictFail.json();
+    assert.match(strictFailJson.error.message, /phoenix-1\.0/);
+
+    // Parallel comparison route runs multiple distinct models with partial-failure tolerance
+    const multiResp = await handleGatewayRequest(
+      new Request("https://sandy.bhattacharyareena1986.workers.dev/v1/images/multi", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer owner-img-tok",
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          prompt: "Futuristic glass citadel",
+          models: [
+            "@cf/black-forest-labs/flux-2-dev",
+            "@cf/black-forest-labs/flux-2-klein-9b",
+            "@cf/leonardo/phoenix-1.0",
+            "@cf/leonardo/lucid-origin"
+          ]
+        })
+      }),
+      env,
+      { jwksCache: new JwksCache() }
+    );
+    assert.equal(multiResp.status, 200);
+    const multiJson = await multiResp.json();
+    assert.equal(multiJson.parallel, true);
+    assert.equal(multiJson.models_attempted, 4);
+    assert.equal(multiJson.models_succeeded, 3);
+    const phoenixRow = multiJson.results.find((item) => item.model === "@cf/leonardo/phoenix-1.0");
+    assert.equal(phoenixRow.ok, false);
+    assert.match(phoenixRow.error, /Phoenix/);
+    assert.ok(aiCalls.length >= 9);
+  });
 });
+
+
 

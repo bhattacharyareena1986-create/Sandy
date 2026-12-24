@@ -3,12 +3,12 @@ package com.example.ui.screens
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Build
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -35,10 +35,14 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -47,6 +51,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -54,6 +59,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -62,7 +68,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
@@ -75,16 +80,26 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.models.ThinkingLevelOption
 import com.example.database.MediaJobDao
-import com.example.database.MediaJobEntity
 import com.example.database.VideoHistoryDao
+import com.example.di.AppContainer
 import com.example.media.ChronosVideoWorker
-import com.example.media.MediaExportHelper
+import com.example.multimodal.video.CarbonJobStatus
+import com.example.multimodal.video.CarbonReferenceRole
+import com.example.multimodal.video.CarbonReferenceType
+import com.example.multimodal.video.CarbonVideoRepository
 import com.example.multimodal.video.ChronosApexVEngine
 import com.example.multimodal.video.ChronosGenre
-import com.example.data.models.ThinkingLevelOption
 import com.example.repositories.ThinkingLevelMode
 import com.example.repositories.ThinkingLevelPreferences
+import com.example.ui.components.CarbonCostApprovalDialog
+import com.example.ui.components.CarbonInspectableTraceCard
+import com.example.ui.components.CarbonJobActionStrip
+import com.example.ui.components.CarbonModeAndProviderBar
+import com.example.ui.components.CarbonReferenceTray
+import com.example.ui.components.CarbonThinkingGlassCard
+import com.example.ui.components.CarbonThinkingTierSelectorStrip
 import com.example.ui.components.CinematicGenerationLoaderCard
 import com.example.ui.components.EnhancerMode
 import com.example.ui.components.MagicEnhanceButton
@@ -93,11 +108,10 @@ import com.example.ui.components.ThinkingLevelDropdown
 import com.example.ui.components.VIDEO_STARTERS
 import com.example.ui.components.VideoPlayerCard
 import com.example.ui.components.VoiceInputButton
+import com.example.ui.state.CarbonVideoController
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.io.File
-import java.util.UUID
 
 private val VIDEO_DURATIONS = listOf(
     5 to "5s",
@@ -116,11 +130,12 @@ private val VIDEO_DURATIONS = listOf(
     600 to "10 min"
 )
 
+private val VIDEO_RESOLUTIONS = listOf("480p", "720p", "1080p", "4k")
+
 /**
- * Mode 3: CHRONOS APEX-V Video Generation Studio.
- * Single unified flagship cinema super-model automatically routing:
- *  - <= 15s + BYOK Video key -> True Neural Video Clip (Path A)
- *  - $0.00 Free Mode & 1–10 min -> Storyboard-to-Cinema MP4 (Path B)
+ * Mode 3: CHRONOS APEX-V + Carbon Fusion Video Intelligence Studio.
+ *  - Auto routes via 4D Director Brain -> Zero-Spend Cost Approval Sheet -> Configured Cloud Video APIs
+ *    or honestly defaults to Free Director & Storyboard Mode ($0.00) with 10s–10 min Storyboard-to-Cinema MP4.
  */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -128,6 +143,10 @@ fun VideoStudioScreen(
     mediaJobDao: MediaJobDao,
     hasByokVideoKey: Boolean,
     videoHistoryDao: VideoHistoryDao? = null,
+    carbonVideoRepository: CarbonVideoRepository? = null,
+    initialHandoffPrompt: String? = null,
+    initialHandoffImagePath: String? = null,
+    onConsumeHandoff: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -137,15 +156,62 @@ fun VideoStudioScreen(
         .collectAsStateWithLifecycle(initialValue = emptyList())
     var showSavedLibrary by remember { mutableStateOf(false) }
 
+    val resolvedRepo = remember(carbonVideoRepository, context) {
+        carbonVideoRepository ?: runCatching { AppContainer.getInstance(context).carbonVideoRepository }.getOrNull()
+    }
+    val carbonController = remember(resolvedRepo, mediaJobDao, videoHistoryDao) {
+        resolvedRepo?.let {
+            CarbonVideoController(
+                context = context.applicationContext,
+                scope = scope,
+                repository = it,
+                mediaJobDao = mediaJobDao,
+                videoHistoryDao = videoHistoryDao
+            )
+        }
+    }
+
+    LaunchedEffect(carbonController) {
+        carbonController?.refreshProviders()
+    }
+
+    val carbonState by (carbonController?.uiState ?: remember {
+        kotlinx.coroutines.flow.MutableStateFlow(com.example.ui.state.CarbonVideoUiState())
+    }).collectAsStateWithLifecycle()
+    val carbonJobs by (carbonController?.carbonJobs ?: remember {
+        kotlinx.coroutines.flow.MutableStateFlow(emptyList())
+    }).collectAsStateWithLifecycle()
+
     val videoPrefs = remember(context) {
         context.getSharedPreferences("chronos_studio_prefs", android.content.Context.MODE_PRIVATE)
     }
     var prompt by remember { mutableStateOf("") }
+    LaunchedEffect(initialHandoffPrompt, initialHandoffImagePath) {
+        if (!initialHandoffPrompt.isNullOrBlank() || !initialHandoffImagePath.isNullOrBlank()) {
+            if (!initialHandoffPrompt.isNullOrBlank()) {
+                prompt = initialHandoffPrompt
+            }
+            if (!initialHandoffImagePath.isNullOrBlank()) {
+                val handoffFile = File(initialHandoffImagePath)
+                if (handoffFile.exists()) {
+                    carbonController?.addReferenceUri(
+                        android.net.Uri.fromFile(handoffFile),
+                        CarbonReferenceType.IMAGE,
+                        CarbonReferenceRole.FIRST_FRAME
+                    )
+                }
+            }
+            onConsumeHandoff()
+        }
+    }
     var aspectRatio by remember(videoPrefs) {
         mutableStateOf(videoPrefs.getString("aspect_ratio", "16:9")?.takeIf { it.isNotBlank() } ?: "16:9")
     }
     var durationSec by remember(videoPrefs) {
         mutableIntStateOf(videoPrefs.getInt("duration_sec", 30).coerceIn(5, 600))
+    }
+    var resolutionTier by remember(videoPrefs) {
+        mutableStateOf(videoPrefs.getString("resolution_tier", "720p")?.takeIf { it.isNotBlank() } ?: "720p")
     }
     var selectedGenre by remember(videoPrefs) {
         val saved = videoPrefs.getString("selected_genre", null)
@@ -164,22 +230,22 @@ fun VideoStudioScreen(
     var thinkingLevel by remember(context) {
         mutableStateOf(ThinkingLevelPreferences.load(context, ThinkingLevelMode.VIDEO))
     }
-    var referencePath by remember { mutableStateOf<String?>(null) }
     var showVideoSettingsSheet by remember { mutableStateOf(false) }
+    var showAttachMenu by remember { mutableStateOf(false) }
 
-    val refPicker = rememberLauncherForActivityResult(
+    val imageRefPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
-            scope.launch(Dispatchers.IO) {
-                val copied = MediaExportHelper.copyUriToPrivateFile(
-                    context,
-                    uri,
-                    MediaExportHelper.imagesDir(context),
-                    "vid_ref"
-                )
-                withContext(Dispatchers.Main) { referencePath = copied?.absolutePath }
-            }
+            carbonController?.addReferenceUri(uri, CarbonReferenceType.IMAGE, CarbonReferenceRole.GENERAL)
+        }
+    }
+
+    val videoRefPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            carbonController?.addReferenceUri(uri, CarbonReferenceType.VIDEO, CarbonReferenceRole.PREVIOUS_VIDEO)
         }
     }
 
@@ -187,35 +253,60 @@ fun VideoStudioScreen(
         ActivityResultContracts.RequestPermission()
     ) { }
 
-    fun submitVideoJob() {
-        val clean = prompt.trim()
-        if (clean.isEmpty()) return
+    fun requestNotifPermissionIfNeeded() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
             if (!granted) notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
-        val jobId = UUID.randomUUID().toString()
-        val entity = MediaJobEntity(
-            id = jobId,
-            mediaType = "VIDEO",
-            engineMode = ChronosApexVEngine.ENGINE_ID,
-            prompt = clean,
-            stylePreset = selectedGenre.name,
-            aspectRatio = aspectRatio,
-            durationSeconds = durationSec,
-            status = "DEEP_THINKING",
-            statusMessage = "Chronos Deep Thinking: directing storyboard...",
-            progressPercent = 3,
-            referenceImagePath = referencePath,
-            modelUsed = ChronosApexVEngine.DISPLAY_NAME
-        )
-        prompt = ""
-        referencePath = null
-        val chosenLevel = thinkingLevel
-        val muted = voiceoverMuted
-        scope.launch(Dispatchers.IO) {
-            mediaJobDao.upsertJob(entity)
-            ChronosVideoWorker.enqueue(context, jobId, chosenLevel, voiceoverMuted = muted)
+    }
+
+    fun submitVideoJob() {
+        val clean = prompt.trim()
+        if (clean.isEmpty()) return
+        requestNotifPermissionIfNeeded()
+        val ctrl = carbonController
+        if (ctrl != null) {
+            ctrl.submitGenerate(
+                prompt = clean,
+                durationSec = durationSec,
+                aspectRatio = aspectRatio,
+                resolution = resolutionTier,
+                includeAudio = !voiceoverMuted,
+                thinkingLevel = thinkingLevel,
+                genre = selectedGenre,
+                voiceoverMuted = voiceoverMuted,
+                onSubmittedToFreeWorker = {
+                    prompt = ""
+                    ctrl.clearReferences()
+                }
+            )
+        } else {
+            // Direct fallback if controller unavailable
+            val jobId = java.util.UUID.randomUUID().toString()
+            val entity = com.example.database.MediaJobEntity(
+                id = jobId,
+                mediaType = "VIDEO",
+                engineMode = ChronosApexVEngine.ENGINE_ID,
+                prompt = clean,
+                stylePreset = selectedGenre.name,
+                aspectRatio = aspectRatio,
+                durationSeconds = durationSec,
+                status = "DEEP_THINKING",
+                statusMessage = "STORYBOARD & DIRECTOR PLAN (FREE MODE): directing storyboard...",
+                progressPercent = 3,
+                modelUsed = ChronosApexVEngine.DISPLAY_NAME
+            )
+            prompt = ""
+            scope.launch(Dispatchers.IO) {
+                mediaJobDao.upsertJob(entity)
+                ChronosVideoWorker.enqueue(
+                    context = context,
+                    jobId = jobId,
+                    thinkingLevel = thinkingLevel,
+                    voiceoverMuted = voiceoverMuted,
+                    carbonThinkingTier = carbonState.carbonThinkingTier
+                )
+            }
         }
     }
 
@@ -243,12 +334,26 @@ fun VideoStudioScreen(
                 testTag = "video_thinking_dropdown"
             )
             Text(
-                text = ChronosApexVEngine.DISPLAY_NAME,
+                text = "CARBON FUSION • ${ChronosApexVEngine.DISPLAY_NAME}",
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
+
+        CarbonModeAndProviderBar(
+            selectedMode = carbonState.selectedProviderMode,
+            providersSnapshot = carbonState.providersSnapshot,
+            onSelectMode = { carbonController?.selectProviderMode(it) }
+        )
+
+        CarbonThinkingTierSelectorStrip(
+            selectedTier = carbonState.carbonThinkingTier,
+            domain = "video",
+            onSelectTier = { carbonController?.selectCarbonThinkingTier(it) }
+        )
 
         if (videoHistoryDao != null) {
             Row(
@@ -270,6 +375,33 @@ fun VideoStudioScreen(
                     label = { Text("Saved Library (${savedHistory.size})", style = MaterialTheme.typography.labelSmall) },
                     modifier = Modifier.minimumInteractiveComponentSize().testTag("video_tab_library")
                 )
+            }
+        }
+
+        carbonState.errorBanner?.let { errText ->
+            Surface(
+                color = MaterialTheme.colorScheme.errorContainer,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                    .testTag("carbon_error_banner")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = errText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = { carbonController?.dismissNotice() }) {
+                        Text("Dismiss")
+                    }
+                }
             }
         }
 
@@ -332,6 +464,7 @@ fun VideoStudioScreen(
                                     onClick = {
                                         scope.launch(Dispatchers.IO) {
                                             videoHistoryDao.deleteById(item.id)
+                                            resolvedRepo?.jobStore?.deleteByAnyId(item.id)
                                             runCatching { if (mp4.exists()) mp4.delete() }
                                         }
                                     },
@@ -344,7 +477,7 @@ fun VideoStudioScreen(
                     }
                 }
             }
-        } else if (jobs.isEmpty()) {
+        } else if (jobs.isEmpty() && carbonState.activePlan == null) {
             Box(
                 modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 20.dp),
                 contentAlignment = Alignment.Center
@@ -360,22 +493,21 @@ fun VideoStudioScreen(
                         modifier = Modifier.size(40.dp)
                     )
                     Text(
-                        text = ChronosApexVEngine.DISPLAY_NAME,
+                        text = "CARBON FUSION • ${ChronosApexVEngine.DISPLAY_NAME}",
                         style = MaterialTheme.typography.headlineSmall,
                         fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onBackground
+                        color = MaterialTheme.colorScheme.onBackground,
+                        textAlign = TextAlign.Center
                     )
                     Text(
-                        text = "Deep-Thinking Film Director + Storyboard-to-Cinema MP4 (10s–10 min, $0.00) or BYOK Neural Clips (≤15s).",
+                        text = "4D Director Brain + Storyboard-to-Cinema MP4 (10s–10 min, $0.00) & Draft-First Cloud Video Orchestration.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center
                     )
                     StarterTemplateGrid(
                         templates = VIDEO_STARTERS,
-                        onSelect = { starter ->
-                            prompt = starter
-                        },
+                        onSelect = { starter -> prompt = starter },
                         testTagPrefix = "video_starter"
                     )
                 }
@@ -386,72 +518,162 @@ fun VideoStudioScreen(
                 contentPadding = PaddingValues(16.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
+                carbonState.activePlan?.let { activePlan ->
+                    item(key = "active_carbon_director_plan") {
+                        CarbonThinkingGlassCard(plan = activePlan)
+                    }
+                }
+
+                carbonState.latestThinkingTrace?.let { trace ->
+                    item(key = "active_carbon_thinking_trace") {
+                        CarbonInspectableTraceCard(trace = trace)
+                    }
+                }
+
                 items(jobs, key = { it.id }) { job ->
-                    if (job.isActive) {
+                    val linkedCarbonJob = carbonJobs.firstOrNull { it.localJobId == job.id || it.jobId == job.id }
+                    if (job.isActive && job.status != "AWAITING_UPSCALE") {
                         val ratioFloat = when (job.aspectRatio) {
                             "9:16" -> 9f / 16f
                             "1:1" -> 1f
                             else -> 16f / 9f
                         }
-                        CinematicGenerationLoaderCard(
-                            title = job.statusMessage.ifBlank { job.status },
-                            prompt = job.prompt,
-                            progressPercent = job.progressPercent,
-                            aspectRatioFloat = ratioFloat,
-                            subtitle = "Rendering in background • Safe to switch tabs",
-                            testTag = "video_job_progress_card",
-                            jobKey = job.id
-                        )
-                    } else if (job.status == "COMPLETED" && !job.outputFilePath.isNullOrBlank()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            CinematicGenerationLoaderCard(
+                                title = job.statusMessage.ifBlank { job.status },
+                                prompt = job.prompt,
+                                progressPercent = job.progressPercent,
+                                aspectRatioFloat = ratioFloat,
+                                subtitle = "Rendering in background • Safe to switch tabs",
+                                testTag = "video_job_progress_card",
+                                jobKey = job.id
+                            )
+                            if (linkedCarbonJob != null && !linkedCarbonJob.status.isTerminal) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.End
+                                ) {
+                                    TextButton(
+                                        enabled = carbonState.cancellingJobId != linkedCarbonJob.jobId,
+                                        onClick = { carbonController?.cancelJob(linkedCarbonJob.jobId) },
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("video_cancel_active_job_button")
+                                    ) {
+                                        Text(
+                                            text = if (carbonState.cancellingJobId == linkedCarbonJob.jobId) "Cancelling..." else "Cancel Render",
+                                            color = MaterialTheme.colorScheme.error,
+                                            style = MaterialTheme.typography.labelMedium
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } else if ((job.status == "COMPLETED" || job.status == "AWAITING_UPSCALE") && !job.outputFilePath.isNullOrBlank()) {
                         val mp4 = File(job.outputFilePath)
-                        if (mp4.exists() && mp4.length() > 10_000L) {
-                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (mp4.exists() && mp4.length() > 10_000L) {
                                 VideoPlayerCard(
                                     videoFile = mp4,
                                     title = job.prompt,
                                     modelBadge = job.modelUsed.ifBlank { ChronosApexVEngine.DISPLAY_NAME },
                                     aspectRatio = job.aspectRatio
                                 )
-                                if (job.statusMessage.contains(ChronosVideoWorker.SINGLE_KEYFRAME_BANNER_MARKER, ignoreCase = true)) {
-                                    Surface(
-                                        color = MaterialTheme.colorScheme.secondaryContainer,
-                                        shape = RoundedCornerShape(10.dp),
-                                        modifier = Modifier.fillMaxWidth().testTag("video_single_keyframe_banner")
+                            } else if (job.status == "COMPLETED") {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.errorContainer,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
+                                        val missingMsg = "Rendered MP4 was missing or corrupt. Please retry."
                                         Text(
-                                            text = "Free tier rate-limited to 1 keyframe — animated with multi-angle crop-pan & color shifts. Add a free Cloudflare Workers AI token in Settings for multi-scene HD visuals.",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                            text = missingMsg,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.error
+                                        )
+                                        com.example.ui.components.CopyErrorLogButton(
+                                            screenTag = "VideoStudio",
+                                            module = "MP4_INTEGRITY",
+                                            summary = "$missingMsg (path=${job.outputFilePath}, bytes=${mp4.length()})",
+                                            providerOrModel = job.modelUsed.ifBlank { null },
+                                            testTag = "video_missing_mp4_copy_error_log_button"
                                         )
                                     }
                                 }
                             }
-                        } else {
-                            Surface(
-                                color = MaterialTheme.colorScheme.errorContainer,
-                                shape = RoundedCornerShape(14.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Column(
-                                    modifier = Modifier.padding(12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+
+                            if (linkedCarbonJob != null) {
+                                CarbonJobActionStrip(
+                                    job = linkedCarbonJob,
+                                    isAuditing = carbonState.auditingJobId == linkedCarbonJob.jobId,
+                                    onPromoteDraft = {
+                                        carbonController?.requestPromoteDraftApproval(linkedCarbonJob, targetResolution = "1080p")
+                                    },
+                                    onRunQaAudit = {
+                                        carbonController?.runQaAudit(linkedCarbonJob)
+                                    },
+                                    onSubmitEdit = { instruction ->
+                                        carbonController?.requestEditVideoApproval(linkedCarbonJob, instruction)
+                                    },
+                                    onContinueNextShot = {
+                                        prompt = "Continue seamlessly from previous scene: ${linkedCarbonJob.prompt.take(90)}"
+                                        Toast.makeText(context, "Loaded next-shot continuation prompt", Toast.LENGTH_SHORT).show()
+                                    },
+                                    onCancelJob = { carbonController?.cancelJob(linkedCarbonJob.jobId) }
+                                )
+                            }
+
+                            if (job.statusMessage.contains(ChronosVideoWorker.SINGLE_KEYFRAME_BANNER_MARKER, ignoreCase = true)) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.secondaryContainer,
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.fillMaxWidth().testTag("video_single_keyframe_banner")
                                 ) {
-                                    val missingMsg = "Rendered MP4 was missing or corrupt. Please retry."
                                     Text(
-                                        text = missingMsg,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.error
-                                    )
-                                    com.example.ui.components.CopyErrorLogButton(
-                                        screenTag = "VideoStudio",
-                                        module = "MP4_INTEGRITY",
-                                        summary = "$missingMsg (path=${job.outputFilePath}, bytes=${mp4.length()})",
-                                        providerOrModel = job.modelUsed.ifBlank { null },
-                                        testTag = "video_missing_mp4_copy_error_log_button"
+                                        text = "Free tier rate-limited to 1 keyframe — animated with multi-angle crop-pan & color shifts. Add a free Cloudflare Workers AI token in Settings for multi-scene HD visuals.",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                                     )
                                 }
                             }
+                        }
+                    } else if (job.status == "AWAITING_UPSCALE" && linkedCarbonJob != null) {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text(
+                                        text = job.statusMessage.ifBlank { "Draft Ready for Final Approval" },
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = job.prompt,
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
+                            }
+                            CarbonJobActionStrip(
+                                job = linkedCarbonJob,
+                                isAuditing = carbonState.auditingJobId == linkedCarbonJob.jobId,
+                                onPromoteDraft = {
+                                    carbonController?.requestPromoteDraftApproval(linkedCarbonJob, targetResolution = "1080p")
+                                },
+                                onRunQaAudit = { carbonController?.runQaAudit(linkedCarbonJob) },
+                                onSubmitEdit = { instruction -> carbonController?.requestEditVideoApproval(linkedCarbonJob, instruction) },
+                                onContinueNextShot = {
+                                    prompt = "Continue seamlessly from previous scene: ${linkedCarbonJob.prompt.take(90)}"
+                                },
+                                onCancelJob = { carbonController?.cancelJob(linkedCarbonJob.jobId) }
+                            )
                         }
                     } else {
                         Surface(
@@ -481,7 +703,17 @@ fun VideoStudioScreen(
             }
         }
 
-        // Sleek single settings pill opening ModalBottomSheet (replaces 3 stacked chip rows)
+        CarbonReferenceTray(
+            references = carbonState.references,
+            onCycleRole = { ref ->
+                val roles = CarbonReferenceRole.entries
+                val next = roles[(roles.indexOf(ref.role) + 1) % roles.size]
+                carbonController?.updateReferenceRole(ref.id, next)
+            },
+            onRemove = { id -> carbonController?.removeReference(id) }
+        )
+
+        // Settings pill + Plan 4D Director Free button
         val durationLabel = remember(durationSec) {
             VIDEO_DURATIONS.find { it.first == durationSec }?.second ?: "${durationSec}s"
         }
@@ -497,6 +729,7 @@ fun VideoStudioScreen(
                 shape = RoundedCornerShape(999.dp),
                 onClick = { showVideoSettingsSheet = true },
                 modifier = Modifier
+                    .weight(1f, fill = false)
                     .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(999.dp))
                     .minimumInteractiveComponentSize()
                     .testTag("video_settings_pill")
@@ -514,7 +747,7 @@ fun VideoStudioScreen(
                     )
                     Text(
                         text = buildString {
-                            append("$aspectRatio • $durationLabel • ${selectedGenre.displayLabel}")
+                            append("$aspectRatio • $durationLabel • $resolutionTier • ${selectedGenre.displayLabel}")
                             if (voiceoverMuted) append(" • Muted")
                         },
                         style = MaterialTheme.typography.labelMedium,
@@ -532,20 +765,27 @@ fun VideoStudioScreen(
                 }
             }
 
-            if (referencePath != null) {
-                Surface(
-                    color = MaterialTheme.colorScheme.primaryContainer,
-                    shape = RoundedCornerShape(999.dp),
-                    onClick = { referencePath = null },
-                    modifier = Modifier.minimumInteractiveComponentSize()
-                ) {
-                    Text(
-                        text = "Ref attached ×",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+            OutlinedButton(
+                onClick = {
+                    carbonController?.planOnly(
+                        prompt = prompt,
+                        durationSec = durationSec.coerceIn(3, 45),
+                        aspectRatio = aspectRatio,
+                        resolution = resolutionTier,
+                        includeAudio = !voiceoverMuted
                     )
+                },
+                enabled = prompt.isNotBlank() && !carbonState.isPlanning,
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                modifier = Modifier.minimumInteractiveComponentSize().testTag("video_plan_director_button")
+            ) {
+                if (carbonState.isPlanning) {
+                    CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                } else {
+                    Icon(Icons.Outlined.AutoAwesome, contentDescription = null, modifier = Modifier.size(15.dp))
                 }
+                Spacer(Modifier.width(4.dp))
+                Text("Plan ($0.00)", style = MaterialTheme.typography.labelSmall)
             }
         }
 
@@ -562,12 +802,34 @@ fun VideoStudioScreen(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.Bottom
                 ) {
-                    IconButton(
-                        onClick = { refPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
-                        modifier = Modifier.minimumInteractiveComponentSize()
-                    ) {
-                        Icon(Icons.Outlined.Add, contentDescription = "Attach reference image")
+                    Box {
+                        IconButton(
+                            onClick = { showAttachMenu = true },
+                            modifier = Modifier.minimumInteractiveComponentSize().testTag("video_attach_ref_button")
+                        ) {
+                            Icon(Icons.Outlined.Add, contentDescription = "Attach reference media")
+                        }
+                        DropdownMenu(
+                            expanded = showAttachMenu,
+                            onDismissRequest = { showAttachMenu = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Attach Image Reference") },
+                                onClick = {
+                                    showAttachMenu = false
+                                    imageRefPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Attach Previous / Ref Video") },
+                                onClick = {
+                                    showAttachMenu = false
+                                    videoRefPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
+                                }
+                            )
+                        }
                     }
+
                     Box(
                         modifier = Modifier
                             .weight(1f)
@@ -615,6 +877,38 @@ fun VideoStudioScreen(
         }
     }
 
+    carbonState.pendingApprovalRequest?.let { pending ->
+        CarbonCostApprovalDialog(
+            pending = pending,
+            onApproveDraft = {
+                carbonController?.confirmPaidApproval(
+                    renderDraftFirst = true,
+                    maxApprovedCostUsd = pending.costEstimate.draftCostUsd + 0.01,
+                    onClearedInput = {
+                        prompt = ""
+                        carbonController.clearReferences()
+                    }
+                )
+            },
+            onApproveFinal = {
+                carbonController?.confirmPaidApproval(
+                    renderDraftFirst = false,
+                    maxApprovedCostUsd = pending.costEstimate.finalCostUsd + 0.01,
+                    onClearedInput = {
+                        prompt = ""
+                        carbonController.clearReferences()
+                    }
+                )
+            },
+            onStayFreeStoryboard = {
+                carbonController?.dismissApprovalDialog()
+                carbonController?.selectProviderMode(com.example.ui.state.CarbonVideoUiState.PROVIDER_FREE_STORYBOARD)
+                submitVideoJob()
+            },
+            onDismiss = { carbonController?.dismissApprovalDialog() }
+        )
+    }
+
     if (showVideoSettingsSheet) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(
@@ -638,17 +932,39 @@ fun VideoStudioScreen(
                     color = MaterialTheme.colorScheme.onBackground
                 )
 
+                val configuredCloudCount = carbonState.providersSnapshot?.configuredVideoProviderCount ?: 0
                 Text(
-                    text = if (durationSec <= 15 && hasByokVideoKey) {
-                        "Auto-route: BYOK Neural Video Clip (with Free Cinema MP4 fallback)"
-                    } else {
-                        "Auto-route: $0.00 Free AI Storyboard-to-Cinema MP4"
+                    text = when {
+                        configuredCloudCount > 0 ->
+                            "Carbon Fusion: $configuredCloudCount cloud video provider(s) configured (Draft-First & Zero-Spend Confirmation enabled) or Free $0.00 Storyboard MP4."
+                        durationSec <= 15 && hasByokVideoKey ->
+                            "Auto-route: BYOK Neural Video Clip (with Free Cinema MP4 fallback)"
+                        else ->
+                            "Auto-route: $0.00 Free Director + Storyboard-to-Cinema MP4"
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+
+                Text("Resolution Tier", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    VIDEO_RESOLUTIONS.forEach { res ->
+                        FilterChip(
+                            selected = resolutionTier == res,
+                            onClick = {
+                                resolutionTier = res
+                                videoPrefs.edit().putString("resolution_tier", res).apply()
+                            },
+                            label = { Text(res.uppercase()) },
+                            modifier = Modifier.minimumInteractiveComponentSize()
+                        )
+                    }
+                }
 
                 Text("Aspect Ratio", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
                 FlowRow(

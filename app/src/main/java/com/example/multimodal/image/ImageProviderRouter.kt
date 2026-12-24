@@ -11,8 +11,12 @@ import com.example.providers.GatewayAuthCredential
 import com.example.providers.SmartGatewayAdapter
 import com.example.security.SecureCredentialStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
@@ -50,7 +54,22 @@ data class RoutedImageOutput(
     val file: File,
     val backendModel: String,
     val tierLabel: String,
-    val usedSilentQuotaFallback: Boolean = false
+    val usedSilentQuotaFallback: Boolean = false,
+    val rawModelId: String = backendModel
+)
+
+data class ParallelImageComparisonResult(
+    val modelId: String,
+    val backendLabel: String,
+    val output: RoutedImageOutput? = null,
+    val error: String? = null,
+    val latencyMs: Long = 0L
+)
+
+data class LuminaBackendOption(
+    val id: String,
+    val displayLabel: String,
+    val tagSuffix: String
 )
 
 /**
@@ -76,7 +95,9 @@ class ImageProviderRouter(
         .writeTimeout(20, TimeUnit.SECONDS)
         .callTimeout(30, TimeUnit.SECONDS)
         .build(),
-    private val authCredentialProvider: (suspend (forceRefresh: Boolean) -> GatewayAuthCredential?)? = null
+    private val authCredentialProvider: (suspend (forceRefresh: Boolean) -> GatewayAuthCredential?)? = null,
+    private val allowInsecureLoopbackForTest: Boolean = false,
+    private val directCloudflareBaseUrlOverride: String? = null
 ) {
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
@@ -96,6 +117,13 @@ class ImageProviderRouter(
         return authCredentialProvider?.invoke(forceRefresh)?.takeIf { it.token.isNotBlank() }
     }
 
+    private fun isReachableGatewayUrl(url: String): Boolean {
+        val clean = url.trim().lowercase()
+        if (clean.startsWith("https://")) return true
+        return allowInsecureLoopbackForTest &&
+            (clean.startsWith("http://127.0.0.1") || clean.startsWith("http://localhost"))
+    }
+
     suspend fun routeAndGenerate(
         blueprint: VisualBlueprint,
         aspect: LuminaAspectSpec,
@@ -104,9 +132,16 @@ class ImageProviderRouter(
         thinkingLevel: ThinkingLevelOption = ThinkingLevelOption.AUTO_3_GEAR,
         seed: Int? = null,
         referenceImagePaths: List<String> = emptyList(),
+        selectedModelId: String = LUMINA_MODEL_AUTO,
+        strictSelectedModel: Boolean = false,
         onStage: suspend (Int, String) -> Unit = { _, _ -> }
     ): Result<RoutedImageOutput> = withContext(Dispatchers.IO) {
         runCatching {
+            val normalizedSelection = selectedModelId.trim().ifBlank { LUMINA_MODEL_AUTO }
+            val isExplicitCfModel = normalizedSelection.startsWith("@cf/")
+            val isExplicitGeminiByok = normalizedSelection == GEMINI_BYOK_MODEL_SELECTION
+            val effectiveStrict = strictSelectedModel || isExplicitCfModel || isExplicitGeminiByok
+
             val paidGeminiKey = credentialStore.getPaidGeminiKey()?.trim().orEmpty()
                 .ifEmpty { credentialStore.getApiKey(HostingProvider.GEMINI_PLATFORM_DIRECT)?.trim().orEmpty() }
             var silentFallbackFromTier1 = false
@@ -118,8 +153,11 @@ class ImageProviderRouter(
             }
             val effectiveSeed = seed ?: (((blueprint.masterPromptEn.hashCode() xor System.nanoTime().toInt()) and 0x7FFFFFFF).let { if (it <= 0) 1 else it })
 
-            // Tier 1: Official 2026 Gemini Nano Banana :generateContent chain (no deprecated :predict/Imagen)
-            if (paidGeminiKey.isNotEmpty()) {
+            // Tier 1: Official 2026 Gemini Nano Banana :generateContent chain (skipped when user explicitly chose a @cf/... model)
+            if (isExplicitGeminiByok && paidGeminiKey.isEmpty()) {
+                error("Gemini (BYOK) image engine selected, but no Gemini API key is configured in Settings.")
+            }
+            if (!isExplicitCfModel && paidGeminiKey.isNotEmpty()) {
                 val geminiModels = geminiModelChainFor(thinkingLevel)
                 val safePrompt = compressPromptPreservingSubject(blueprint.masterPromptEn, MAX_IMAGE_PROMPT_CHARS)
                 val imageSize = if (thinkingLevel == ThinkingLevelOption.HIGH || thinkingLevel == ThinkingLevelOption.EXTREME_SUPER_POWERFUL) "2K" else "1K"
@@ -139,9 +177,10 @@ class ImageProviderRouter(
                         onStage(92, "Finalizing high-res image...")
                         return@runCatching RoutedImageOutput(
                             file = writeImageBytes(geminiRes.getOrThrow()),
-                            backendModel = friendlyBackendName(modelId),
+                            backendModel = formatBackendModelBadge(modelId),
                             tierLabel = GEMINI_TIER_LABEL,
-                            usedSilentQuotaFallback = false
+                            usedSilentQuotaFallback = false,
+                            rawModelId = modelId
                         )
                     } else {
                         val ex = geminiRes.exceptionOrNull()
@@ -166,26 +205,33 @@ class ImageProviderRouter(
                         }
                     }
                 }
+                if (isExplicitGeminiByok) {
+                    error(tier1Error ?: "Gemini (BYOK) image generation failed.")
+                }
             }
 
             // Tier 2A: $0.00 Free Cloud Cluster via Cloudflare Smart Proxy (dual-auth: Master Token OR Firebase JWT)
             val gatewayUrl = gatewayBaseUrlProvider().trim().trimEnd('/')
-            val initialProxyCredential = if (gatewayUrl.startsWith("https://", ignoreCase = true)) {
+            val initialProxyCredential = if (isReachableGatewayUrl(gatewayUrl)) {
                 resolveGatewayCredential(forceRefresh = false)
             } else {
                 null
             }
             var proxyError: String? = null
 
-            if (gatewayUrl.startsWith("https://", ignoreCase = true) && initialProxyCredential != null) {
+            if (isReachableGatewayUrl(gatewayUrl) && initialProxyCredential != null) {
                 val proxyLadder = when {
                     thinkingLevel == ThinkingLevelOption.HIGH || thinkingLevel == ThinkingLevelOption.EXTREME_SUPER_POWERFUL ->
-                        listOf(CF_FLUX_2_DEV, CF_FLUX_KLEIN, CF_LUCID_ORIGIN, CF_FLUX_SCHNELL)
+                        listOf(CF_FLUX_2_DEV, CF_FLUX_KLEIN_9B, CF_FLUX_KLEIN, CF_LUCID_ORIGIN, CF_PHOENIX, CF_FLUX_SCHNELL)
                     else ->
-                        listOf(CF_FLUX_KLEIN, CF_FLUX_2_DEV, CF_LUCID_ORIGIN, CF_FLUX_SCHNELL)
+                        listOf(CF_FLUX_KLEIN, CF_FLUX_KLEIN_9B, CF_FLUX_2_DEV, CF_LUCID_ORIGIN, CF_PHOENIX, CF_FLUX_SCHNELL)
                 }
-                val preferredModel = preferredModelOrder?.firstOrNull { it in proxyLadder } ?: proxyLadder.first()
-                onStage(52, "Making the first draft...")
+                val preferredModel = if (isExplicitCfModel) {
+                    normalizedSelection
+                } else {
+                    preferredModelOrder?.firstOrNull { it in proxyLadder } ?: proxyLadder.first()
+                }
+                onStage(52, "Generating via ${friendlyBackendName(preferredModel)}...")
                 val proxyRes = runCatching {
                     callCloudflareProxyWithRefresh(
                         baseUrl = gatewayUrl,
@@ -194,7 +240,8 @@ class ImageProviderRouter(
                         preferredModel = preferredModel,
                         aspect = aspect,
                         referenceImagePaths = refPaths.take(4),
-                        seed = effectiveSeed
+                        seed = effectiveSeed,
+                        strictModel = effectiveStrict
                     )
                 }
                 if (proxyRes.isSuccess) {
@@ -202,9 +249,10 @@ class ImageProviderRouter(
                     onStage(94, "Finalizing high-res image...")
                     return@runCatching RoutedImageOutput(
                         file = writeImageBytes(bytes),
-                        backendModel = friendlyBackendName(usedModel),
+                        backendModel = formatBackendModelBadge(usedModel),
                         tierLabel = "$0.00 Free Cloud",
-                        usedSilentQuotaFallback = silentFallbackFromTier1
+                        usedSilentQuotaFallback = silentFallbackFromTier1 || (usedModel != preferredModel && !effectiveStrict),
+                        rawModelId = usedModel
                     )
                 } else {
                     val ex = proxyRes.exceptionOrNull()
@@ -218,7 +266,7 @@ class ImageProviderRouter(
                         providerOrModel = preferredModel
                     )
                 }
-            } else if (gatewayUrl.startsWith("https://", ignoreCase = true)) {
+            } else if (isReachableGatewayUrl(gatewayUrl)) {
                 proxyError = "Smart Gateway authentication required (sign in with Google or set Owner Master Token)."
             }
 
@@ -227,8 +275,10 @@ class ImageProviderRouter(
             val cfToken = credentialStore.getCloudflareAiToken()?.trim().orEmpty()
             var cfError: String? = null
             if (accountId.isNotEmpty() && cfToken.isNotEmpty()) {
-                val chain = preferredModelOrder?.takeIf { it.isNotEmpty() }
-                    ?: listOf(
+                val chain = when {
+                    isExplicitCfModel -> listOf(normalizedSelection)
+                    !preferredModelOrder.isNullOrEmpty() -> preferredModelOrder
+                    else -> listOf(
                         CF_FLUX_2_DEV,
                         CF_FLUX_KLEIN_9B,
                         CF_FLUX_KLEIN,
@@ -236,6 +286,7 @@ class ImageProviderRouter(
                         CF_PHOENIX,
                         CF_FLUX_SCHNELL
                     )
+                }
                 val permanentlySkippedModels = mutableSetOf<String>()
                 var activePrompt = blueprint.masterPromptEn
                 var activeRefPath = referenceImagePath
@@ -271,9 +322,10 @@ class ImageProviderRouter(
                         onStage(95, "Finalizing high-res image...")
                         return@runCatching RoutedImageOutput(
                             file = writeImageBytes(directRes.getOrThrow()),
-                            backendModel = friendlyBackendName(modelId),
+                            backendModel = formatBackendModelBadge(modelId),
                             tierLabel = "$0.00 Free Cloud",
-                            usedSilentQuotaFallback = silentFallbackFromTier1
+                            usedSilentQuotaFallback = silentFallbackFromTier1,
+                            rawModelId = modelId
                         )
                     }
 
@@ -306,9 +358,10 @@ class ImageProviderRouter(
                                         onStage(95, "Finalizing high-res image...")
                                         return@runCatching RoutedImageOutput(
                                             file = writeImageBytes(retryRes.getOrThrow()),
-                                            backendModel = friendlyBackendName(modelId),
+                                            backendModel = formatBackendModelBadge(modelId),
                                             tierLabel = "$0.00 Free Cloud",
-                                            usedSilentQuotaFallback = true
+                                            usedSilentQuotaFallback = true,
+                                            rawModelId = modelId
                                         )
                                     }
                                 }
@@ -338,9 +391,10 @@ class ImageProviderRouter(
                                             onStage(95, "Finalizing high-res image...")
                                             return@runCatching RoutedImageOutput(
                                                 file = writeImageBytes(retryRes.getOrThrow()),
-                                                backendModel = friendlyBackendName(modelId),
+                                                backendModel = formatBackendModelBadge(modelId),
                                                 tierLabel = "$0.00 Free Cloud",
-                                                usedSilentQuotaFallback = silentFallbackFromTier1
+                                                usedSilentQuotaFallback = silentFallbackFromTier1,
+                                                rawModelId = modelId
                                             )
                                         }
                                 }
@@ -353,6 +407,15 @@ class ImageProviderRouter(
                     }
                 }
                 cfError = lastErr
+            }
+
+            if (effectiveStrict && isExplicitCfModel) {
+                val explicitReason = buildString {
+                    append("Selected model $normalizedSelection failed cleanly without aliasing. ")
+                    if (!cfError.isNullOrBlank()) append("Direct CF: $cfError. ")
+                    if (!proxyError.isNullOrBlank()) append("Gateway: $proxyError")
+                }
+                error(explicitReason)
             }
 
             // Tier 3: Pollinations Flux fallback (optional Bearer API key via gen.pollinations.ai, else unkeyed zero-key fallback)
@@ -372,7 +435,8 @@ class ImageProviderRouter(
                     file = writeImageBytes(freeRes.getOrThrow()),
                     backendModel = "Pollinations Flux",
                     tierLabel = if (pollinationsKey != null) "Pollinations Keyed" else FREE_FALLBACK_TIER_LABEL,
-                    usedSilentQuotaFallback = true
+                    usedSilentQuotaFallback = true,
+                    rawModelId = "pollinations/flux"
                 )
             }
 
@@ -392,6 +456,85 @@ class ImageProviderRouter(
                 providerOrModel = "AllImageTiers"
             )
             error(reason)
+        }
+    }
+
+    suspend fun routeAndGenerateParallelComparison(
+        blueprint: VisualBlueprint,
+        aspect: LuminaAspectSpec,
+        models: List<String> = DEFAULT_PARALLEL_MODELS,
+        referenceImagePaths: List<String> = emptyList(),
+        seed: Int? = null,
+        onStage: suspend (Int, String) -> Unit = { _, _ -> }
+    ): List<ParallelImageComparisonResult> = withContext(Dispatchers.IO) {
+        val uniqueModels = models.distinct().ifEmpty { DEFAULT_PARALLEL_MODELS }
+        val effectiveSeed = seed ?: (((blueprint.masterPromptEn.hashCode() xor System.nanoTime().toInt()) and 0x7FFFFFFF).let { if (it <= 0) 1 else it })
+        val gatewayUrl = gatewayBaseUrlProvider().trim().trimEnd('/')
+        val initialCredential = if (isReachableGatewayUrl(gatewayUrl)) {
+            resolveGatewayCredential(forceRefresh = false)
+        } else {
+            null
+        }
+
+        if (isReachableGatewayUrl(gatewayUrl) && initialCredential != null) {
+            onStage(42, "Running ${uniqueModels.size} image models in parallel via Smart Gateway...")
+            val multiAttempt = runCatching {
+                callCloudflareMultiProxyWithRefresh(
+                    baseUrl = gatewayUrl,
+                    initialCredential = initialCredential,
+                    blueprint = blueprint,
+                    models = uniqueModels,
+                    aspect = aspect,
+                    referenceImagePaths = referenceImagePaths.take(4),
+                    seed = effectiveSeed
+                )
+            }
+            if (multiAttempt.isSuccess) {
+                val results = multiAttempt.getOrThrow()
+                if (results.isNotEmpty()) {
+                    onStage(94, "Parallel comparison ready (${results.count { it.output != null }}/${results.size} succeeded)")
+                    return@withContext results
+                }
+            }
+        }
+
+        onStage(48, "Generating ${uniqueModels.size} strict models concurrently...")
+        supervisorScope {
+            uniqueModels.map { modelId ->
+                async {
+                    val startMs = System.currentTimeMillis()
+                    val timedRes = withTimeoutOrNull(35_000L) {
+                        routeAndGenerate(
+                            blueprint = blueprint,
+                            aspect = aspect,
+                            referenceImagePath = referenceImagePaths.firstOrNull(),
+                            referenceImagePaths = referenceImagePaths,
+                            seed = effectiveSeed,
+                            selectedModelId = modelId,
+                            strictSelectedModel = true
+                        )
+                    } ?: Result.failure(IllegalStateException("Timed out after 35s for $modelId"))
+                    val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                    if (timedRes.isSuccess) {
+                        val out = timedRes.getOrThrow()
+                        ParallelImageComparisonResult(
+                            modelId = modelId,
+                            backendLabel = formatBackendModelBadge(modelId),
+                            output = out,
+                            error = null,
+                            latencyMs = latency
+                        )
+                    } else {
+                        ParallelImageComparisonResult(
+                            modelId = modelId,
+                            backendLabel = formatBackendModelBadge(modelId),
+                            output = null,
+                            error = timedRes.exceptionOrNull()?.localizedMessage ?: "Model $modelId failed.",
+                            latencyMs = latency
+                        )
+                    }
+                }
+            }.awaitAll()
         }
     }
 
@@ -512,7 +655,8 @@ class ImageProviderRouter(
         preferredModel: String,
         aspect: LuminaAspectSpec,
         referenceImagePaths: List<String>,
-        seed: Int
+        seed: Int,
+        strictModel: Boolean = false
     ): Pair<ByteArray, String> {
         return try {
             callCloudflareProxy(
@@ -522,7 +666,8 @@ class ImageProviderRouter(
                 preferredModel = preferredModel,
                 aspect = aspect,
                 referenceImagePaths = referenceImagePaths,
-                seed = seed
+                seed = seed,
+                strictModel = strictModel
             )
         } catch (err: ProxyHttpException) {
             if (err.httpCode == 401 && initialCredential.authMode == SmartGatewayAdapter.AUTH_MODE_FIREBASE_JWT) {
@@ -535,7 +680,8 @@ class ImageProviderRouter(
                     preferredModel = preferredModel,
                     aspect = aspect,
                     referenceImagePaths = referenceImagePaths,
-                    seed = seed
+                    seed = seed,
+                    strictModel = strictModel
                 )
             } else {
                 throw err
@@ -550,7 +696,8 @@ class ImageProviderRouter(
         preferredModel: String,
         aspect: LuminaAspectSpec,
         referenceImagePaths: List<String>,
-        seed: Int
+        seed: Int,
+        strictModel: Boolean = false
     ): Pair<ByteArray, String> {
         val alignedW = alignMultipleOf16(aspect.width.coerceAtMost(1280))
         val alignedH = alignMultipleOf16(aspect.height.coerceAtMost(1280))
@@ -558,6 +705,7 @@ class ImageProviderRouter(
             .put("prompt", blueprint.masterPromptEn)
             .put("negative_prompt", blueprint.negativePrompt)
             .put("model", preferredModel)
+            .put("strict_model", strictModel)
             .put("width", alignedW)
             .put("height", alignedH)
             .put("seed", seed)
@@ -601,6 +749,142 @@ class ImageProviderRouter(
         }
     }
 
+    private suspend fun callCloudflareMultiProxyWithRefresh(
+        baseUrl: String,
+        initialCredential: GatewayAuthCredential,
+        blueprint: VisualBlueprint,
+        models: List<String>,
+        aspect: LuminaAspectSpec,
+        referenceImagePaths: List<String>,
+        seed: Int
+    ): List<ParallelImageComparisonResult> {
+        return try {
+            callCloudflareMultiProxy(
+                baseUrl = baseUrl,
+                clientToken = initialCredential.token,
+                blueprint = blueprint,
+                models = models,
+                aspect = aspect,
+                referenceImagePaths = referenceImagePaths,
+                seed = seed
+            )
+        } catch (err: ProxyHttpException) {
+            if (err.httpCode == 401 && initialCredential.authMode == SmartGatewayAdapter.AUTH_MODE_FIREBASE_JWT) {
+                val refreshed = resolveGatewayCredential(forceRefresh = true)
+                    ?: throw ProxyHttpException(401, "Firebase session expired — please sign in again.")
+                callCloudflareMultiProxy(
+                    baseUrl = baseUrl,
+                    clientToken = refreshed.token,
+                    blueprint = blueprint,
+                    models = models,
+                    aspect = aspect,
+                    referenceImagePaths = referenceImagePaths,
+                    seed = seed
+                )
+            } else {
+                throw err
+            }
+        }
+    }
+
+    private fun callCloudflareMultiProxy(
+        baseUrl: String,
+        clientToken: String,
+        blueprint: VisualBlueprint,
+        models: List<String>,
+        aspect: LuminaAspectSpec,
+        referenceImagePaths: List<String>,
+        seed: Int
+    ): List<ParallelImageComparisonResult> {
+        val alignedW = alignMultipleOf16(aspect.width.coerceAtMost(1280))
+        val alignedH = alignMultipleOf16(aspect.height.coerceAtMost(1280))
+        val payload = JSONObject()
+            .put("prompt", blueprint.masterPromptEn)
+            .put("negative_prompt", blueprint.negativePrompt)
+            .put("models", JSONArray(models))
+            .put("width", alignedW)
+            .put("height", alignedH)
+            .put("seed", seed)
+            .put("steps", blueprint.recommendedSteps.coerceIn(4, 28))
+
+        val encodedRefs = JSONArray()
+        referenceImagePaths.take(4).forEach { refPath ->
+            val refFile = File(refPath)
+            if (refFile.exists() && refFile.length() in 1..(4 * 1024 * 1024)) {
+                encodedRefs.put(Base64.encodeToString(refFile.readBytes(), Base64.NO_WRAP))
+            }
+        }
+        if (encodedRefs.length() > 0) {
+            payload.put("image", encodedRefs.getString(0))
+            payload.put("images", encodedRefs)
+        }
+
+        val req = Request.Builder()
+            .url("$baseUrl/v1/images/multi")
+            .header("Authorization", "Bearer $clientToken")
+            .header("Content-Type", "application/json")
+            .post(payload.toString().toRequestBody(jsonMedia))
+            .build()
+
+        val multiClient = httpClient.newBuilder()
+            .readTimeout(45, TimeUnit.SECONDS)
+            .callTimeout(45, TimeUnit.SECONDS)
+            .build()
+
+        multiClient.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                val errMsg = runCatching {
+                    JSONObject(raw).optJSONObject("error")?.optString("message")
+                }.getOrNull()?.takeIf { it.isNotBlank() } ?: "HTTP ${resp.code}"
+                throw ProxyHttpException(resp.code, "Parallel image gateway error (HTTP ${resp.code}): $errMsg")
+            }
+            val json = JSONObject(raw)
+            val arr = json.optJSONArray("results") ?: JSONArray()
+            val outList = ArrayList<ParallelImageComparisonResult>(arr.length())
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val modelId = item.optString("model").ifBlank { models.getOrElse(i) { CF_FLUX_SCHNELL } }
+                val latencyMs = item.optLong("latency_ms", 0L)
+                val b64 = item.optString("b64_json").trim()
+                val isOk = item.optBoolean("ok", false) || item.optString("status").equals("ok", ignoreCase = true)
+                if (b64.isNotEmpty() && isOk) {
+                    val decoded = runCatching { Base64.decode(b64, Base64.DEFAULT) }
+                    if (decoded.isSuccess && decoded.getOrThrow().isNotEmpty()) {
+                        val file = writeImageBytes(decoded.getOrThrow())
+                        outList.add(
+                            ParallelImageComparisonResult(
+                                modelId = modelId,
+                                backendLabel = formatBackendModelBadge(modelId),
+                                output = RoutedImageOutput(
+                                    file = file,
+                                    backendModel = formatBackendModelBadge(modelId),
+                                    tierLabel = "$0.00 Free Cloud",
+                                    usedSilentQuotaFallback = false,
+                                    rawModelId = modelId
+                                ),
+                                error = null,
+                                latencyMs = latencyMs
+                            )
+                        )
+                        continue
+                    }
+                }
+                val errMsg = item.optString("error").ifBlank { "Model $modelId returned no image." }
+                outList.add(
+                    ParallelImageComparisonResult(
+                        modelId = modelId,
+                        backendLabel = formatBackendModelBadge(modelId),
+                        output = null,
+                        error = errMsg,
+                        latencyMs = latencyMs
+                    )
+                )
+            }
+            return outList
+        }
+    }
+
     private fun callCloudflareDirect(
         accountId: String,
         apiToken: String,
@@ -610,7 +894,9 @@ class ImageProviderRouter(
         referenceImagePath: String?,
         seed: Int? = null
     ): ByteArray {
-        val url = "https://api.cloudflare.com/client/v4/accounts/$accountId/ai/run/$modelId"
+        val cfBase = directCloudflareBaseUrlOverride?.trim()?.trimEnd('/')
+            ?: "https://api.cloudflare.com/client/v4"
+        val url = "$cfBase/accounts/$accountId/ai/run/$modelId"
         val alignedW = alignMultipleOf16(aspect.width)
         val alignedH = alignMultipleOf16(aspect.height)
         val req = when {
@@ -739,6 +1025,40 @@ class ImageProviderRouter(
         const val CF_LUCID_ORIGIN = "@cf/leonardo/lucid-origin"
         const val CF_PHOENIX = "@cf/leonardo/phoenix-1.0"
         const val CF_FLUX_SCHNELL = "@cf/black-forest-labs/flux-1-schnell"
+
+        const val LUMINA_MODEL_AUTO = "auto_fusion"
+        const val LUMINA_MODEL_PARALLEL_COMPARE = "parallel_comparison"
+        const val GEMINI_BYOK_MODEL_SELECTION = "gemini_byok"
+
+        val DEFAULT_PARALLEL_MODELS: List<String> = listOf(
+            CF_FLUX_2_DEV,
+            CF_FLUX_KLEIN_9B,
+            CF_LUCID_ORIGIN,
+            CF_FLUX_SCHNELL
+        )
+
+        val SELECTABLE_OPTIONS: List<LuminaBackendOption> = listOf(
+            LuminaBackendOption(LUMINA_MODEL_AUTO, "Auto Fusion", "auto_fusion"),
+            LuminaBackendOption(LUMINA_MODEL_PARALLEL_COMPARE, "Compare 4x", "compare_4x"),
+            LuminaBackendOption(CF_FLUX_2_DEV, "FLUX.2-Dev", "flux_2_dev"),
+            LuminaBackendOption(CF_FLUX_KLEIN_9B, "FLUX.2-Klein-9B", "flux_2_klein_9b"),
+            LuminaBackendOption(CF_FLUX_KLEIN, "FLUX.2-Klein-4B", "flux_2_klein_4b"),
+            LuminaBackendOption(CF_LUCID_ORIGIN, "Lucid Origin", "lucid_origin"),
+            LuminaBackendOption(CF_PHOENIX, "Phoenix 1.0", "phoenix_1_0"),
+            LuminaBackendOption(CF_FLUX_SCHNELL, "FLUX.1-Schnell", "flux_1_schnell"),
+            LuminaBackendOption(GEMINI_BYOK_MODEL_SELECTION, "Gemini (BYOK)", "gemini_byok")
+        )
+
+        fun displayOptionLabel(modelId: String): String =
+            SELECTABLE_OPTIONS.firstOrNull { it.id == modelId }?.displayLabel ?: friendlyBackendName(modelId)
+
+        fun formatBackendModelBadge(modelId: String): String {
+            val clean = modelId.trim()
+            if (clean.startsWith("@cf/") || clean.startsWith("gemini-")) {
+                return "${friendlyBackendName(clean)} ($clean)"
+            }
+            return friendlyBackendName(clean)
+        }
 
         fun detectImageExtension(bytes: ByteArray): String {
             if (bytes.size >= 4 &&

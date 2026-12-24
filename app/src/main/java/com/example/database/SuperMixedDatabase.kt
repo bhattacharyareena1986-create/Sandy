@@ -237,7 +237,6 @@ abstract class SuperMixedDatabase : RoomDatabase() {
                                 MIGRATION_5_6,
                                 MIGRATION_6_7
                             )
-                            .fallbackToDestructiveMigration(dropAllTables = true)
                             .build()
                     }
                     diskDb.getOrElse { err ->
@@ -248,7 +247,6 @@ abstract class SuperMixedDatabase : RoomDatabase() {
                             appContext,
                             SuperMixedDatabase::class.java
                         )
-                            .fallbackToDestructiveMigration(dropAllTables = true)
                             .build()
                     }.also { INSTANCE = it }
                 }

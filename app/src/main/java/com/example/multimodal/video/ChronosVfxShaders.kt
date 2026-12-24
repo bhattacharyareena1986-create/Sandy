@@ -114,7 +114,21 @@ object ChronosVfxShaders {
             }
         """.trimIndent()
 
-        ChronosGenre.CINEMATIC_MOVIE, ChronosGenre.AUTO -> """
+        ChronosGenre.AUTO -> """
+            #version 100
+            precision mediump float;
+            uniform sampler2D uTexSampler;
+            uniform float uTimeSec;
+            varying vec2 vTexSamplingCoord;
+            void main() {
+                vec4 c = texture2D(uTexSampler, vTexSamplingCoord);
+                vec3 balanced = mix(c.rgb, (c.rgb - 0.5) * 1.04 + 0.5, 0.65);
+                float softVig = 1.0 - smoothstep(0.50, 0.90, length(vTexSamplingCoord - vec2(0.5))) * 0.16;
+                gl_FragColor = vec4(clamp(balanced * softVig, 0.0, 1.0), c.a);
+            }
+        """.trimIndent()
+
+        ChronosGenre.CINEMATIC_MOVIE -> """
             #version 100
             precision mediump float;
             uniform sampler2D uTexSampler;

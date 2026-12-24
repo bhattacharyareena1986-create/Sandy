@@ -79,6 +79,8 @@
 -keep class com.example.models.** { *; }
 -keep class com.example.data.models.** { *; }
 -keep class com.example.network.** { *; }
+-keep class com.example.fusion.** { *; }
+-keep class com.example.multimodal.** { *; }
 -dontwarn com.squareup.moshi.**
 
 # Kotlinx Serialization / Gson safety (if transitively included)

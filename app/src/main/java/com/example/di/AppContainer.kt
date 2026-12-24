@@ -57,6 +57,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Manual dependency injection container wiring all V3 engines, stores, Cloud Vault,
@@ -232,9 +235,16 @@ class AppContainer(context: Context) {
     fun currentEffectiveGatewayUrl(): String =
         com.example.repositories.AppPreferences.effectiveGatewayBaseUrl(latestPreferences)
 
-    suspend fun activateSmartGatewayAfterSignIn(): com.example.providers.GatewayVerificationResult? {
+    private val gatewayActivationMutex = Mutex()
+
+    suspend fun activateSmartGatewayAfterSignIn(
+        forceLiveProbe: Boolean = true
+    ): com.example.providers.GatewayVerificationResult? = gatewayActivationMutex.withLock {
         val effectiveUrl = currentEffectiveGatewayUrl()
-        if (effectiveUrl.isBlank()) return null
+        if (effectiveUrl.isBlank()) {
+            smartGatewayAdapter.clearVerificationStatus()
+            return@withLock null
+        }
         if (latestPreferences.connectionMode != com.example.repositories.ConnectionMode.SMART_GATEWAY) {
             applyPreferencesSynchronously {
                 it.copy(connectionMode = com.example.repositories.ConnectionMode.SMART_GATEWAY)
@@ -243,13 +253,17 @@ class AppContainer(context: Context) {
                 preferencesRepository.setConnectionMode(com.example.repositories.ConnectionMode.SMART_GATEWAY)
             }
         }
-        val verify = smartGatewayAdapter.verifyFiveStageGatewayAccess()
+        val verify = withTimeoutOrNull(40_000L) {
+            smartGatewayAdapter.verifyFiveStageGatewayAccess(liveProbe = forceLiveProbe)
+        } ?: smartGatewayAdapter.publishVerificationTimeout(
+            "Smart Gateway verification timed out after 40s. Tap Re-verify Now."
+        )
         if (verify.ok) {
             runCatching { providerManager.syncGatewayModels() }
         }
         runCatching { providerManager.refreshConfigurationStates() }
         runCatching { quotaRecoveryManager.recomputeUnifiedAvailability(providerManager.getConfiguredProviders()) }
-        return verify
+        return@withLock verify
     }
 
     val smartGatewayAdapter: com.example.providers.SmartGatewayAdapter by lazy {
@@ -402,6 +416,57 @@ class AppContainer(context: Context) {
         )
     }
 
+    val carbonVideoJobStore: com.example.multimodal.video.CarbonVideoJobStore by lazy {
+        com.example.multimodal.video.CarbonVideoJobStore(appContext)
+    }
+
+    val carbonVideoRepository: com.example.multimodal.video.CarbonVideoRepository by lazy {
+        com.example.multimodal.video.CarbonVideoRepository(
+            context = appContext,
+            gatewayBaseUrlProvider = {
+                com.example.repositories.AppPreferences.effectiveGatewayBaseUrl(latestPreferences)
+            },
+            authCredentialProvider = { forceRefresh ->
+                smartGatewayAdapter.resolveCredential(forceRefresh)
+            },
+            jobStore = carbonVideoJobStore
+        )
+    }
+
+    val carbonImageProjectStore: com.example.multimodal.image.CarbonImageProjectStore by lazy {
+        com.example.multimodal.image.CarbonImageProjectStore(appContext)
+    }
+
+    val carbonImageRepository: com.example.multimodal.image.CarbonImageRepository by lazy {
+        com.example.multimodal.image.CarbonImageRepository(
+            context = appContext,
+            gatewayBaseUrlProvider = {
+                com.example.repositories.AppPreferences.effectiveGatewayBaseUrl(latestPreferences)
+            },
+            authCredentialProvider = { forceRefresh ->
+                smartGatewayAdapter.resolveCredential(forceRefresh)?.token
+            },
+            projectStore = carbonImageProjectStore
+        )
+    }
+
+    val carbonOmniVaultStore: com.example.fusion.CarbonOmniVaultStore by lazy {
+        com.example.fusion.CarbonOmniVaultStore(appContext)
+    }
+
+    val carbonFusionRepository: com.example.fusion.CarbonFusionRepository by lazy {
+        com.example.fusion.CarbonFusionRepository(
+            context = appContext,
+            gatewayBaseUrlProvider = {
+                com.example.repositories.AppPreferences.effectiveGatewayBaseUrl(latestPreferences)
+            },
+            authCredentialProvider = { forceRefresh ->
+                smartGatewayAdapter.resolveCredential(forceRefresh)
+            },
+            vaultStore = carbonOmniVaultStore
+        )
+    }
+
     init {
         runCatching { credentialStore.seedFromBuildConfigIfEmpty() }
             .onFailure { android.util.Log.w("AppContainer", "BuildConfig key auto-seed skipped", it) }
@@ -442,11 +507,17 @@ class AppContainer(context: Context) {
                 googleAuthManager.authStateFlow().collect { user ->
                     if (user == null) {
                         lastAutoActivatedUid = null
-                        smartGatewayAdapter.clearVerificationStatus()
+                        if (credentialStore.hasGatewayClientToken() && currentEffectiveGatewayUrl().isNotBlank()) {
+                            runCatching { activateSmartGatewayAfterSignIn(forceLiveProbe = true) }
+                        } else {
+                            smartGatewayAdapter.clearVerificationStatus()
+                        }
                     } else if (lastAutoActivatedUid != user.uid && currentEffectiveGatewayUrl().isNotBlank()) {
                         lastAutoActivatedUid = user.uid
-                        runCatching { activateSmartGatewayAfterSignIn() }
+                        runCatching { activateSmartGatewayAfterSignIn(forceLiveProbe = true) }
                             .onFailure { android.util.Log.w("AppContainer", "Auto gateway activation skipped", it) }
+                    } else {
+                        smartGatewayAdapter.refreshActivationStatusSnapshot()
                     }
                 }
             }.onFailure { android.util.Log.w("AppContainer", "authStateFlow observer skipped", it) }

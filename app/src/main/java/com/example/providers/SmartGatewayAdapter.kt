@@ -40,6 +40,17 @@ data class GatewayAuthCredential(
     val authMode: String // "master_token" or "firebase_jwt"
 )
 
+data class SuperMixedGatewayResult(
+    val provider: String,
+    val model: String,
+    val ok: Boolean,
+    val httpStatus: Int,
+    val latencyMs: Long,
+    val reasoningApplied: String,
+    val content: String? = null,
+    val error: String? = null
+)
+
 data class GatewayStageResult(
     val stage: Int,
     val name: String,
@@ -70,12 +81,33 @@ data class GatewayVerificationResult(
     val unlimitedFreeAccess: Boolean = false,
     val activeProviders: List<String> = emptyList(),
     val activeProviderCount: Int = 0,
+    val configuredProviders: Map<String, Boolean> = emptyMap(),
+    val workersAiBound: Boolean? = null,
     val liveProbeResults: List<GatewayLiveProbeResult> = emptyList(),
     val failedStage: Int? = null,
     val stageName: String? = null,
     val message: String,
     val httpCode: Int? = null,
     val latencyMs: Long = 0L
+)
+
+enum class GatewayActivationStatusKind {
+    CHECKING,
+    ALL_ACTIVATED,
+    PARTIAL_ACTIVATED,
+    DISCONNECTED
+}
+
+data class GatewayActivationStatus(
+    val kind: GatewayActivationStatusKind = GatewayActivationStatusKind.DISCONNECTED,
+    val headline: String = "Smart Gateway not connected",
+    val detailLine: String = "Sign in with Google or configure a Gateway Client Token to activate Smart Gateway API keys.",
+    val activeProviderLabels: List<String> = emptyList(),
+    val unavailableProviderLabels: List<String> = emptyList(),
+    val workersAiBound: Boolean = false,
+    val httpCode: Int? = null,
+    val latencyMs: Long = 0L,
+    val checkedAtMs: Long = 0L
 )
 
 data class GatewayTelemetryHeaders(
@@ -198,6 +230,47 @@ open class SmartGatewayAdapter(
     private val _verificationFlow = MutableStateFlow<GatewayVerificationResult?>(null)
     val verificationFlow: StateFlow<GatewayVerificationResult?> = _verificationFlow.asStateFlow()
 
+    private val _isVerifyingFlow = MutableStateFlow(false)
+    val isVerifyingFlow: StateFlow<Boolean> = _isVerifyingFlow.asStateFlow()
+
+    private val _activationStatusFlow = MutableStateFlow(
+        evaluateActivationStatus(
+            verification = null,
+            isVerifying = false,
+            hasGatewayCredential = hasAnyGatewayCredential(),
+            gatewayBaseUrl = normalizedBaseUrl()
+        )
+    )
+    val activationStatusFlow: StateFlow<GatewayActivationStatus> = _activationStatusFlow.asStateFlow()
+
+    @Volatile
+    var verifiedGatewayProviders: Map<String, Boolean> = emptyMap()
+        private set
+
+    fun refreshActivationStatusSnapshot() {
+        _activationStatusFlow.value = evaluateActivationStatus(
+            verification = _verificationFlow.value,
+            isVerifying = _isVerifyingFlow.value,
+            hasGatewayCredential = hasAnyGatewayCredential(),
+            gatewayBaseUrl = normalizedBaseUrl()
+        )
+    }
+
+    private fun publishVerificationState(result: GatewayVerificationResult) {
+        if (result.ok && result.configuredProviders.values.any { it }) {
+            verifiedGatewayProviders = result.configuredProviders
+        } else if (result.ok && result.activeProviders.isNotEmpty()) {
+            verifiedGatewayProviders = result.activeProviders.associateWith { true }
+        }
+        _verificationFlow.value = result
+        _activationStatusFlow.value = evaluateActivationStatus(
+            verification = result,
+            isVerifying = false,
+            hasGatewayCredential = hasAnyGatewayCredential(),
+            gatewayBaseUrl = normalizedBaseUrl()
+        )
+    }
+
     override fun isConfigured(): Boolean {
         val base = normalizedBaseUrl()
         val hasMasterToken = clientTokenProvider()?.trim()?.isNotEmpty() == true
@@ -241,6 +314,13 @@ open class SmartGatewayAdapter(
 
     fun clearVerificationStatus() {
         _verificationFlow.value = null
+        _isVerifyingFlow.value = false
+        _activationStatusFlow.value = evaluateActivationStatus(
+            verification = null,
+            isVerifying = false,
+            hasGatewayCredential = hasAnyGatewayCredential(),
+            gatewayBaseUrl = normalizedBaseUrl()
+        )
     }
 
     fun recordDirectTelemetry(
@@ -349,6 +429,9 @@ open class SmartGatewayAdapter(
                 }
                 val freeOnly = json?.optBoolean("free_tier_only", true) ?: true
                 val unlimitedFree = json?.optBoolean("unlimited_free_access", true) ?: true
+                if (configuredMap.values.any { it }) {
+                    verifiedGatewayProviders = configuredMap
+                }
                 GatewayHealthResult(
                     ok = true,
                     message = "Healthy (${configuredMap.count { it.value }} providers configured)",
@@ -376,158 +459,194 @@ open class SmartGatewayAdapter(
     suspend fun verifyFiveStageGatewayAccess(
         liveProbe: Boolean = false
     ): GatewayVerificationResult = withContext(Dispatchers.IO) {
-        val base = normalizedBaseUrl()
-        if (!AppPreferences.isValidGatewayUrl(base)) {
-            return@withContext GatewayVerificationResult(
-                ok = false,
-                message = "Gateway URL must start with https:// (e.g., https://my-gw.workers.dev)."
-            ).also { _verificationFlow.value = it }
-        }
-        val initialCred = resolveCredential(forceRefresh = false)
-            ?: return@withContext GatewayVerificationResult(
-                ok = false,
-                message = "Sign in with Google or configure a Gateway Client Token first."
-            ).also { _verificationFlow.value = it }
-
-        val sentNonce = generateVerifyNonce()
-        val start = System.currentTimeMillis()
-        var currentCred: GatewayAuthCredential = initialCred
-        var retried = false
-        val verifyUrl = if (liveProbe) "$base/v1/auth/verify?live_probe=true" else "$base/v1/auth/verify"
-        val probeClient = if (liveProbe) {
-            client.newBuilder()
-                .readTimeout(25, TimeUnit.SECONDS)
-                .callTimeout(35, TimeUnit.SECONDS)
-                .build()
-        } else {
-            client
-        }
-
+        _isVerifyingFlow.value = true
+        _activationStatusFlow.value = evaluateActivationStatus(
+            verification = _verificationFlow.value,
+            isVerifying = true,
+            hasGatewayCredential = hasAnyGatewayCredential(),
+            gatewayBaseUrl = normalizedBaseUrl()
+        )
         try {
-            while (true) {
-                val builder = Request.Builder()
-                    .url(verifyUrl)
-                    .applyGatewayHeaders(currentCred.token, accept = "application/json", verifyNonce = sentNonce)
-                val request = if (liveProbe) {
-                    builder
-                        .header("Content-Type", "application/json")
-                        .post(JSONObject().put("live_probe", true).toString().toRequestBody(JSON_MEDIA_TYPE))
-                        .build()
-                } else {
-                    builder.get().build()
-                }
+            val base = normalizedBaseUrl()
+            if (!AppPreferences.isValidGatewayUrl(base)) {
+                return@withContext GatewayVerificationResult(
+                    ok = false,
+                    message = "Gateway URL must start with https:// (e.g., https://my-gw.workers.dev)."
+                ).also { publishVerificationState(it) }
+            }
+            val initialCred = resolveCredential(forceRefresh = false)
+                ?: return@withContext GatewayVerificationResult(
+                    ok = false,
+                    message = "Sign in with Google or configure a Gateway Client Token first."
+                ).also { publishVerificationState(it) }
 
-                probeClient.newCall(request).execute().use { resp ->
-                    val raw = resp.body?.string().orEmpty()
-                    val latency = System.currentTimeMillis() - start
-                    if (resp.code == 401 && !retried && currentCred.authMode == AUTH_MODE_FIREBASE_JWT) {
-                        val refreshed = resolveCredential(forceRefresh = true)
-                        if (refreshed != null && refreshed.token != currentCred.token) {
-                            currentCred = refreshed
-                            retried = true
-                            return@use
-                        }
+            val sentNonce = generateVerifyNonce()
+            val start = System.currentTimeMillis()
+            var currentCred: GatewayAuthCredential = initialCred
+            var retried = false
+            val verifyUrl = if (liveProbe) "$base/v1/auth/verify?live_probe=true" else "$base/v1/auth/verify"
+            val probeClient = if (liveProbe) {
+                client.newBuilder()
+                    .readTimeout(25, TimeUnit.SECONDS)
+                    .callTimeout(35, TimeUnit.SECONDS)
+                    .build()
+            } else {
+                client
+            }
+
+            try {
+                while (true) {
+                    val builder = Request.Builder()
+                        .url(verifyUrl)
+                        .applyGatewayHeaders(currentCred.token, accept = "application/json", verifyNonce = sentNonce)
+                    val request = if (liveProbe) {
+                        builder
+                            .header("Content-Type", "application/json")
+                            .post(JSONObject().put("live_probe", true).toString().toRequestBody(JSON_MEDIA_TYPE))
+                            .build()
+                    } else {
+                        builder.get().build()
                     }
-                    val json = runCatching { JSONObject(raw) }.getOrNull()
-                    val stagesList = parseStagesJson(json?.optJSONArray("stages"))
-                    if (!resp.isSuccessful) {
-                        val errObj = json?.optJSONObject("error")
-                        val failedStage = errObj?.takeIf { it.has("failed_stage") }?.optInt("failed_stage")
-                        val stageName = errObj?.optString("stage_name")?.takeIf { it.isNotBlank() }
-                        val errMsg = errObj?.optString("message")?.takeIf { it.isNotBlank() }
-                            ?: describeGatewayFailure(resp.code, raw)
+
+                    probeClient.newCall(request).execute().use { resp ->
+                        val raw = resp.body?.string().orEmpty()
+                        val latency = System.currentTimeMillis() - start
+                        if (resp.code == 401 && !retried && currentCred.authMode == AUTH_MODE_FIREBASE_JWT) {
+                            val refreshed = resolveCredential(forceRefresh = true)
+                            if (refreshed != null && refreshed.token != currentCred.token) {
+                                currentCred = refreshed
+                                retried = true
+                                return@use
+                            }
+                        }
+                        val json = runCatching { JSONObject(raw) }.getOrNull()
+                        val stagesList = parseStagesJson(json?.optJSONArray("stages"))
+                        val configuredMap = parseConfiguredProvidersJson(json?.optJSONObject("configured_providers"))
+                        val workersAiBound = json?.takeIf { it.has("workers_ai_bound") }
+                            ?.optBoolean("workers_ai_bound", false)
+                        val providersArr = json?.optJSONArray("active_providers") ?: JSONArray()
+                        val providersList = buildList {
+                            for (i in 0 until providersArr.length()) {
+                                val item = providersArr.optString(i).trim()
+                                if (item.isNotEmpty()) add(item)
+                            }
+                        }
+                        val liveProbes = parseLiveProbesJson(json?.optJSONArray("live_probe"))
+                        if (!resp.isSuccessful) {
+                            val errObj = json?.optJSONObject("error")
+                            val failedStage = errObj?.takeIf { it.has("failed_stage") }?.optInt("failed_stage")
+                            val stageName = errObj?.optString("stage_name")?.takeIf { it.isNotBlank() }
+                            val errMsg = errObj?.optString("message")?.takeIf { it.isNotBlank() }
+                                ?: describeGatewayFailure(resp.code, raw)
+                            return@withContext GatewayVerificationResult(
+                                ok = false,
+                                verified = false,
+                                stagesPassed = ((failedStage ?: 1) - 1).coerceAtLeast(0),
+                                stages = stagesList,
+                                authMode = currentCred.authMode,
+                                activeProviders = providersList,
+                                activeProviderCount = providersList.size,
+                                configuredProviders = configuredMap,
+                                workersAiBound = workersAiBound,
+                                liveProbeResults = liveProbes,
+                                failedStage = failedStage,
+                                stageName = stageName,
+                                message = errMsg,
+                                httpCode = resp.code,
+                                latencyMs = latency
+                            ).also { publishVerificationState(it) }
+                        }
+
+                        val verified = json?.optBoolean("verified", false) ?: false
+                        val stagesPassed = json?.optInt("stages_passed", 0) ?: 0
+                        val echoedNonce = json?.optString("server_nonce_echo")?.takeIf { it.isNotBlank() }
+                            ?: resp.header("X-Verify-Nonce-Echo")?.takeIf { it.isNotBlank() }
+                        val authMode = json?.optString("auth_mode")?.takeIf { it.isNotBlank() } ?: currentCred.authMode
+                        val uid = json?.optString("uid")?.takeIf { it.isNotBlank() }
+                        val uidHash = json?.optString("uid_hash")?.takeIf { it.isNotBlank() }
+                        val serverTs = json?.optString("server_timestamp_utc")?.takeIf { it.isNotBlank() }
+                        val unlimited = json?.optBoolean("unlimited_free_access", false) ?: false
+                        val count = json?.optInt("active_provider_count", providersList.size) ?: providersList.size
+
+                        val nonceValid = echoedNonce != null && echoedNonce == sentNonce
+                        val liveProbeOk = !liveProbe || liveProbes.any { it.ok }
+                        val passedAll = verified && stagesPassed >= 5 && nonceValid && liveProbeOk
+
+                        val msg = when {
+                            !nonceValid -> "Anti-fake check failed: server_nonce_echo missing or mismatched."
+                            !verified || stagesPassed < 5 -> "Gateway verification incomplete ($stagesPassed/5 stages)."
+                            !liveProbeOk -> "Stage 4 canary failed: 0/${liveProbes.size} live upstream providers responded OK."
+                            liveProbe && liveProbes.isNotEmpty() -> {
+                                val liveOk = liveProbes.count { it.ok }
+                                "Verified 5/5 • $liveOk/${liveProbes.size} live providers OK • Unlimited Free Access"
+                            }
+                            else -> "Verified 5/5 • Full-Power Cloud Models Active • Unlimited Free Access"
+                        }
+
                         return@withContext GatewayVerificationResult(
-                            ok = false,
-                            verified = false,
-                            stagesPassed = ((failedStage ?: 1) - 1).coerceAtLeast(0),
+                            ok = passedAll,
+                            verified = passedAll,
+                            stagesPassed = when {
+                                !nonceValid -> 0
+                                !liveProbeOk -> minOf(stagesPassed, 3)
+                                else -> stagesPassed
+                            },
                             stages = stagesList,
-                            authMode = currentCred.authMode,
-                            failedStage = failedStage,
-                            stageName = stageName,
-                            message = errMsg,
+                            authMode = authMode,
+                            uid = uid,
+                            uidHash = uidHash,
+                            serverNonceEcho = echoedNonce,
+                            serverTimestampUtc = serverTs,
+                            unlimitedFreeAccess = unlimited,
+                            activeProviders = providersList,
+                            activeProviderCount = count,
+                            configuredProviders = configuredMap,
+                            workersAiBound = workersAiBound,
+                            liveProbeResults = liveProbes,
+                            failedStage = when {
+                                !nonceValid -> 1
+                                !liveProbeOk -> 4
+                                !passedAll -> (stagesPassed + 1).coerceIn(1, 5)
+                                else -> null
+                            },
+                            stageName = when {
+                                !nonceValid -> "NONCE_ECHO_MISMATCH"
+                                !liveProbeOk -> "LIVE_UPSTREAM_CANARY_PROBE"
+                                else -> null
+                            },
+                            message = msg,
                             httpCode = resp.code,
                             latencyMs = latency
-                        ).also { _verificationFlow.value = it }
+                        ).also { publishVerificationState(it) }
                     }
-
-                    val providersArr = json?.optJSONArray("active_providers") ?: JSONArray()
-                    val providersList = buildList {
-                        for (i in 0 until providersArr.length()) {
-                            val item = providersArr.optString(i).trim()
-                            if (item.isNotEmpty()) add(item)
-                        }
-                    }
-                    val liveProbes = parseLiveProbesJson(json?.optJSONArray("live_probe"))
-                    val verified = json?.optBoolean("verified", false) ?: false
-                    val stagesPassed = json?.optInt("stages_passed", 0) ?: 0
-                    val echoedNonce = json?.optString("server_nonce_echo")?.takeIf { it.isNotBlank() }
-                        ?: resp.header("X-Verify-Nonce-Echo")?.takeIf { it.isNotBlank() }
-                    val authMode = json?.optString("auth_mode")?.takeIf { it.isNotBlank() } ?: currentCred.authMode
-                    val uid = json?.optString("uid")?.takeIf { it.isNotBlank() }
-                    val uidHash = json?.optString("uid_hash")?.takeIf { it.isNotBlank() }
-                    val serverTs = json?.optString("server_timestamp_utc")?.takeIf { it.isNotBlank() }
-                    val unlimited = json?.optBoolean("unlimited_free_access", false) ?: false
-                    val count = json?.optInt("active_provider_count", providersList.size) ?: providersList.size
-
-                    val nonceValid = echoedNonce != null && echoedNonce == sentNonce
-                    val liveProbeOk = !liveProbe || liveProbes.any { it.ok }
-                    val passedAll = verified && stagesPassed >= 5 && nonceValid && liveProbeOk
-
-                    val msg = when {
-                        !nonceValid -> "Anti-fake check failed: server_nonce_echo missing or mismatched."
-                        !verified || stagesPassed < 5 -> "Gateway verification incomplete ($stagesPassed/5 stages)."
-                        !liveProbeOk -> "Stage 4 canary failed: 0/${liveProbes.size} live upstream providers responded OK."
-                        liveProbe && liveProbes.isNotEmpty() -> {
-                            val liveOk = liveProbes.count { it.ok }
-                            "Verified 5/5 • $liveOk/${liveProbes.size} live providers OK • Unlimited Free Access"
-                        }
-                        else -> "Verified 5/5 • Full-Power Cloud Models Active • Unlimited Free Access"
-                    }
-
-                    return@withContext GatewayVerificationResult(
-                        ok = passedAll,
-                        verified = passedAll,
-                        stagesPassed = when {
-                            !nonceValid -> 0
-                            !liveProbeOk -> minOf(stagesPassed, 3)
-                            else -> stagesPassed
-                        },
-                        stages = stagesList,
-                        authMode = authMode,
-                        uid = uid,
-                        uidHash = uidHash,
-                        serverNonceEcho = echoedNonce,
-                        serverTimestampUtc = serverTs,
-                        unlimitedFreeAccess = unlimited,
-                        activeProviders = providersList,
-                        activeProviderCount = count,
-                        liveProbeResults = liveProbes,
-                        failedStage = when {
-                            !nonceValid -> 1
-                            !liveProbeOk -> 4
-                            !passedAll -> (stagesPassed + 1).coerceIn(1, 5)
-                            else -> null
-                        },
-                        stageName = when {
-                            !nonceValid -> "NONCE_ECHO_MISMATCH"
-                            !liveProbeOk -> "LIVE_UPSTREAM_CANARY_PROBE"
-                            else -> null
-                        },
-                        message = msg,
-                        httpCode = resp.code,
-                        latencyMs = latency
-                    ).also { _verificationFlow.value = it }
                 }
+            } catch (err: Exception) {
+                if (err is kotlinx.coroutines.CancellationException) throw err
+                return@withContext GatewayVerificationResult(
+                    ok = false,
+                    message = err.localizedMessage ?: "Network error verifying Smart Gateway.",
+                    latencyMs = System.currentTimeMillis() - start
+                ).also { publishVerificationState(it) }
             }
-        } catch (err: Exception) {
-            return@withContext GatewayVerificationResult(
-                ok = false,
-                message = err.localizedMessage ?: "Network error verifying Smart Gateway.",
-                latencyMs = System.currentTimeMillis() - start
-            ).also { _verificationFlow.value = it }
+            @Suppress("UNREACHABLE_CODE")
+            GatewayVerificationResult(ok = false, message = "Verification aborted.")
+                .also { publishVerificationState(it) }
+        } finally {
+            _isVerifyingFlow.value = false
+            if (_activationStatusFlow.value.kind == GatewayActivationStatusKind.CHECKING) {
+                refreshActivationStatusSnapshot()
+            }
         }
-        @Suppress("UNREACHABLE_CODE")
-        GatewayVerificationResult(ok = false, message = "Verification aborted.")
+    }
+
+    fun publishVerificationTimeout(
+        message: String = "Smart Gateway verification timed out after 40s. Tap Re-verify Now."
+    ): GatewayVerificationResult {
+        _isVerifyingFlow.value = false
+        return GatewayVerificationResult(
+            ok = false,
+            message = message
+        ).also { publishVerificationState(it) }
     }
 
     suspend fun fetchRemoteGatewayModels(): Result<List<ModelRegistry.RemoteGatewayModel>> =
@@ -992,6 +1111,92 @@ open class SmartGatewayAdapter(
         return payload
     }
 
+    /**
+     * Calls `POST /v1/chat/super-mixed` on the Smart Gateway to execute ALL configured
+     * free providers concurrently via `Promise.allSettled` and return structured per-provider
+     * results & telemetry.
+     */
+    suspend fun callSuperMixedParallel(
+        prompt: String,
+        systemInstruction: String? = null,
+        thinkingMode: ThinkingMode = ThinkingMode.HIGH,
+        powerStop: PowerStop = PowerStop.DEFAULT,
+        providers: List<String>? = null
+    ): Result<List<SuperMixedGatewayResult>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val base = normalizedBaseUrl()
+            require(AppPreferences.isValidGatewayUrl(base)) { "Invalid https:// Gateway URL." }
+            val cred = resolveCredential(forceRefresh = false)
+                ?: error("Smart Gateway credential unavailable.")
+            val messages = JSONArray().apply {
+                if (!systemInstruction.isNullOrBlank()) {
+                    put(JSONObject().put("role", "system").put("content", systemInstruction))
+                }
+                put(JSONObject().put("role", "user").put("content", prompt))
+            }
+            val payload = JSONObject()
+                .put("model", "super-mixed")
+                .put("parallel", true)
+                .put("stream", false)
+                .put("messages", messages)
+                .put(
+                    "reasoning_effort",
+                    when (thinkingMode) {
+                        ThinkingMode.SUPER_EXTREME -> "xhigh"
+                        ThinkingMode.CRITICAL, ThinkingMode.HIGH -> "high"
+                        ThinkingMode.NORMAL -> if (powerStop != PowerStop.DEFAULT) "medium" else "low"
+                    }
+                )
+            if (!providers.isNullOrEmpty()) {
+                payload.put("providers", JSONArray(providers))
+            }
+
+            fun sendReq(token: String): Pair<Int, String> {
+                val req = Request.Builder()
+                    .url("$base/v1/chat/super-mixed")
+                    .applyGatewayHeaders(token, accept = "application/json")
+                    .header("Content-Type", "application/json")
+                    .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
+                    .build()
+                return client.newCall(req).execute().use { resp ->
+                    resp.code to resp.body?.string().orEmpty()
+                }
+            }
+
+            var (code, raw) = sendReq(cred.token)
+            if (code == 401 && cred.authMode == AUTH_MODE_FIREBASE_JWT) {
+                val refreshed = resolveCredential(forceRefresh = true)
+                if (refreshed != null && refreshed.token != cred.token) {
+                    val retry = sendReq(refreshed.token)
+                    code = retry.first
+                    raw = retry.second
+                }
+            }
+            if (code !in 200..299) {
+                error(describeGatewayFailure(code, raw))
+            }
+            val json = JSONObject(raw)
+            val arr = json.optJSONArray("results") ?: JSONArray()
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    add(
+                        SuperMixedGatewayResult(
+                            provider = item.optString("provider"),
+                            model = item.optString("model"),
+                            ok = item.optBoolean("ok", false),
+                            httpStatus = item.optInt("http_status", 0),
+                            latencyMs = item.optLong("latency_ms", 0L),
+                            reasoningApplied = item.optString("reasoning_applied", "none"),
+                            content = item.optString("content").takeIf { it.isNotBlank() && it != "null" },
+                            error = item.optString("error").takeIf { it.isNotBlank() && it != "null" }
+                        )
+                    )
+                }
+            }
+        }
+    }
+
     private fun wrapNetworkException(err: Exception): ProviderException {
         val isTimeout = err is java.io.InterruptedIOException || err is SocketTimeoutException
         val isDns = !isTimeout && (err is UnknownHostException || err is IOException)
@@ -1246,6 +1451,147 @@ open class SmartGatewayAdapter(
                 429 -> "Smart Gateway rate limited (HTTP 429)."
                 in 500..599 -> "Smart Gateway error (HTTP $httpCode)."
                 else -> "Smart Gateway returned HTTP $httpCode."
+            }
+        }
+
+        fun parseConfiguredProvidersJson(obj: JSONObject?): Map<String, Boolean> {
+            if (obj == null) return emptyMap()
+            val out = linkedMapOf<String, Boolean>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                out[k] = obj.optBoolean(k, false)
+            }
+            return out
+        }
+
+        private val EXPECTED_CORE_POOL_KEYS = listOf("gemini", "nvidia_nim", "groq", "openrouter")
+
+        fun friendlyGatewayProviderName(rawProvider: String): String =
+            when (rawProvider.trim().lowercase()) {
+                "gemini", "google", "google_ai_studio" -> "Gemini"
+                "nvidia_nim", "nvidia" -> "NVIDIA"
+                "groq" -> "Groq"
+                "openrouter" -> "OpenRouter"
+                "cerebras" -> "Cerebras"
+                "mistral" -> "Mistral"
+                "workers_ai", "ai" -> "Workers AI"
+                else -> rawProvider.trim().replaceFirstChar { it.uppercase() }
+            }
+
+        fun evaluateActivationStatus(
+            verification: GatewayVerificationResult?,
+            isVerifying: Boolean,
+            hasGatewayCredential: Boolean,
+            gatewayBaseUrl: String,
+            nowMs: Long = System.currentTimeMillis()
+        ): GatewayActivationStatus {
+            if (isVerifying) {
+                return GatewayActivationStatus(
+                    kind = GatewayActivationStatusKind.CHECKING,
+                    headline = "Verifying Smart Gateway & API keys...",
+                    detailLine = "Testing live provider pools & Workers AI...",
+                    checkedAtMs = nowMs
+                )
+            }
+            if (!AppPreferences.isValidGatewayUrl(gatewayBaseUrl)) {
+                return GatewayActivationStatus(
+                    kind = GatewayActivationStatusKind.DISCONNECTED,
+                    headline = "Smart Gateway not connected",
+                    detailLine = "Gateway URL must use https:// before verifying.",
+                    checkedAtMs = nowMs
+                )
+            }
+            if (!hasGatewayCredential && verification == null) {
+                return GatewayActivationStatus(
+                    kind = GatewayActivationStatusKind.DISCONNECTED,
+                    headline = "Sign in required",
+                    detailLine = "Sign in with Google or configure a Gateway Client Token to activate Smart Gateway API keys.",
+                    checkedAtMs = nowMs
+                )
+            }
+            if (verification == null) {
+                return GatewayActivationStatus(
+                    kind = GatewayActivationStatusKind.DISCONNECTED,
+                    headline = "Smart Gateway not connected",
+                    detailLine = "Live verification has not completed yet. Tap Re-verify Now.",
+                    checkedAtMs = nowMs
+                )
+            }
+            if (!verification.ok || !verification.verified || verification.stagesPassed < 5) {
+                val baseMsg = verification.message.ifBlank { "Smart Gateway verification failed." }
+                val withHttp = if (verification.httpCode != null && !baseMsg.contains("HTTP ${verification.httpCode}")) {
+                    "$baseMsg (HTTP ${verification.httpCode})"
+                } else {
+                    baseMsg
+                }
+                return GatewayActivationStatus(
+                    kind = GatewayActivationStatusKind.DISCONNECTED,
+                    headline = "Smart Gateway not connected",
+                    detailLine = withHttp,
+                    workersAiBound = verification.workersAiBound == true,
+                    httpCode = verification.httpCode,
+                    latencyMs = verification.latencyMs,
+                    checkedAtMs = nowMs
+                )
+            }
+
+            val healthyKeys = if (verification.liveProbeResults.isNotEmpty()) {
+                verification.liveProbeResults.filter { it.ok }.map { it.provider }
+            } else {
+                verification.activeProviders
+            }
+            val failedKeys = if (verification.liveProbeResults.isNotEmpty()) {
+                verification.liveProbeResults.filter { !it.ok }.map { it.provider }
+            } else {
+                emptyList()
+            }
+            val missingCoreKeys = EXPECTED_CORE_POOL_KEYS.filter { core ->
+                core !in healthyKeys && core !in failedKeys
+            }
+            val workersAiReady = verification.workersAiBound == true
+
+            val activeLabels = (healthyKeys.map(::friendlyGatewayProviderName) +
+                if (workersAiReady) listOf("Workers AI") else emptyList()).distinct()
+            val unavailableLabels = ((failedKeys + missingCoreKeys).map(::friendlyGatewayProviderName) +
+                if (!workersAiReady) listOf("Workers AI") else emptyList()).distinct()
+
+            if (activeLabels.isEmpty()) {
+                return GatewayActivationStatus(
+                    kind = GatewayActivationStatusKind.DISCONNECTED,
+                    headline = "Smart Gateway not connected",
+                    detailLine = "0 active API keys or Workers AI bindings detected on Smart Gateway.",
+                    workersAiBound = false,
+                    httpCode = verification.httpCode,
+                    latencyMs = verification.latencyMs,
+                    checkedAtMs = nowMs
+                )
+            }
+
+            return if (unavailableLabels.isEmpty()) {
+                GatewayActivationStatus(
+                    kind = GatewayActivationStatusKind.ALL_ACTIVATED,
+                    headline = "Your all API key was activated",
+                    detailLine = "Smart Gateway CONNECTED • Active (${activeLabels.size}): ${activeLabels.joinToString(", ")}",
+                    activeProviderLabels = activeLabels,
+                    unavailableProviderLabels = emptyList(),
+                    workersAiBound = true,
+                    httpCode = verification.httpCode,
+                    latencyMs = verification.latencyMs,
+                    checkedAtMs = nowMs
+                )
+            } else {
+                GatewayActivationStatus(
+                    kind = GatewayActivationStatusKind.PARTIAL_ACTIVATED,
+                    headline = "Your API key was activated",
+                    detailLine = "Active: ${activeLabels.joinToString(", ")} • Unavailable: ${unavailableLabels.joinToString(", ")}",
+                    activeProviderLabels = activeLabels,
+                    unavailableProviderLabels = unavailableLabels,
+                    workersAiBound = workersAiReady,
+                    httpCode = verification.httpCode,
+                    latencyMs = verification.latencyMs,
+                    checkedAtMs = nowMs
+                )
             }
         }
 

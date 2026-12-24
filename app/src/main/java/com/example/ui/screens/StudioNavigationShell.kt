@@ -75,14 +75,22 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.database.MediaJobDao
+import com.example.di.AppContainer
+import com.example.fusion.CarbonEngineType
+import com.example.fusion.FrontierEngineId
+import com.example.fusion.UnifiedEngineRegistryEntry
 import com.example.multimodal.image.LuminaApexXEngine
 import com.example.multimodal.video.ChronosApexVEngine
 import com.example.security.AuthMode
 import com.example.ui.components.AccountProfileCard
 import com.example.ui.components.ModelSelectorDropdownPill
+import com.example.ui.components.formatTriCoreEngineBadge
 import com.example.ui.state.ChatViewModel
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
 enum class StudioMode(val label: String, val icon: ImageVector) {
@@ -118,10 +126,44 @@ fun StudioNavigationShell(
     onSignOut: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     var activeMode by rememberSaveable { mutableStateOf(StudioMode.PLAYGROUND) }
+    var isOmniAutoSelected by rememberSaveable { mutableStateOf(false) }
     var historyExpanded by rememberSaveable { mutableStateOf(false) }
+    var pendingImagePrompt by remember { mutableStateOf<String?>(null) }
+    var pendingVideoHandoff by remember { mutableStateOf<Pair<String, String>?>(null) }
+
+    val carbonFusionRepo = remember(context) {
+        runCatching { AppContainer.getInstance(context).carbonFusionRepository }.getOrNull()
+    }
+    LaunchedEffect(carbonFusionRepo) {
+        carbonFusionRepo?.fetchUnifiedModels()
+    }
+    val unifiedEngines by (carbonFusionRepo?.unifiedEnginesFlow ?: remember {
+        MutableStateFlow<List<UnifiedEngineRegistryEntry>>(emptyList())
+    }).collectAsStateWithLifecycle()
+
+    val selectTriCoreEngine: (CarbonEngineType) -> Unit = { engine ->
+        when (engine) {
+            CarbonEngineType.OMNI_AUTO -> {
+                isOmniAutoSelected = true
+                activeMode = StudioMode.PLAYGROUND
+            }
+            CarbonEngineType.CORE_SUPER_MIXED -> {
+                isOmniAutoSelected = false
+                activeMode = StudioMode.PLAYGROUND
+                chatViewModel.selectModelOrUnifiedEngine(FrontierEngineId.SUPER_MIXED)
+            }
+            CarbonEngineType.IMAGE_LUMINA_APEX_X -> {
+                activeMode = StudioMode.IMAGES
+            }
+            CarbonEngineType.VIDEO_CHRONOS_APEX_V -> {
+                activeMode = StudioMode.VIDEO
+            }
+        }
+    }
 
     val uiState by chatViewModel.uiState.collectAsStateWithLifecycle()
     val conversations by chatViewModel.conversations.collectAsStateWithLifecycle()
@@ -384,11 +426,17 @@ fun StudioNavigationShell(
                                         topRankedModels = uiState.topRankedModels,
                                         isUnifiedEngineAvailable = uiState.isUnifiedEngineAvailable,
                                         activeFreeProviderCount = uiState.activeFreeProviderCount,
-                                        onSelectModel = chatViewModel::selectModelOrUnifiedEngine,
+                                        onSelectModel = { modelId ->
+                                            isOmniAutoSelected = false
+                                            chatViewModel.selectModelOrUnifiedEngine(modelId)
+                                        },
                                         engineRuntimeStatus = uiState.engineRuntimeStatus,
                                         carbonFusionStatus = uiState.carbonFusionStatus,
                                         carbonFusionStatusDetail = uiState.carbonFusionStatusDetail,
-                                        frontierAccessMatrices = uiState.frontierAccessMatrices
+                                        frontierAccessMatrices = uiState.frontierAccessMatrices,
+                                        isOmniAutoSelected = isOmniAutoSelected,
+                                        unifiedEngines = unifiedEngines,
+                                        onSelectTriCoreEngine = selectTriCoreEngine
                                     )
                                 }
                             }
@@ -398,6 +446,9 @@ fun StudioNavigationShell(
                                     badgeSubtitle = LuminaApexXEngine.SUBTITLE,
                                     icon = Icons.Outlined.AutoAwesome,
                                     testTag = "images_model_dropdown",
+                                    activeEngine = CarbonEngineType.IMAGE_LUMINA_APEX_X,
+                                    unifiedEngines = unifiedEngines,
+                                    onSelectTriCoreEngine = selectTriCoreEngine,
                                     modifier = Modifier.weight(1f)
                                 )
                             }
@@ -407,6 +458,9 @@ fun StudioNavigationShell(
                                     badgeSubtitle = ChronosApexVEngine.SUBTITLE,
                                     icon = Icons.Outlined.Movie,
                                     testTag = "video_model_dropdown",
+                                    activeEngine = CarbonEngineType.VIDEO_CHRONOS_APEX_V,
+                                    unifiedEngines = unifiedEngines,
+                                    onSelectTriCoreEngine = selectTriCoreEngine,
                                     modifier = Modifier.weight(1f)
                                 )
                             }
@@ -479,12 +533,34 @@ fun StudioNavigationShell(
                     label = "studio_mode_transition"
                 ) { mode ->
                     when (mode) {
-                        StudioMode.PLAYGROUND -> PlaygroundScreen(viewModel = chatViewModel)
-                        StudioMode.IMAGES -> ImageStudioScreen(mediaJobDao = mediaJobDao)
+                        StudioMode.PLAYGROUND -> PlaygroundScreen(
+                            viewModel = chatViewModel,
+                            isOmniAutoMode = isOmniAutoSelected,
+                            onRouteToImageStudio = { imagePrompt ->
+                                pendingImagePrompt = imagePrompt
+                                activeMode = StudioMode.IMAGES
+                            },
+                            onRouteToVideoStudio = { videoPrompt ->
+                                pendingVideoHandoff = videoPrompt to ""
+                                activeMode = StudioMode.VIDEO
+                            }
+                        )
+                        StudioMode.IMAGES -> ImageStudioScreen(
+                            mediaJobDao = mediaJobDao,
+                            initialPrompt = pendingImagePrompt,
+                            onConsumeInitialPrompt = { pendingImagePrompt = null },
+                            onAnimateInVideoStudio = { handoffPrompt, imagePath ->
+                                pendingVideoHandoff = handoffPrompt to imagePath
+                                activeMode = StudioMode.VIDEO
+                            }
+                        )
                         StudioMode.VIDEO -> VideoStudioScreen(
                             mediaJobDao = mediaJobDao,
                             videoHistoryDao = videoHistoryDao,
-                            hasByokVideoKey = hasByokVideoKey
+                            hasByokVideoKey = hasByokVideoKey,
+                            initialHandoffPrompt = pendingVideoHandoff?.first,
+                            initialHandoffImagePath = pendingVideoHandoff?.second,
+                            onConsumeHandoff = { pendingVideoHandoff = null }
                         )
                         StudioMode.APP_GENERATION -> ChatScreen(
                             viewModel = chatViewModel,
@@ -498,8 +574,9 @@ fun StudioNavigationShell(
 }
 
 /**
- * Clean Google AI Studio-style single-entry flagship super-model dropdown strictly scoped
- * to Images (`LUMINA APEX-X`) and Video (`CHRONOS APEX-V`). Never shown in App Generation.
+ * Unified top selector dropdown pill for Images (`LUMINA APEX-X`) and Video (`CHRONOS APEX-V`)
+ * allowing direct 1-tap switching across all 4 official Tri-Core engines while preserving
+ * all studio state cleanly across switches.
  */
 @Composable
 private fun SingleSuperModelDropdown(
@@ -507,6 +584,9 @@ private fun SingleSuperModelDropdown(
     badgeSubtitle: String,
     icon: ImageVector,
     testTag: String,
+    activeEngine: CarbonEngineType,
+    unifiedEngines: List<UnifiedEngineRegistryEntry>,
+    onSelectTriCoreEngine: (CarbonEngineType) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var expanded by remember { mutableStateOf(false) }
@@ -556,36 +636,76 @@ private fun SingleSuperModelDropdown(
             containerColor = MaterialTheme.colorScheme.background
         ) {
             DropdownMenuItem(
+                enabled = false,
+                onClick = {},
                 text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text(
-                            text = displayName,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onBackground
-                        )
-                        Text(
-                            text = badgeSubtitle,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                },
-                leadingIcon = {
-                    Icon(
-                        imageVector = icon,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary
+                    Text(
+                        text = "CARBON FUSION TRI-CORE ENGINES",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary
                     )
-                },
-                trailingIcon = {
-                    Icon(
-                        imageVector = Icons.Outlined.Check,
-                        contentDescription = "Selected",
-                        tint = MaterialTheme.colorScheme.primary
+                }
+            )
+            CarbonEngineType.entries.forEach { engine ->
+                val isSelected = engine == activeEngine
+                val reg = unifiedEngines.firstOrNull { it.engineId == engine }
+                val badgeText = formatTriCoreEngineBadge(engine, reg)
+                DropdownMenuItem(
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = engine.displayName,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onBackground
+                            )
+                            Text(
+                                text = "${engine.subtitle} • $badgeText",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = when (engine) {
+                                CarbonEngineType.OMNI_AUTO -> Icons.Outlined.AutoAwesome
+                                CarbonEngineType.CORE_SUPER_MIXED -> Icons.Outlined.ChatBubbleOutline
+                                CarbonEngineType.IMAGE_LUMINA_APEX_X -> Icons.Outlined.Image
+                                CarbonEngineType.VIDEO_CHRONOS_APEX_V -> Icons.Outlined.Movie
+                            },
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    },
+                    trailingIcon = {
+                        if (isSelected) {
+                            Icon(
+                                imageVector = Icons.Outlined.Check,
+                                contentDescription = "Selected",
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    },
+                    onClick = {
+                        expanded = false
+                        onSelectTriCoreEngine(engine)
+                    },
+                    modifier = Modifier.testTag("studio_tricore_option_${engine.testTagSuffix}")
+                )
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+            DropdownMenuItem(
+                enabled = false,
+                onClick = {},
+                text = {
+                    Text(
+                        text = badgeSubtitle,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                },
-                onClick = { expanded = false }
+                }
             )
         }
     }

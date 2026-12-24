@@ -34,12 +34,32 @@ class ProviderManager(
         return firebase?.isConfigured() != true && directGemini?.isConfigured() == true
     }
 
+    private fun isProviderConfirmedOnGateway(
+        provider: HostingProvider,
+        verifiedMap: Map<String, Boolean>
+    ): Boolean {
+        if (verifiedMap.isEmpty() || verifiedMap.values.none { it }) return true
+        return when (provider) {
+            HostingProvider.FIREBASE_AI_LOGIC,
+            HostingProvider.GEMINI_PLATFORM_DIRECT -> verifiedMap["gemini"] == true
+            HostingProvider.NVIDIA_NIM -> verifiedMap["nvidia_nim"] == true || verifiedMap["nvidia"] == true
+            HostingProvider.GROQ -> verifiedMap["groq"] == true
+            HostingProvider.OPENROUTER_FREE -> verifiedMap["openrouter"] == true
+            HostingProvider.CEREBRAS -> verifiedMap["cerebras"] == true
+            HostingProvider.MISTRAL_DIRECT -> verifiedMap["mistral"] == true
+            else -> false
+        }
+    }
+
     fun refreshConfigurationStates() {
         val gatewayActive = isSmartGatewayActive()
+        val gatewayMap = smartGatewayAdapter?.verifiedGatewayProviders.orEmpty()
         val geminiDirectFallback = isDirectGeminiFallbackAvailable()
         adapters.forEach { (provider, adapter) ->
             val fallbackOk = provider == HostingProvider.FIREBASE_AI_LOGIC && geminiDirectFallback
-            val configured = adapter.isConfigured() || fallbackOk || (gatewayActive && !provider.isCommercialProvider)
+            val gatewayOk = gatewayActive && !provider.isCommercialProvider &&
+                isProviderConfirmedOnGateway(provider, gatewayMap)
+            val configured = adapter.isConfigured() || fallbackOk || gatewayOk
             quotaManager.setProviderConfigured(provider, configured)
             if (!provider.isCommercialProvider) {
                 val status = if (configured) {
@@ -77,12 +97,13 @@ class ProviderManager(
 
     fun getConfiguredProviders(): Set<HostingProvider> {
         val gatewayActive = isSmartGatewayActive()
+        val gatewayMap = smartGatewayAdapter?.verifiedGatewayProviders.orEmpty()
         val geminiDirectFallback = isDirectGeminiFallbackAvailable()
         return adapters.filter { (provider, adapter) ->
             !provider.isCommercialProvider &&
                 (adapter.isConfigured() ||
                     (provider == HostingProvider.FIREBASE_AI_LOGIC && geminiDirectFallback) ||
-                    gatewayActive)
+                    (gatewayActive && isProviderConfirmedOnGateway(provider, gatewayMap)))
         }.keys
     }
 

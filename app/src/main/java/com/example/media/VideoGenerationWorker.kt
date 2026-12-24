@@ -62,6 +62,9 @@ class VideoGenerationWorker(
             val thinkingLevel = com.example.data.models.ThinkingLevelOption.fromStorageKey(
                 inputData.getString(KEY_THINKING_LEVEL)
             )
+            val tierCode = inputData.getString(KEY_CARBON_THINKING_TIER)
+                ?.let { com.example.fusion.CarbonThinkingTier.fromWire(it).code }
+                ?: "L3"
             val resolvedGenre = com.example.multimodal.video.ChronosGenre.entries
                 .firstOrNull { it.name.equals(job.stylePreset, ignoreCase = true) || it.displayLabel.equals(job.stylePreset, ignoreCase = true) }
                 ?: com.example.multimodal.video.ChronosGenre.AUTO
@@ -74,7 +77,7 @@ class VideoGenerationWorker(
                 thinkingLevel = thinkingLevel,
                 genre = resolvedGenre,
                 voiceoverMuted = voiceoverMuted,
-                onStage = updateStage
+                onStage = { status, progress, msg -> updateStage(status, progress, "[$tierCode] $msg") }
             )
 
             if (outcome.isSuccess) {
@@ -120,11 +123,27 @@ class VideoGenerationWorker(
                     )
                 }
                 val singleFrameNote = if (out.usedSingleKeyframeFallback) " • $SINGLE_KEYFRAME_BANNER_MARKER" else ""
+                val resolvedModelUsed = if (out.provenanceChip.contains("Chronos Cinema", ignoreCase = true) ||
+                    out.usedSilentFallbackToStoryboard
+                ) {
+                    "${out.provenanceChip} • STORYBOARD & DIRECTOR PLAN (FREE MODE)"
+                } else {
+                    out.provenanceChip
+                }
+                container.carbonVideoJobStore.findByAnyId(jobId)?.let { carbonJob ->
+                    container.carbonVideoJobStore.upsert(
+                        carbonJob.copy(
+                            status = com.example.multimodal.video.CarbonJobStatus.COMPLETED,
+                            localFilePath = out.file.absolutePath,
+                            updatedAt = java.time.Instant.now().toString()
+                        )
+                    )
+                }
                 dao.markCompleted(
                     id = jobId,
                     outputPath = out.file.absolutePath,
                     thumbnailPath = null,
-                    modelUsed = out.provenanceChip,
+                    modelUsed = resolvedModelUsed,
                     message = "${out.plan.title}$durationSuffix$singleFrameNote"
                 )
                 postDoneNotification(jobId, "Video Ready", "${out.plan.title}$durationSuffix — tap to watch.")
@@ -139,6 +158,14 @@ class VideoGenerationWorker(
                     throwable = ex,
                     providerOrModel = ChronosApexVEngine.DISPLAY_NAME
                 )
+                container.carbonVideoJobStore.findByAnyId(jobId)?.let { carbonJob ->
+                    container.carbonVideoJobStore.upsert(
+                        carbonJob.copy(
+                            status = com.example.multimodal.video.CarbonJobStatus.FAILED,
+                            errorMessage = err
+                        )
+                    )
+                }
                 dao.markFailed(jobId, "Failed", err)
                 postDoneNotification(jobId, "Video Failed", err.take(120))
                 Result.failure(Data.Builder().putString(KEY_ERROR, err).build())
@@ -154,6 +181,14 @@ class VideoGenerationWorker(
                 throwable = t,
                 providerOrModel = ChronosApexVEngine.DISPLAY_NAME
             )
+            container.carbonVideoJobStore.findByAnyId(jobId)?.let { carbonJob ->
+                container.carbonVideoJobStore.upsert(
+                    carbonJob.copy(
+                        status = com.example.multimodal.video.CarbonJobStatus.FAILED,
+                        errorMessage = err
+                    )
+                )
+            }
             dao.markFailed(jobId, "Failed", err)
             postDoneNotification(jobId, "Video Failed", err.take(120))
             Result.failure(Data.Builder().putString(KEY_ERROR, err).build())
@@ -197,6 +232,7 @@ class VideoGenerationWorker(
         const val ENGINE_NEURAL_BYOK = "NEURAL_BYOK_VIDEO"
         const val KEY_JOB_ID = "job_id"
         const val KEY_THINKING_LEVEL = "thinking_level"
+        const val KEY_CARBON_THINKING_TIER = "carbon_thinking_tier"
         const val KEY_VOICEOVER_MUTED = "voiceover_muted"
         const val KEY_ERROR = "error"
         const val SINGLE_KEYFRAME_BANNER_MARKER = "Single-keyframe fallback"
@@ -206,13 +242,16 @@ class VideoGenerationWorker(
             context: Context,
             jobId: String,
             thinkingLevel: com.example.data.models.ThinkingLevelOption = com.example.data.models.ThinkingLevelOption.AUTO_3_GEAR,
-            voiceoverMuted: Boolean = false
+            voiceoverMuted: Boolean = false,
+            carbonThinkingTier: com.example.fusion.CarbonThinkingTier? = null
         ): UUID {
+            val resolvedTier = carbonThinkingTier ?: com.example.fusion.CarbonThinkingTier.fromThinkingLevelOption(thinkingLevel)
             val req = OneTimeWorkRequestBuilder<VideoGenerationWorker>()
                 .setInputData(
                     Data.Builder()
                         .putString(KEY_JOB_ID, jobId)
                         .putString(KEY_THINKING_LEVEL, thinkingLevel.storageKey)
+                        .putString(KEY_CARBON_THINKING_TIER, resolvedTier.wireId)
                         .putBoolean(KEY_VOICEOVER_MUTED, voiceoverMuted)
                         .build()
                 )

@@ -181,19 +181,20 @@ class IntelligentRouter(
             prompt = rawPrompt,
             classification = classification
         )
+        val isSuperMixedEngine = FrontierEngineCatalog.normalizeEngineId(selectedModelId) == FrontierEngineId.SUPER_MIXED
         val hasManualDeepOverride = thinkingLevelOverride == com.example.data.models.ThinkingLevelOption.THINKING ||
             thinkingLevelOverride == com.example.data.models.ThinkingLevelOption.HIGH ||
             thinkingLevelOverride == com.example.data.models.ThinkingLevelOption.EXTREME_SUPER_POWERFUL
         val isFastChat = !hasManualDeepOverride && (
             thinkingLevelOverride == com.example.data.models.ThinkingLevelOption.NORMAL ||
                 isCasualGreeting ||
-                executionMode == ExecutionMode.FAST_CHAT ||
-                resolvedGear == SmartGear.GEAR_1_TURBO
+                (!isSuperMixedEngine && (executionMode == ExecutionMode.FAST_CHAT || resolvedGear == SmartGear.GEAR_1_TURBO))
             )
 
         val wantsDeepReasoning = when {
             isFastChat -> false
             hasManualDeepOverride -> true
+            isSuperMixedEngine && !isCasualGreeting -> true
             executionMode == ExecutionMode.BUILD_MODE -> true
             executionMode == ExecutionMode.DEEP_REASONING -> true
             powerStop != PowerStop.DEFAULT -> true
@@ -241,12 +242,12 @@ class IntelligentRouter(
             .filter { it.internalId != primary.internalId }
             .distinctBy { it.internalId }
 
-        val distinctHostModels = prioritizedPool
-            .distinctBy { it.hostingProvider }
-
-        val isSuperMixedEngine = FrontierEngineCatalog.normalizeEngineId(selectedModelId) == FrontierEngineId.SUPER_MIXED
-        val allHealthyPool = spreadAcrossProviders(fusionPlan.activeSubModels + distinctHostModels + prioritizedPool)
-            .distinctBy { it.internalId }
+        // Place 1 highest-scored model from EVERY configured hosting provider first so NO configured
+        // pool (Gemini, NVIDIA NIM, Groq, OpenRouter, etc.) can ever be truncated out of parallel MoA.
+        val distinctHostModels = scored.distinctBy { it.hostingProvider }
+        val allHealthyPool = (
+            distinctHostModels + spreadAcrossProviders(fusionPlan.activeSubModels + prioritizedPool)
+            ).distinctBy { it.internalId }
 
         val (ensembleMode, collaborators, synthesizer) = when {
             isFastChat -> {
@@ -256,7 +257,8 @@ class IntelligentRouter(
                 Triple("SINGLE_FAST_ROUTE", emptyList(), null)
             }
             thinkingLevelOverride == com.example.data.models.ThinkingLevelOption.THINKING && prioritizedPool.size >= 2 -> {
-                val pool = allHealthyPool.take(3)
+                val poolSize = maxOf(4, distinctHostModels.size)
+                val pool = allHealthyPool.take(poolSize)
                 val judge = prioritizedPool.maxByOrNull { it.capabilityProfile.synthesisScore } ?: primary
                 Triple("MULTI_PROVIDER_MOA", pool, judge)
             }
@@ -265,7 +267,7 @@ class IntelligentRouter(
                 Triple("MULTI_PROVIDER_MOA", allHealthyPool, judge)
             }
             thinkingLevelOverride == com.example.data.models.ThinkingLevelOption.HIGH && prioritizedPool.size >= 2 -> {
-                val pool = allHealthyPool.take(6)
+                val pool = allHealthyPool.take(maxOf(6, distinctHostModels.size))
                 val judge = prioritizedPool.maxByOrNull { it.capabilityProfile.synthesisScore } ?: primary
                 Triple("MULTI_PROVIDER_MOA", pool, judge)
             }
@@ -276,13 +278,13 @@ class IntelligentRouter(
                 Triple("MULTI_PROVIDER_MOA", allHealthyPool, judge)
             }
             (powerStop == PowerStop.ULTIMATE_MAX_POWER || thinkingMode == ThinkingMode.CRITICAL) && prioritizedPool.size >= 2 -> {
-                val pool = allHealthyPool.take(5)
+                val pool = allHealthyPool.take(maxOf(5, distinctHostModels.size))
                 val judge = prioritizedPool.maxByOrNull { it.capabilityProfile.synthesisScore } ?: primary
                 Triple("MULTI_PROVIDER_MOA", pool, judge)
             }
             distinctHostModels.size >= 2 || fusionPlan.activeSubModels.size >= 2 -> {
-                val maxCollabs = if (effectiveDepth == MoADepth.MAX) 5 else 4
-                val selected = (fusionPlan.activeSubModels + distinctHostModels)
+                val maxCollabs = maxOf(distinctHostModels.size, if (effectiveDepth == MoADepth.MAX) 5 else 4)
+                val selected = (distinctHostModels + fusionPlan.activeSubModels + allHealthyPool)
                     .distinctBy { it.internalId }
                     .take(maxCollabs)
                 val judge = prioritizedPool.maxByOrNull { it.capabilityProfile.synthesisScore } ?: primary

@@ -107,6 +107,8 @@ import com.example.repositories.AppThemeMode
 import com.example.repositories.CloudSyncStatus
 import com.example.repositories.ConnectionMode
 import androidx.compose.ui.graphics.Color
+import com.example.providers.GatewayActivationStatus
+import com.example.providers.GatewayActivationStatusKind
 import com.example.security.AuthMode
 import com.example.ui.components.AccountProfileCard
 import com.example.ui.components.FirebaseAuthDiagnosticCard
@@ -115,6 +117,12 @@ import com.example.ui.state.ProviderUiItem
 import com.example.ui.state.SettingsViewModel
 import com.example.ui.state.SuperMixedProviderGroupUi
 import com.example.ui.theme.AnimatedStatusDot
+import com.example.ui.theme.GatewayActivationBlue
+import com.example.ui.theme.GatewayActivationBlueBorderLight
+import com.example.ui.theme.GatewayActivationBlueContainerDark
+import com.example.ui.theme.GatewayActivationBlueContainerLight
+import com.example.ui.theme.GatewayActivationBlueSubtextDark
+import com.example.ui.theme.GatewayActivationBlueTextDark
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.SuperMixedDesign
 import com.example.ui.theme.SuperMixedMotion
@@ -323,6 +331,12 @@ fun SettingsScreen(
                     val keysLocked = uiState.isOwnerPasscodeConfigured && !uiState.isOwnerUnlocked
                     val connectedCount = uiState.providers.count { it.isConfigured }
                     SettingsSectionCard(title = "AI Providers & API Keys ($connectedCount/${uiState.providers.size} ready)") {
+                        GatewayActivationStatusBanner(
+                            status = uiState.gatewayActivationStatus,
+                            isChecking = uiState.isTestingGateway ||
+                                uiState.gatewayActivationStatus.kind == GatewayActivationStatusKind.CHECKING,
+                            onReverifyNow = { viewModel.reverifySmartGatewayNow() }
+                        )
                         Text(
                             text = "Tap any provider to configure or test your key. Keys stay encrypted on device via Android Keystore.",
                             style = MaterialTheme.typography.bodySmall,
@@ -496,6 +510,162 @@ fun SettingsScreen(
                                                 ) {
                                                     Text("Clear Key")
                                                 }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Surface(
+                            color = tokens.colors.elevatedBackground,
+                            shape = RoundedCornerShape(tokens.radii.md),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, tokens.colors.border, RoundedCornerShape(tokens.radii.md))
+                                .testTag("carbon_video_providers_status_card")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "Carbon Fusion Video Providers (Cloudflare Gateway)",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        Text(
+                                            text = "Read-only status from /v1/video/providers. Keys stay on Cloudflare Secrets, never in APK.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    OutlinedButton(
+                                        onClick = { viewModel.refreshCarbonVideoProviders() },
+                                        enabled = !uiState.isLoadingCarbonVideoProviders,
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                        modifier = Modifier.minimumInteractiveComponentSize().testTag("carbon_video_providers_refresh")
+                                    ) {
+                                        Text(if (uiState.isLoadingCarbonVideoProviders) "Checking..." else "Refresh", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                                val snap = uiState.carbonVideoProviders
+                                if (snap == null) {
+                                    Text(
+                                        text = "Tap Refresh to check configured optional secrets (OPENAI_API_KEY [Sora 2], GEMINI_VEO_API_KEY / VEO_API_KEY [Veo 3.1], SEEDANCE_API_KEY / BYTEPLUS_API_KEY, GEMINI_OMNI_API_KEY, KLING_API_KEY, META_MUSE_API_KEY, DASHSCOPE_API_KEY, RUNWAY_API_KEY). Free 4D Director + Storyboard Mode ($0.00) is always available.",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                } else {
+                                    Text(
+                                        text = if (snap.hasPaidVideoProvider) {
+                                            "${snap.configuredVideoProviderCount} paid video provider(s) active on Worker + Free Storyboard fallback ready."
+                                        } else {
+                                            "0 paid video secrets set — Free 4D Director & Storyboard Mode ($0.00) active."
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (snap.hasPaidVideoProvider) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        snap.providers.forEach { p ->
+                                            Surface(
+                                                color = if (p.configured) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                                                shape = RoundedCornerShape(999.dp)
+                                            ) {
+                                                Text(
+                                                    text = "${p.displayName}: ${if (p.configured) "READY" else "Not Set"}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = if (p.configured) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Surface(
+                            color = tokens.colors.elevatedBackground,
+                            shape = RoundedCornerShape(tokens.radii.md),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, tokens.colors.border, RoundedCornerShape(tokens.radii.md))
+                                .testTag("carbon_image_providers_status_card")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "Carbon Fusion Image Providers (Cloudflare Gateway)",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        Text(
+                                            text = "Read-only status from /v1/image/providers. Tier 0 FLUX Free is active by default; paid keys stay on Cloudflare Secrets.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    OutlinedButton(
+                                        onClick = { viewModel.refreshCarbonImageProviders() },
+                                        enabled = !uiState.isLoadingCarbonImageProviders,
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                        modifier = Modifier.minimumInteractiveComponentSize().testTag("carbon_image_providers_refresh")
+                                    ) {
+                                        Text(if (uiState.isLoadingCarbonImageProviders) "Checking..." else "Refresh", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                                val imgSnap = uiState.carbonImageProviders
+                                if (imgSnap == null) {
+                                    Text(
+                                        text = "Tap Refresh to check Tier 0 FLUX + optional Cloudflare Secrets (OPENAI_API_KEY, GEMINI_NANO_BANANA_KEY, IDEOGRAM_API_KEY, BFL_API_KEY, RECRAFT_API_TOKEN, META_MUSE_API_KEY, KLING_API_KEY).",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                } else {
+                                    Text(
+                                        text = if (imgSnap.configuredPaidProviderCount > 0) {
+                                            "Tier 0 FLUX Free Active + ${imgSnap.configuredPaidProviderCount} paid image provider(s) ready."
+                                        } else {
+                                            "Tier 0 Cloudflare Workers AI FLUX Free ($0.00) active by default."
+                                        },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        imgSnap.providers.forEach { p ->
+                                            Surface(
+                                                color = if (p.configured) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                                                shape = RoundedCornerShape(999.dp)
+                                            ) {
+                                                Text(
+                                                    text = "${p.displayName}: ${if (p.configured) "READY" else "Not Set"}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = if (p.configured) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                                )
                                             }
                                         }
                                     }
@@ -1276,7 +1446,8 @@ fun SettingsScreen(
                             var paidGeminiDraft by remember { mutableStateOf("") }
                             var videoEndpointDraft by remember { mutableStateOf(viewModel.getByokVideoEndpoint()) }
                             var videoKeyDraft by remember { mutableStateOf("") }
-                            val hasProxyReady = prefs.gatewayBaseUrl.startsWith("https://", ignoreCase = true) && viewModel.hasGatewayClientToken()
+                            val hasProxyReady = AppPreferences.isValidGatewayUrl(effectiveGwUrl) &&
+                                (viewModel.hasGatewayClientToken() || authMode == AuthMode.GOOGLE_FIREBASE)
                             val hasPaidGemini = viewModel.hasPaidGeminiBillingKey()
                             val hasVideoByok = viewModel.hasByokVideoKey() && videoEndpointDraft.isNotBlank()
 
@@ -3233,3 +3404,193 @@ private fun SuperMixedActiveFusedModelsCard(
         }
     }
 }
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun GatewayActivationStatusBanner(
+    status: GatewayActivationStatus,
+    isChecking: Boolean,
+    onReverifyNow: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val tokens = SuperMixedDesign.tokens
+    val effectiveKind = if (isChecking) GatewayActivationStatusKind.CHECKING else status.kind
+    val isDark = tokens.colors.isDark
+    val isActivated = effectiveKind == GatewayActivationStatusKind.ALL_ACTIVATED ||
+        effectiveKind == GatewayActivationStatusKind.PARTIAL_ACTIVATED
+    val isSignInWarning = effectiveKind == GatewayActivationStatusKind.DISCONNECTED &&
+        status.headline.equals("Sign in required", ignoreCase = true)
+
+    val containerColor = when {
+        effectiveKind == GatewayActivationStatusKind.CHECKING || isActivated ->
+            if (isDark) GatewayActivationBlueContainerDark else GatewayActivationBlueContainerLight
+        isSignInWarning -> tokens.colors.warningContainer
+        else -> MaterialTheme.colorScheme.errorContainer
+    }
+    val borderColor = when {
+        effectiveKind == GatewayActivationStatusKind.CHECKING ->
+            if (isDark) GatewayActivationBlue else GatewayActivationBlueBorderLight
+        isActivated -> GatewayActivationBlue
+        isSignInWarning -> tokens.colors.warning.copy(alpha = 0.65f)
+        else -> MaterialTheme.colorScheme.error.copy(alpha = 0.65f)
+    }
+    val headlineColor = when {
+        effectiveKind == GatewayActivationStatusKind.CHECKING || isActivated ->
+            if (isDark) GatewayActivationBlueTextDark else GatewayActivationBlue
+        isSignInWarning -> tokens.colors.warning
+        else -> MaterialTheme.colorScheme.error
+    }
+    val detailColor = when {
+        effectiveKind == GatewayActivationStatusKind.CHECKING || isActivated ->
+            if (isDark) GatewayActivationBlueSubtextDark else tokens.colors.primaryText
+        isSignInWarning -> tokens.colors.primaryText
+        else -> MaterialTheme.colorScheme.onErrorContainer
+    }
+
+    Surface(
+        color = containerColor,
+        shape = RoundedCornerShape(tokens.radii.lg),
+        modifier = modifier
+            .fillMaxWidth()
+            .border(1.5.dp, borderColor, RoundedCornerShape(tokens.radii.lg))
+            .testTag("gateway_activation_banner")
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (effectiveKind == GatewayActivationStatusKind.CHECKING) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = headlineColor
+                        )
+                    } else {
+                        Icon(
+                            imageVector = when {
+                                isActivated -> Icons.Outlined.CheckCircle
+                                else -> Icons.Outlined.Info
+                            },
+                            contentDescription = status.headline,
+                            tint = headlineColor,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    Text(
+                        text = if (effectiveKind == GatewayActivationStatusKind.CHECKING) {
+                            "Verifying Smart Gateway & API keys..."
+                        } else {
+                            status.headline
+                        },
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = headlineColor,
+                        modifier = Modifier.testTag("gateway_activation_headline")
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onReverifyNow,
+                    enabled = !isChecking,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("gateway_activation_reverify_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Refresh,
+                        contentDescription = "Re-verify Now",
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Spacer(Modifier.size(4.dp))
+                    Text(
+                        text = if (isChecking) "Checking..." else "Re-verify Now",
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1
+                    )
+                }
+            }
+
+            if (effectiveKind == GatewayActivationStatusKind.CHECKING) {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(tokens.radii.pill)),
+                    color = headlineColor,
+                    trackColor = borderColor.copy(alpha = 0.25f)
+                )
+                Text(
+                    text = "Testing live provider pools & Workers AI...",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = detailColor,
+                    modifier = Modifier.testTag("gateway_activation_detail")
+                )
+            } else {
+                Text(
+                    text = status.detailLine,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = detailColor,
+                    modifier = Modifier.testTag("gateway_activation_detail")
+                )
+            }
+
+            if (isActivated && (status.activeProviderLabels.isNotEmpty() || status.unavailableProviderLabels.isNotEmpty())) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    status.activeProviderLabels.forEach { label ->
+                        Surface(
+                            color = headlineColor.copy(alpha = if (isDark) 0.20f else 0.12f),
+                            shape = RoundedCornerShape(999.dp),
+                            modifier = Modifier
+                                .border(
+                                    1.dp,
+                                    headlineColor.copy(alpha = 0.45f),
+                                    RoundedCornerShape(999.dp)
+                                )
+                                .testTag("gateway_active_provider_chip_${label.lowercase().replace(" ", "_")}")
+                        ) {
+                            Text(
+                                text = "$label: ACTIVE",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = headlineColor,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+                    status.unavailableProviderLabels.forEach { label ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            shape = RoundedCornerShape(999.dp),
+                            modifier = Modifier
+                                .testTag("gateway_unavailable_provider_chip_${label.lowercase().replace(" ", "_")}")
+                        ) {
+                            Text(
+                                text = "$label: OFFLINE",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+

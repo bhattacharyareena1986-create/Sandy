@@ -378,7 +378,9 @@ fun SuperMixedAppRoot(
                 networkMonitor = appContainer.networkMonitor,
                 liveNetEngine = appContainer.liveNetEngine,
                 workspaceBackupManager = appContainer.workspaceBackupManager,
-                preferencesSyncUpdater = { transform -> appContainer.applyPreferencesSynchronously(transform) }
+                preferencesSyncUpdater = { transform -> appContainer.applyPreferencesSynchronously(transform) },
+                carbonVideoRepository = appContainer.carbonVideoRepository,
+                carbonImageRepository = appContainer.carbonImageRepository
             )
         }
     )

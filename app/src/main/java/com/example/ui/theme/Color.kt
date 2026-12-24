@@ -130,3 +130,12 @@ val SpectrumAzure = RainbowCyan
 val SpectrumViolet = RainbowIndigo
 val SpectrumMagenta = RainbowViolet
 val SpectrumOnFill = Color(0xFF1F1F1F)
+
+// Smart Gateway Live Activation Status Blue Palette
+val GatewayActivationBlue = Color(0xFF2563EB)
+val GatewayActivationBlueContainerLight = Color(0xFFEFF6FF)
+val GatewayActivationBlueContainerDark = Color(0xFF172554)
+val GatewayActivationBlueBorderLight = Color(0xFF93C5FD)
+val GatewayActivationBlueTextDark = Color(0xFF60A5FA)
+val GatewayActivationBlueSubtextDark = Color(0xFFBFDBFE)
+

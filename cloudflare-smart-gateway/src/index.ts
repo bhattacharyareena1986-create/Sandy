@@ -8,9 +8,14 @@
  *   POST    /v1/chat/completions -> OpenAI-compatible SSE/JSON proxy with auto-failover (auth required)
  */
 
-import { handleChatCompletionsWithFailover, type FailoverRuntimeOptions } from "./failover.js";
+import {
+  handleChatCompletionsWithFailover,
+  handleSuperMixedParallel,
+  type FailoverRuntimeOptions
+} from "./failover.js";
 import {
   handleImageGeneration,
+  handleMultiModelImageGeneration,
   handleSpeechSynthesis,
   type ImageGenerationRequestBody,
   type SpeechRequestBody
@@ -29,6 +34,43 @@ import {
   runVerificationPipeline,
   type JwksCache
 } from "./verificationPipeline.js";
+
+import {
+  handleAuditVideoJob,
+  handleCancelVideoJob,
+  handleEditVideoJob,
+  handleGetVideoJob,
+  handleGetVideoProviders,
+  handlePostVideoJob,
+  handlePostVideoPlan,
+  handlePromoteVideoDraft,
+  handleProxyVideoContent
+} from "./video/jobHandler.js";
+import type {
+  VideoAspectRatio,
+  VideoCreateJobRequestBody,
+  VideoPlanRequestBody,
+  VideoResolutionTier
+} from "./video/types.js";
+import {
+  handleGetImageProviders,
+  handlePostImageEdit,
+  handlePostImageEvaluate,
+  handlePostImageGenerate,
+  handlePostImagePlan
+} from "./image/jobHandler.js";
+import type {
+  ImageEditRequestBody,
+  ImageEvaluateRequestBody,
+  ImageGenerateRequestBody,
+  ImagePlanRequestBody
+} from "./image/types.js";
+import {
+  handleGetFusionModels,
+  handlePostFusionHandoff,
+  handlePostFusionRoute
+} from "./fusion/handlers.js";
+import type { FusionHandoffRequestBody, OmniRouteRequestBody } from "./fusion/types.js";
 
 export interface WorkerHandleOptions extends FailoverRuntimeOptions {
   jwksCache?: JwksCache;
@@ -66,6 +108,7 @@ export async function handleGatewayRequest(
   // Public health endpoint (booleans only — NEVER exposes keys or prefixes)
   if (method === "GET" && path === "/v1/health") {
     const configured = listConfiguredProviders(env);
+    const workersAiBound = Boolean(env.AI && typeof env.AI.run === "function");
     const providerAvailability: Record<string, boolean> = {};
     for (const p of DEFAULT_PRIORITY_ORDER) {
       providerAvailability[p] = configured.includes(p);
@@ -78,6 +121,7 @@ export async function handleGatewayRequest(
       ai_gateway_enabled: Boolean(env.CF_ACCOUNT_ID?.trim() && env.CF_GATEWAY_ID?.trim()),
       dual_auth_enabled: Boolean(env.GATEWAY_CLIENT_TOKEN?.trim() && env.FIREBASE_PROJECT_ID?.trim()),
       firebase_jwt_enabled: Boolean(env.FIREBASE_PROJECT_ID?.trim()),
+      workers_ai_bound: workersAiBound,
       configured_providers: providerAvailability,
       failover_chain: DEFAULT_PRIORITY_ORDER,
       active_provider_count: configured.length,
@@ -86,14 +130,29 @@ export async function handleGatewayRequest(
   }
 
   // Protected routes require the full 5-stage server verification pipeline.
+  const isVideoJobRoute = path.startsWith("/v1/video/jobs/");
   const isProtectedRoute =
     path === "/v1/auth/verify" ||
     path === "/v1/verify" ||
     path === "/v1/models" ||
     path === "/v1/chat/completions" ||
+    path === "/v1/chat/super-mixed" ||
     path === "/v1/images/generations" ||
     path === "/v1/images/generate" ||
-    path === "/v1/audio/speech";
+    path === "/v1/images/multi" ||
+    path === "/v1/audio/speech" ||
+    path === "/v1/video/providers" ||
+    path === "/v1/video/plan" ||
+    path === "/v1/video/jobs" ||
+    path === "/v1/image/providers" ||
+    path === "/v1/image/plan" ||
+    path === "/v1/image/generate" ||
+    path === "/v1/image/edit" ||
+    path === "/v1/image/evaluate" ||
+    path === "/v1/fusion/models" ||
+    path === "/v1/fusion/route" ||
+    path === "/v1/fusion/handoff" ||
+    isVideoJobRoute;
 
   if (!isProtectedRoute) {
     return jsonResponse(
@@ -105,9 +164,20 @@ export async function handleGatewayRequest(
   const requiresJsonBody =
     method === "POST" &&
     (path === "/v1/chat/completions" ||
+      path === "/v1/chat/super-mixed" ||
       path === "/v1/images/generations" ||
       path === "/v1/images/generate" ||
-      path === "/v1/audio/speech");
+      path === "/v1/images/multi" ||
+      path === "/v1/audio/speech" ||
+      path === "/v1/video/plan" ||
+      path === "/v1/video/jobs" ||
+      path === "/v1/image/plan" ||
+      path === "/v1/image/generate" ||
+      path === "/v1/image/edit" ||
+      path === "/v1/image/evaluate" ||
+      path === "/v1/fusion/route" ||
+      path === "/v1/fusion/handoff" ||
+      isVideoJobRoute);
 
   const authResult = await runVerificationPipeline(request, env, {
     fetchFn: options.fetchFn,
@@ -155,6 +225,7 @@ export async function handleGatewayRequest(
         )
       : [];
 
+    const workersAiBound = Boolean(env.AI && typeof env.AI.run === "function");
     const nowMs = (options.nowFn ?? Date.now)();
     if (wantsLiveProbe && (activeProviders.length === 0 || liveProbeResults.every((p) => !p.ok))) {
       const failMessage =
@@ -179,6 +250,7 @@ export async function handleGatewayRequest(
           ...(authResult.serverNonceEcho ? { server_nonce_echo: authResult.serverNonceEcho } : {}),
           server_timestamp_utc: new Date(nowMs).toISOString(),
           unlimited_free_access: true,
+          workers_ai_bound: workersAiBound,
           configured_providers: configuredMap,
           active_providers: activeProviders,
           active_provider_count: activeProviders.length,
@@ -210,6 +282,7 @@ export async function handleGatewayRequest(
         ...(authResult.serverNonceEcho ? { server_nonce_echo: authResult.serverNonceEcho } : {}),
         server_timestamp_utc: new Date(nowMs).toISOString(),
         unlimited_free_access: true,
+        workers_ai_bound: workersAiBound,
         configured_providers: configuredMap,
         active_providers: activeProviders,
         active_provider_count: activeProviders.length,
@@ -249,7 +322,7 @@ export async function handleGatewayRequest(
     );
   }
 
-  if (method === "POST" && path === "/v1/chat/completions") {
+  if (method === "POST" && (path === "/v1/chat/completions" || path === "/v1/chat/super-mixed")) {
     let body: ChatCompletionRequestBody;
     try {
       body = (await request.json()) as ChatCompletionRequestBody;
@@ -267,13 +340,22 @@ export async function handleGatewayRequest(
         authHeaders
       );
     }
+    const wantsParallel =
+      path === "/v1/chat/super-mixed" ||
+      ((body.model?.trim().toLowerCase() === "super-mixed" || body.parallel === true) && body.stream !== true);
+    if (wantsParallel) {
+      return handleSuperMixedParallel(body, env, {
+        ...options,
+        verificationHeaders: authHeaders
+      });
+    }
     return handleChatCompletionsWithFailover(body, env, {
       ...options,
       verificationHeaders: authHeaders
     });
   }
 
-  if (method === "POST" && (path === "/v1/images/generations" || path === "/v1/images/generate")) {
+  if (method === "POST" && (path === "/v1/images/generations" || path === "/v1/images/generate" || path === "/v1/images/multi")) {
     let body: ImageGenerationRequestBody;
     try {
       body = (await request.json()) as ImageGenerationRequestBody;
@@ -291,8 +373,12 @@ export async function handleGatewayRequest(
         authHeaders
       );
     }
+    if (path === "/v1/images/multi" || (Array.isArray(body.models) && body.models.length > 0)) {
+      const resp = await handleMultiModelImageGeneration(body, env, { nowFn: options.nowFn });
+      return withExtraHeaders(resp, authHeaders);
+    }
     const wantsRawImage = (request.headers.get("Accept") ?? "").toLowerCase().includes("image/");
-    const resp = await handleImageGeneration(body, env, { returnRawBytes: wantsRawImage });
+    const resp = await handleImageGeneration(body, env, { returnRawBytes: wantsRawImage, nowFn: options.nowFn });
     return withExtraHeaders(resp, authHeaders);
   }
 
@@ -316,6 +402,190 @@ export async function handleGatewayRequest(
     }
     const resp = await handleSpeechSynthesis(body, env);
     return withExtraHeaders(resp, authHeaders);
+  }
+
+  if (method === "GET" && path === "/v1/video/providers") {
+    return handleGetVideoProviders(env, authHeaders);
+  }
+
+  if (method === "POST" && path === "/v1/video/plan") {
+    let body: VideoPlanRequestBody;
+    try {
+      body = (await request.json()) as VideoPlanRequestBody;
+    } catch {
+      return jsonResponse(
+        { error: { message: "Request body must be valid JSON.", type: "invalid_request_error" } },
+        400,
+        authHeaders
+      );
+    }
+    return handlePostVideoPlan(body, env, authHeaders, options);
+  }
+
+  if (method === "POST" && path === "/v1/video/jobs") {
+    let body: VideoCreateJobRequestBody;
+    try {
+      body = (await request.json()) as VideoCreateJobRequestBody;
+    } catch {
+      return jsonResponse(
+        { error: { message: "Request body must be valid JSON.", type: "invalid_request_error" } },
+        400,
+        authHeaders
+      );
+    }
+    return handlePostVideoJob(body, env, authResult.uidHash, authHeaders, options);
+  }
+
+  if (isVideoJobRoute) {
+    const rest = path.slice("/v1/video/jobs/".length);
+    const segments = rest.split("/").filter(Boolean);
+    const jobId = segments[0] ? decodeURIComponent(segments[0]) : "";
+    const action = segments[1] ?? "";
+
+    if (method === "GET" && segments.length === 1 && jobId) {
+      return handleGetVideoJob(jobId, env, authHeaders, options);
+    }
+    if (method === "GET" && segments.length === 2 && action === "content" && jobId) {
+      return handleProxyVideoContent(jobId, env, authHeaders, options);
+    }
+    if (method === "POST" && segments.length === 2 && jobId) {
+      let body: Record<string, unknown> = {};
+      try {
+        body = (await request.json()) as Record<string, unknown>;
+      } catch {
+        return jsonResponse(
+          { error: { message: "Request body must be valid JSON.", type: "invalid_request_error" } },
+          400,
+          authHeaders
+        );
+      }
+      if (action === "promote-draft") {
+        return handlePromoteVideoDraft(
+          jobId,
+          body as {
+            target_resolution?: VideoResolutionTier;
+            prompt?: string;
+            confirmPaidRender?: boolean;
+            maxApprovedCostUsd?: number;
+            draft_id?: string;
+            interaction_id?: string;
+            duration_sec?: number;
+            aspect_ratio?: VideoAspectRatio;
+          },
+          env,
+          authHeaders,
+          options
+        );
+      }
+      if (action === "edit") {
+        return handleEditVideoJob(
+          jobId,
+          body as unknown as VideoCreateJobRequestBody & { edit_instruction?: string },
+          env,
+          authResult.uidHash,
+          authHeaders,
+          options
+        );
+      }
+      if (action === "audit") {
+        return handleAuditVideoJob(jobId, body, env, authHeaders, options);
+      }
+      if (action === "cancel") {
+        return handleCancelVideoJob(jobId, env, authHeaders, options);
+      }
+    }
+  }
+
+  if (method === "GET" && path === "/v1/fusion/models") {
+    return handleGetFusionModels(env, authHeaders);
+  }
+
+  if (method === "POST" && path === "/v1/fusion/route") {
+    let body: OmniRouteRequestBody;
+    try {
+      body = (await request.json()) as OmniRouteRequestBody;
+    } catch {
+      return jsonResponse(
+        { error: { message: "Request body must be valid JSON.", type: "invalid_request_error" } },
+        400,
+        authHeaders
+      );
+    }
+    return handlePostFusionRoute(body, env, authHeaders);
+  }
+
+  if (method === "POST" && path === "/v1/fusion/handoff") {
+    let body: FusionHandoffRequestBody;
+    try {
+      body = (await request.json()) as FusionHandoffRequestBody;
+    } catch {
+      return jsonResponse(
+        { error: { message: "Request body must be valid JSON.", type: "invalid_request_error" } },
+        400,
+        authHeaders
+      );
+    }
+    return handlePostFusionHandoff(body, env, authHeaders, options);
+  }
+
+  if (method === "GET" && path === "/v1/image/providers") {
+    return handleGetImageProviders(env, authHeaders);
+  }
+
+  if (method === "POST" && path === "/v1/image/plan") {
+    let body: ImagePlanRequestBody;
+    try {
+      body = (await request.json()) as ImagePlanRequestBody;
+    } catch {
+      return jsonResponse(
+        { error: { message: "Request body must be valid JSON.", type: "invalid_request_error" } },
+        400,
+        authHeaders
+      );
+    }
+    return handlePostImagePlan(body, env, authHeaders, options);
+  }
+
+  if (method === "POST" && path === "/v1/image/generate") {
+    let body: ImageGenerateRequestBody;
+    try {
+      body = (await request.json()) as ImageGenerateRequestBody;
+    } catch {
+      return jsonResponse(
+        { error: { message: "Request body must be valid JSON.", type: "invalid_request_error" } },
+        400,
+        authHeaders
+      );
+    }
+    return handlePostImageGenerate(body, env, authResult.uidHash, authHeaders, options);
+  }
+
+  if (method === "POST" && path === "/v1/image/edit") {
+    let body: ImageEditRequestBody;
+    try {
+      body = (await request.json()) as ImageEditRequestBody;
+    } catch {
+      return jsonResponse(
+        { error: { message: "Request body must be valid JSON.", type: "invalid_request_error" } },
+        400,
+        authHeaders
+      );
+    }
+    return handlePostImageEdit(body, env, authHeaders, options);
+  }
+
+  if (method === "POST" && path === "/v1/image/evaluate") {
+    let body: ImageEvaluateRequestBody;
+    try {
+      body = (await request.json()) as ImageEvaluateRequestBody;
+    } catch {
+      return jsonResponse(
+        { error: { message: "Request body must be valid JSON.", type: "invalid_request_error" } },
+        400,
+        authHeaders
+      );
+    }
+    return handlePostImageEvaluate(body, env, authHeaders, options);
   }
 
   return jsonResponse(

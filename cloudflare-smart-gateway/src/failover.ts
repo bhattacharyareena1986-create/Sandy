@@ -14,7 +14,13 @@ import {
   type ChatCompletionRequestBody,
   type GatewayEnv
 } from "./providers.js";
-import { buildFailoverPlan, type ProviderKey } from "./registry.js";
+import {
+  buildFailoverPlan,
+  DEFAULT_PRIORITY_ORDER,
+  FREE_MODEL_REGISTRY,
+  normalizeProviderKey,
+  type ProviderKey
+} from "./registry.js";
 import {
   buildCorsHeaders,
   jsonResponse,
@@ -366,6 +372,344 @@ export async function handleChatCompletionsWithFailover(
       "X-Gateway-Fallback-Count": String(fallbackCount),
       "X-Gateway-Latency-Ms": String(Math.max(0, nowFn() - startMs))
     }
+  );
+}
+
+export interface SuperMixedProviderResult {
+  provider: ProviderKey;
+  model: string;
+  ok: boolean;
+  http_status: number;
+  latency_ms: number;
+  reasoning_applied: string;
+  content?: string;
+  error?: string;
+}
+
+function pickParallelModelForProvider(
+  provider: ProviderKey,
+  requiresVision: boolean,
+  requestedModel?: string
+): string | null {
+  const models = FREE_MODEL_REGISTRY.filter((m) => m.provider === provider).sort(
+    (a, b) => a.priority - b.priority
+  );
+  if (models.length === 0) return null;
+  if (requiresVision) {
+    return models.find((m) => m.capabilities.includes("vision"))?.id ?? null;
+  }
+  const modeLower = (requestedModel ?? "").trim().toLowerCase();
+  if (modeLower === "coding") {
+    return (models.find((m) => m.capabilities.includes("coding")) ?? models[0]).id;
+  }
+  if (modeLower === "fast") {
+    return (
+      models.find((m) => m.id.includes("instant") || m.id.includes("lite") || m.id.includes("8b")) ??
+      models[0]
+    ).id;
+  }
+  return models[0].id;
+}
+
+function extractChatContent(rawText: string): string {
+  try {
+    const parsed = JSON.parse(rawText) as {
+      choices?: Array<{ message?: { content?: unknown; reasoning?: unknown }; text?: unknown }>;
+    };
+    const first = parsed.choices?.[0];
+    const content = first?.message?.content;
+    if (typeof content === "string") return content;
+    if (Array.isArray(content)) {
+      return content
+        .map((part) => {
+          if (typeof part === "string") return part;
+          if (part && typeof part === "object" && "text" in part) {
+            return String((part as { text?: unknown }).text ?? "");
+          }
+          return "";
+        })
+        .join("");
+    }
+    if (typeof first?.text === "string") return first.text;
+  } catch {
+    // Non-JSON upstream payload
+  }
+  return "";
+}
+
+/**
+ * Runs ALL configured free-tier providers concurrently via Promise.allSettled with
+ * bounded per-provider timeouts, zero premature quorum cancellation, partial-failure tolerance,
+ * $0.00 Free-Only guard, and full per-provider telemetry.
+ */
+export async function handleSuperMixedParallel(
+  body: ChatCompletionRequestBody,
+  env: GatewayEnv,
+  runtime: FailoverRuntimeOptions = {},
+  cooldownStore: KeyCooldownStore = sharedCooldownStore
+): Promise<Response> {
+  const fetchImpl = runtime.fetchFn ?? fetch;
+  const nowFn = runtime.nowFn ?? Date.now;
+  const reasoningRequested = hasRequestedReasoning(body);
+  const perProviderTimeoutMs =
+    runtime.attemptTimeoutMs ?? (reasoningRequested ? 24_000 : 18_000);
+  const startMs = nowFn();
+  const secrets = collectAllConfiguredSecrets(env);
+  const vHeaders = runtime.verificationHeaders ?? {};
+
+  if (!Array.isArray(body.messages) || body.messages.length === 0) {
+    return jsonResponse(
+      { error: { message: "messages array is required and must be non-empty.", type: "invalid_request_error" } },
+      400,
+      vHeaders
+    );
+  }
+
+  const configuredProviders = listConfiguredProviders(env);
+  if (configuredProviders.length === 0) {
+    return jsonResponse(
+      {
+        error: {
+          message: "No upstream provider API keys configured in Wrangler secrets.",
+          type: "configuration_error"
+        }
+      },
+      503,
+      vHeaders
+    );
+  }
+
+  const excluded = new Set(
+    (body.exclude_providers ?? [])
+      .map((p) => normalizeProviderKey(p))
+      .filter((p): p is ProviderKey => p !== null)
+  );
+  const requestedProviders = Array.isArray(body.providers) && body.providers.length > 0
+    ? body.providers
+        .map((p) => normalizeProviderKey(p))
+        .filter((p): p is ProviderKey => p !== null && configuredProviders.includes(p) && !excluded.has(p))
+    : DEFAULT_PRIORITY_ORDER.filter((p) => configuredProviders.includes(p) && !excluded.has(p));
+
+  const distinctProviders = Array.from(new Set(requestedProviders));
+  const requiresVision = hasMultimodalImageContent(body.messages);
+
+  const candidates: Array<{ provider: ProviderKey; modelId: string }> = [];
+  for (const provider of distinctProviders) {
+    const modelId = pickParallelModelForProvider(provider, requiresVision, body.model);
+    if (!modelId) continue;
+    const guard = validateFreeOnlyModel(provider, modelId);
+    if (!guard.allowed) continue;
+    candidates.push({ provider, modelId });
+  }
+
+  if (candidates.length === 0) {
+    return jsonResponse(
+      {
+        error: {
+          message: requiresVision
+            ? "No configured vision-capable free provider is available."
+            : "No eligible free-tier provider matched your parallel request.",
+          type: "no_eligible_provider"
+        }
+      },
+      400,
+      vHeaders
+    );
+  }
+
+  const settled = await Promise.allSettled(
+    candidates.map(async (candidate): Promise<SuperMixedProviderResult> => {
+      const pStart = nowFn();
+      const keys = getProviderKeyPool(env, candidate.provider);
+      if (keys.length === 0) {
+        return {
+          provider: candidate.provider,
+          model: candidate.modelId,
+          ok: false,
+          http_status: 503,
+          latency_ms: Math.max(0, nowFn() - pStart),
+          reasoning_applied: "none",
+          error: `${candidate.provider}: no keys configured`
+        };
+      }
+
+      const keyIndices = cooldownStore.orderKeyIndices(candidate.provider, keys.length, nowFn());
+      if (keyIndices.length === 0) {
+        return {
+          provider: candidate.provider,
+          model: candidate.modelId,
+          ok: false,
+          http_status: 429,
+          latency_ms: Math.max(0, nowFn() - pStart),
+          reasoning_applied: "none",
+          error: `${candidate.provider}: all keys cooling down`
+        };
+      }
+
+      const { url } = resolveChatEndpoint(env, candidate.provider);
+      const nonStreamBody: ChatCompletionRequestBody = { ...body, stream: false };
+      let currentBuilt = buildUpstreamPayloadWithOptions(
+        nonStreamBody,
+        candidate.provider,
+        candidate.modelId
+      );
+      let payloadJson = JSON.stringify(currentBuilt.payload);
+      let selfHealedReasoning = false;
+      let lastStatus = 502;
+      let lastError = "Upstream request failed.";
+
+      for (const keyIndex of keyIndices) {
+        const apiKey = keys[keyIndex];
+        while (true) {
+          const remainingBudget = perProviderTimeoutMs - (nowFn() - pStart);
+          if (remainingBudget <= 200) {
+            lastStatus = 504;
+            lastError = `Timed out after ${perProviderTimeoutMs}ms`;
+            break;
+          }
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort("Provider timeout"), remainingBudget);
+          try {
+            const upstream = await fetchImpl(url, {
+              method: "POST",
+              headers: buildUpstreamHeaders(candidate.provider, apiKey),
+              body: payloadJson,
+              signal: controller.signal
+            });
+            clearTimeout(timer);
+            const rawText = await upstream.text().catch(() => "");
+            if (upstream.ok) {
+              const content = extractChatContent(rawText);
+              if (content.trim().length > 0) {
+                return {
+                  provider: candidate.provider,
+                  model: candidate.modelId,
+                  ok: true,
+                  http_status: upstream.status,
+                  latency_ms: Math.max(0, nowFn() - pStart),
+                  reasoning_applied: currentBuilt.reasoningApplied,
+                  content
+                };
+              }
+              lastStatus = 502;
+              lastError = `Provider ${candidate.provider} returned empty content`;
+              break;
+            }
+
+            lastStatus = upstream.status;
+            if (lastStatus === 400 && !selfHealedReasoning && currentBuilt.hasReasoning &&
+              REASONING_PARAM_ERROR_PATTERN.test(rawText)
+            ) {
+              selfHealedReasoning = true;
+              currentBuilt = buildUpstreamPayloadWithOptions(
+                nonStreamBody,
+                candidate.provider,
+                candidate.modelId,
+                { stripReasoning: true }
+              );
+              payloadJson = JSON.stringify(currentBuilt.payload);
+              continue;
+            }
+
+            lastError = redactSecrets(
+              `HTTP ${lastStatus}${rawText ? `: ${rawText.slice(0, 200)}` : ""}`,
+              secrets
+            );
+            if (RETRYABLE_HTTP_STATUSES.has(lastStatus)) {
+              cooldownStore.markCooldown(candidate.provider, keyIndex, lastStatus, nowFn());
+              break; // try next backup key for this provider
+            }
+            return {
+              provider: candidate.provider,
+              model: candidate.modelId,
+              ok: false,
+              http_status: lastStatus,
+              latency_ms: Math.max(0, nowFn() - pStart),
+              reasoning_applied: currentBuilt.reasoningApplied,
+              error: lastError
+            };
+          } catch (err) {
+            clearTimeout(timer);
+            const rawMsg = err instanceof Error ? err.message : String(err);
+            lastStatus = rawMsg.toLowerCase().includes("abort") || rawMsg.toLowerCase().includes("timeout") ? 504 : 502;
+            lastError = redactSecrets(rawMsg, secrets);
+            cooldownStore.markCooldown(candidate.provider, keyIndex, lastStatus, nowFn());
+            break;
+          }
+        }
+      }
+
+      return {
+        provider: candidate.provider,
+        model: candidate.modelId,
+        ok: false,
+        http_status: lastStatus,
+        latency_ms: Math.max(0, nowFn() - pStart),
+        reasoning_applied: currentBuilt.reasoningApplied,
+        error: redactSecrets(lastError, secrets)
+      };
+    })
+  );
+
+  const results: SuperMixedProviderResult[] = settled.map((item, idx) => {
+    if (item.status === "fulfilled") return item.value;
+    const msg = item.reason instanceof Error ? item.reason.message : String(item.reason);
+    return {
+      provider: candidates[idx].provider,
+      model: candidates[idx].modelId,
+      ok: false,
+      http_status: 500,
+      latency_ms: Math.max(0, nowFn() - startMs),
+      reasoning_applied: "none",
+      error: redactSecrets(msg, secrets)
+    };
+  });
+
+  const succeededProviders = results.filter((r) => r.ok).map((r) => r.provider);
+  const totalLatencyMs = Math.max(0, nowFn() - startMs);
+  const responseHeaders: Record<string, string> = {
+    ...vHeaders,
+    "X-Gateway-Parallel": "true",
+    "X-Gateway-Parallel-Providers": succeededProviders.length > 0 ? succeededProviders.join(",") : "none",
+    "X-Gateway-Latency-Ms": String(totalLatencyMs),
+    "X-Gateway-Fallback-Count": String(results.length - succeededProviders.length)
+  };
+
+  if (succeededProviders.length === 0) {
+    return jsonResponse(
+      {
+        engine: "SUPER MIXED MULTI MODEL",
+        parallel: true,
+        free_tier_only: true,
+        providers_attempted: results.length,
+        providers_succeeded: 0,
+        latency_ms: totalLatencyMs,
+        results,
+        error: {
+          message: redactSecrets(
+            `All ${results.length} parallel free providers failed (${results.map((r) => `${r.provider}:${r.error}`).join("; ")}).`,
+            secrets
+          ),
+          type: "all_providers_failed"
+        }
+      },
+      502,
+      responseHeaders
+    );
+  }
+
+  return jsonResponse(
+    {
+      engine: "SUPER MIXED MULTI MODEL",
+      parallel: true,
+      free_tier_only: true,
+      providers_attempted: results.length,
+      providers_succeeded: succeededProviders.length,
+      latency_ms: totalLatencyMs,
+      results
+    },
+    200,
+    responseHeaders
   );
 }
 

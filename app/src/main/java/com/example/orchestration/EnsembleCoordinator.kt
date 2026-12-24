@@ -471,9 +471,8 @@ class EnsembleCoordinator(
                         }
                     }
 
-                    // Quorum Race with Soft Deadline: wait for all if fast, or proceed as soon as >=2 succeed & 12s elapsed (22s hard cap)
+                    // Settle all parallel proposers within the bounded hard deadline (zero premature quorum cancellation)
                     val moaStartMs = monotonicNowMs()
-                    val softDeadlineMs = moaStartMs + MOA_SOFT_QUORUM_MS
                     val hardDeadlineMs = moaStartMs + MOA_HARD_DEADLINE_MS
                     val winners = mutableListOf<ModelCandidateResponse>()
                     val settledIndices = mutableSetOf<Int>()
@@ -481,25 +480,17 @@ class EnsembleCoordinator(
                     while (settledIndices.size < plan.collaborators.size) {
                         val nowMs = monotonicNowMs()
                         if (nowMs >= hardDeadlineMs) break
-                        if (nowMs >= softDeadlineMs && winners.size >= 2) break
 
-                        val waitBudgetMs = if (winners.size >= 2) {
-                            (softDeadlineMs - nowMs).coerceAtLeast(1L)
-                        } else {
-                            (hardDeadlineMs - nowMs).coerceAtLeast(1L)
-                        }
+                        val waitBudgetMs = (hardDeadlineMs - nowMs).coerceAtLeast(1L)
                         val nextItem = withTimeoutOrNull(waitBudgetMs) {
                             resultChannel.receiveCatching().getOrNull()
                         } ?: break
 
                         settledIndices.add(nextItem.first)
                         nextItem.second?.let { winners.add(it) }
-
-                        val afterNow = monotonicNowMs()
-                        if (afterNow >= softDeadlineMs && winners.size >= 2) break
                     }
 
-                    // Cancel any remaining slow stragglers so Judge streaming begins immediately
+                    // Cancel only genuinely hung proposers that exceeded MOA_HARD_DEADLINE_MS
                     if (settledIndices.size < plan.collaborators.size) {
                         val stragglerIndices = (plan.collaborators.indices).filterNot { it in settledIndices }
                         stragglerIndices.forEach { idx -> jobs.getOrNull(idx)?.cancel() }
@@ -510,7 +501,7 @@ class EnsembleCoordinator(
                                 if (existing != null && existing.status == FusedModelRunStatus.ACTIVE) {
                                     participantMap[model.internalId] = existing.copy(
                                         status = FusedModelRunStatus.SKIPPED,
-                                        detail = "Skipped (Quorum ${MOA_SOFT_QUORUM_MS / 1000}s)"
+                                        detail = "Timeout (${MOA_HARD_DEADLINE_MS / 1000}s)"
                                     )
                                 }
                                 traces.add(
@@ -520,11 +511,11 @@ class EnsembleCoordinator(
                                         providerId = model.hostingProvider.providerId ?: ProviderId.GEMINI,
                                         originCompany = model.originCompany.displayName,
                                         modelId = model.officialModelId,
-                                        status = "QUORUM_SKIPPED",
+                                        status = "TIMEOUT",
                                         latencyMs = (monotonicNowMs() - moaStartMs).coerceAtLeast(1L),
                                         estimatedTokens = null,
                                         appliedReasoningConfig = NativeThinkingAdapter.resolveForModel(model, thinkingMode, powerStop).appliedModeLabel,
-                                        errorMessage = "Cancelled after quorum deadline"
+                                        errorMessage = "Timed out after ${MOA_HARD_DEADLINE_MS / 1000}s hard deadline"
                                     )
                                 )
                             }
@@ -534,7 +525,7 @@ class EnsembleCoordinator(
                                 totalProposers = totalProposers,
                                 currentStage = SuperMixStage.PARALLEL_THINKING,
                                 progressPercent = 65,
-                                remainingStepsSummary = "Quorum reached (${winners.size}/$totalProposers); starting Deep Master Synthesis"
+                                remainingStepsSummary = "Settled ${winners.size}/$totalProposers (${MOA_HARD_DEADLINE_MS / 1000}s cap); starting Deep Master Synthesis"
                             )
                         }
                         publishSuperMixState(stragglerSnap)
@@ -1938,15 +1929,15 @@ class EnsembleCoordinator(
     }
 
     companion object {
-        const val MAX_PARALLEL_MODEL_CALLS = 5
+        const val MAX_PARALLEL_MODEL_CALLS = 8
         const val MAX_FAILOVER_ATTEMPTS = 3
         const val FAST_CHAT_TIMEOUT_MS = 15_000L
         const val PRIMARY_STREAM_TIMEOUT_MS = 35_000L
         const val FALLBACK_STREAM_TIMEOUT_MS = 30_000L
         const val MAX_POWER_TIMEOUT_MS = 65_000L
         const val ULTIMATE_POWER_TIMEOUT_MS = 90_000L
-        const val MOA_SOFT_QUORUM_MS = 12_000L
-        const val MOA_HARD_DEADLINE_MS = 22_000L
+        const val MOA_SOFT_QUORUM_MS = 18_000L
+        const val MOA_HARD_DEADLINE_MS = 25_000L
         const val FAST_CHAT_CHAIN_BUDGET_MS = 25_000L
         const val DEEP_CHAIN_BUDGET_MS = 90_000L
     }

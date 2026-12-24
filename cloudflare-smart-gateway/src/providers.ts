@@ -16,8 +16,36 @@ export interface GatewayEnv {
   MISTRAL_API_KEYS?: string;
   CEREBRAS_API_KEYS?: string;
   NVIDIA_NIM_API_KEYS?: string;
+  NVIDIA_API_KEYS?: string;
   CF_ACCOUNT_ID?: string;
   CF_GATEWAY_ID?: string;
+  // Optional Carbon Fusion Video Provider Secrets (wrangler secret put)
+  GEMINI_OMNI_API_KEY?: string;
+  KLING_API_KEY?: string;
+  KLING_BASE_URL?: string;
+  META_MUSE_API_KEY?: string;
+  META_MUSE_BASE_URL?: string;
+  BYTEPLUS_API_KEY?: string;
+  BYTEPLUS_BASE_URL?: string;
+  SEEDANCE_API_KEY?: string;
+  DASHSCOPE_API_KEY?: string;
+  DASHSCOPE_REGION?: string;
+  VEO_API_KEY?: string;
+  GEMINI_VEO_API_KEY?: string;
+  VEO_BASE_URL?: string;
+  RUNWAY_API_KEY?: string;
+  RUNWAY_BASE_URL?: string;
+  // Optional Carbon Fusion Image Provider Secrets (Tier 1+ Paid APIs — Tier 0 Workers AI needs none)
+  OPENAI_API_KEY?: string;
+  OPENAI_BASE_URL?: string;
+  GEMINI_NANO_BANANA_KEY?: string;
+  GEMINI_NANO_BANANA_BASE_URL?: string;
+  IDEOGRAM_API_KEY?: string;
+  IDEOGRAM_BASE_URL?: string;
+  BFL_API_KEY?: string;
+  BFL_BASE_URL?: string;
+  RECRAFT_API_TOKEN?: string;
+  RECRAFT_BASE_URL?: string;
   AI?: {
     run(model: string, input: Record<string, unknown>): Promise<unknown>;
   };
@@ -41,6 +69,8 @@ export interface ChatCompletionRequestBody {
   reasoning_format?: string;
   thinking_level?: string;
   include_reasoning?: boolean;
+  parallel?: boolean;
+  providers?: string[];
 }
 
 interface ProviderDefinition {
@@ -112,7 +142,13 @@ export function parseKeyPool(rawCsv: string | undefined): string[] {
 
 export function getProviderKeyPool(env: GatewayEnv, provider: ProviderKey): string[] {
   const def = PROVIDER_DEFS[provider];
-  return parseKeyPool(env[def.secretField]);
+  const primary = parseKeyPool(env[def.secretField]);
+  if (provider !== "nvidia_nim") {
+    return primary;
+  }
+  const aliasKeys = parseKeyPool(env.NVIDIA_API_KEYS);
+  if (aliasKeys.length === 0) return primary;
+  return Array.from(new Set([...primary, ...aliasKeys]));
 }
 
 export function listConfiguredProviders(env: GatewayEnv): ProviderKey[] {
@@ -126,6 +162,25 @@ export function collectAllConfiguredSecrets(env: GatewayEnv): string[] {
   if (env.GATEWAY_CLIENT_TOKEN) secrets.push(env.GATEWAY_CLIENT_TOKEN);
   for (const provider of Object.keys(PROVIDER_DEFS) as ProviderKey[]) {
     secrets.push(...getProviderKeyPool(env, provider));
+  }
+  const videoKeyFields = [
+    env.GEMINI_OMNI_API_KEY,
+    env.KLING_API_KEY,
+    env.META_MUSE_API_KEY,
+    env.BYTEPLUS_API_KEY,
+    env.SEEDANCE_API_KEY,
+    env.DASHSCOPE_API_KEY,
+    env.VEO_API_KEY,
+    env.GEMINI_VEO_API_KEY,
+    env.RUNWAY_API_KEY,
+    env.OPENAI_API_KEY,
+    env.GEMINI_NANO_BANANA_KEY,
+    env.IDEOGRAM_API_KEY,
+    env.BFL_API_KEY,
+    env.RECRAFT_API_TOKEN
+  ];
+  for (const csv of videoKeyFields) {
+    secrets.push(...parseKeyPool(csv));
   }
   return secrets;
 }

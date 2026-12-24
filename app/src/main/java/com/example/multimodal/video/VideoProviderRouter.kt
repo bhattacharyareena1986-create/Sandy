@@ -60,6 +60,7 @@ class VideoProviderRouter(
 
         // Path A1: Native Google gemini-omni-1.2-flash Interactions API (<=15s or Extend up to 30s)
         val paidGeminiKey = credentialStore.getPaidGeminiKey()?.trim().orEmpty()
+            .ifEmpty { credentialStore.getApiKey(com.example.models.HostingProvider.GEMINI_PLATFORM_DIRECT)?.trim().orEmpty() }
         val maxOmniDuration = if (!previousInteractionId.isNullOrBlank()) 30 else 15
         if (durationSeconds <= maxOmniDuration && paidGeminiKey.isNotEmpty()) {
             onStage("RENDERING_MP4", 16, "Routing to Gemini Omni 1.2 Flash...")

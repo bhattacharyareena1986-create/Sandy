@@ -48,6 +48,7 @@ class LuminaApexXEngine(
         styleHint: String? = null,
         referenceImagePath: String? = null,
         thinkingLevel: com.example.data.models.ThinkingLevelOption = com.example.data.models.ThinkingLevelOption.AUTO_3_GEAR,
+        selectedModelId: String = ImageProviderRouter.LUMINA_MODEL_AUTO,
         onStage: suspend (progress: Int, statusLabel: String, thinkingBrief: String?) -> Unit = { _, _, _ -> }
     ): Result<LuminaGenerationResult> {
         val aspect = LuminaAspectSpec.fromLabel(aspectRatioLabel)
@@ -71,6 +72,7 @@ class LuminaApexXEngine(
             referenceImagePath = referenceImagePath,
             preferredModelOrder = fused.modelRoutingOrder,
             thinkingLevel = thinkingLevel,
+            selectedModelId = selectedModelId,
             onStage = { pct, label -> onStage(pct, label, blueprint.thinkingSummary) }
         )
 
@@ -103,6 +105,7 @@ class LuminaApexXEngine(
                         referenceImagePath = referenceImagePath,
                         preferredModelOrder = fused.modelRoutingOrder,
                         thinkingLevel = thinkingLevel,
+                        selectedModelId = selectedModelId,
                         onStage = { pct, label -> onStage(maxOf(88, pct), label, upgradedBlueprint.thinkingSummary) }
                     )
                     if (retryOut.isSuccess) {

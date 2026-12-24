@@ -12,7 +12,7 @@
     "deploy": "wrangler deploy",
     "deploy:dry-run": "wrangler deploy --dry-run",
     "typecheck": "tsc --noEmit",
-    "test": "rm -rf .test-dist && tsc -p tsconfig.test.json && node --test test/gateway.test.mjs test/forensic_verification.test.mjs test/stress_images.test.mjs && rm -rf .test-dist"
+    "test": "rm -rf .test-dist && tsc -p tsconfig.test.json && node --test test/gateway.test.mjs test/forensic_verification.test.mjs test/stress_images.test.mjs test/carbon_video.test.mjs test/carbon_image.test.mjs test/carbon_fusion_omni.test.mjs && rm -rf .test-dist"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20250501.0",

@@ -7,15 +7,13 @@ workers_dev = true
 [ai]
 binding = "AI"
 
-# Optional Cloudflare AI Gateway integration (set via dashboard vars or uncomment below).
-# When BOTH CF_ACCOUNT_ID and CF_GATEWAY_ID are set, supported providers route through:
-# https://gateway.ai.cloudflare.com/v1/{CF_ACCOUNT_ID}/{CF_GATEWAY_ID}/{provider}/...
-#
-# [vars]
+[vars]
+FIREBASE_PROJECT_ID = "sandeep-8cde3"
+
+# Optional Cloudflare AI Gateway integration (add under [vars] if used; both required):
 # CF_ACCOUNT_ID = ""
 # CF_GATEWAY_ID = ""
-# FIREBASE_PROJECT_ID = "sandeep-8cde3"              # Required for Firebase ID Token JWT (RS256) dual-auth verification
-# ALLOWED_APP_PACKAGES = "com.sandyos.supermixed.app" # Optional comma-separated allowlist (leave empty to allow any)
+# Leave ALLOWED_APP_PACKAGES unset/empty so /v1/images/generations & /v1/audio/speech work with Firebase JWT.
 #
 # NEVER commit secrets here! Configure them via `npx wrangler secret put <NAME>`:
 #   GATEWAY_CLIENT_TOKEN
@@ -25,3 +23,16 @@ binding = "AI"
 #   MISTRAL_API_KEYS
 #   CEREBRAS_API_KEYS
 #   NVIDIA_NIM_API_KEYS
+# Optional Paid Image & Video Render Secrets (Tier 0 Image & Free 4D Video Director need none):
+#   OPENAI_API_KEY
+#   GEMINI_NANO_BANANA_KEY
+#   GEMINI_VEO_API_KEY
+#   GEMINI_OMNI_API_KEY
+#   IDEOGRAM_API_KEY
+#   BFL_API_KEY
+#   RECRAFT_API_TOKEN
+#   KLING_API_KEY
+#   META_MUSE_API_KEY
+#   RUNWAY_API_KEY
+#   SEEDANCE_API_KEY
+#   DASHSCOPE_API_KEY

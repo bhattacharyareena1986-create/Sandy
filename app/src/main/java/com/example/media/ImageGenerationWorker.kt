@@ -16,7 +16,9 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.example.R
 import com.example.di.AppContainer
+import com.example.diagnostics.ForensicErrorStore
 import com.example.multimodal.image.LuminaApexXEngine
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import java.util.UUID
 
@@ -39,50 +41,82 @@ class ImageGenerationWorker(
         runCatching { setForeground(createForegroundInfo(jobId, "Lumina Deep Thinking...", initialProgress)) }
         dao.updateProgress(jobId, "DEEP_THINKING", "Lumina Deep Thinking...", initialProgress)
 
-        val initialGatewayUrl = runCatching {
-            val prefs = container.preferencesRepository.preferencesFlow.first()
-            com.example.repositories.AppPreferences.effectiveGatewayBaseUrl(prefs)
-        }.getOrDefault("")
-        val engine = LuminaApexXEngine(
-            context = applicationContext,
-            credentialStore = container.credentialStore,
-            gatewayBaseUrlProvider = { initialGatewayUrl },
-            authCredentialProvider = { forceRefresh ->
-                container.smartGatewayAdapter.resolveCredential(forceRefresh)
-            }
-        )
-
-        val thinkingLevel = com.example.data.models.ThinkingLevelOption.fromStorageKey(
-            inputData.getString(KEY_THINKING_LEVEL)
-        )
-        val result = engine.generate(
-            rawPrompt = job.prompt,
-            aspectRatioLabel = job.aspectRatio,
-            styleHint = job.stylePreset.takeIf { it.isNotBlank() },
-            referenceImagePath = job.referenceImagePath,
-            thinkingLevel = thinkingLevel,
-            onStage = { pct, label, brief ->
-                val stageStatus = if (pct < 24) "DEEP_THINKING" else "GENERATING_FRAMES"
-                val encodedMessage = if (!brief.isNullOrBlank()) "$label||$brief" else label
-                runCatching {
-                    dao.updateProgress(jobId, stageStatus, encodedMessage, pct)
-                    setForeground(createForegroundInfo(jobId, label, pct))
+        return try {
+            val initialGatewayUrl = runCatching {
+                val prefs = container.preferencesRepository.preferencesFlow.first()
+                com.example.repositories.AppPreferences.effectiveGatewayBaseUrl(prefs)
+            }.getOrDefault("")
+            val engine = LuminaApexXEngine(
+                context = applicationContext,
+                credentialStore = container.credentialStore,
+                gatewayBaseUrlProvider = { initialGatewayUrl },
+                authCredentialProvider = { forceRefresh ->
+                    container.smartGatewayAdapter.resolveCredential(forceRefresh)
                 }
-            }
-        )
-
-        return if (result.isSuccess) {
-            val out = result.getOrThrow()
-            dao.markCompleted(
-                id = jobId,
-                outputPath = out.file.absolutePath,
-                thumbnailPath = out.file.absolutePath,
-                modelUsed = out.provenanceChip,
-                message = out.blueprint.thinkingSummary
             )
-            Result.success(Data.Builder().putString(KEY_JOB_ID, jobId).build())
-        } else {
-            val err = result.exceptionOrNull()?.localizedMessage ?: "LUMINA APEX-X generation failed."
+
+            val thinkingLevel = com.example.data.models.ThinkingLevelOption.fromStorageKey(
+                inputData.getString(KEY_THINKING_LEVEL)
+            )
+            val tierTag = inputData.getString(KEY_CARBON_THINKING_TIER)
+                ?.let { com.example.fusion.CarbonThinkingTier.fromWire(it).code }
+                ?: "L3"
+            val selectedModelId = inputData.getString(KEY_SELECTED_MODEL)
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
+                ?: com.example.multimodal.image.ImageProviderRouter.LUMINA_MODEL_AUTO
+            val result = engine.generate(
+                rawPrompt = job.prompt,
+                aspectRatioLabel = job.aspectRatio,
+                styleHint = job.stylePreset.takeIf { it.isNotBlank() },
+                referenceImagePath = job.referenceImagePath,
+                thinkingLevel = thinkingLevel,
+                selectedModelId = selectedModelId,
+                onStage = { pct, label, brief ->
+                    val stageStatus = if (pct < 24) "DEEP_THINKING" else "GENERATING_FRAMES"
+                    val taggedLabel = "[$tierTag] $label"
+                    val encodedMessage = if (!brief.isNullOrBlank()) "$taggedLabel||$brief" else taggedLabel
+                    runCatching {
+                        dao.updateProgress(jobId, stageStatus, encodedMessage, pct)
+                        setForeground(createForegroundInfo(jobId, taggedLabel, pct))
+                    }
+                }
+            )
+
+            if (result.isSuccess) {
+                val out = result.getOrThrow()
+                dao.markCompleted(
+                    id = jobId,
+                    outputPath = out.file.absolutePath,
+                    thumbnailPath = out.file.absolutePath,
+                    modelUsed = out.provenanceChip,
+                    message = out.blueprint.thinkingSummary
+                )
+                Result.success(Data.Builder().putString(KEY_JOB_ID, jobId).build())
+            } else {
+                val ex = result.exceptionOrNull()
+                val err = ex?.localizedMessage ?: "LUMINA APEX-X generation failed."
+                ForensicErrorStore.record(
+                    screenTag = "ImageStudio",
+                    module = "ImageGenerationWorker",
+                    summary = "$err (aspect=${job.aspectRatio}, model=$selectedModelId)",
+                    throwable = ex,
+                    providerOrModel = LuminaApexXEngine.DISPLAY_NAME
+                )
+                dao.markFailed(jobId, "Failed", err)
+                Result.failure(Data.Builder().putString(KEY_ERROR, err).build())
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            val err = t.localizedMessage ?: "Unexpected image worker failure (${t.javaClass.simpleName})."
+            ForensicErrorStore.record(
+                screenTag = "ImageStudio",
+                module = "ImageGenerationWorker:Uncaught",
+                summary = err,
+                throwable = t,
+                providerOrModel = LuminaApexXEngine.DISPLAY_NAME
+            )
             dao.markFailed(jobId, "Failed", err)
             Result.failure(Data.Builder().putString(KEY_ERROR, err).build())
         }
@@ -107,6 +141,8 @@ class ImageGenerationWorker(
     companion object {
         const val KEY_JOB_ID = "job_id"
         const val KEY_THINKING_LEVEL = "thinking_level"
+        const val KEY_CARBON_THINKING_TIER = "carbon_thinking_tier"
+        const val KEY_SELECTED_MODEL = "selected_model"
         const val KEY_ERROR = "error"
         private const val CHANNEL_ID = "super_mixed_media_jobs"
 
@@ -124,13 +160,18 @@ class ImageGenerationWorker(
         fun enqueue(
             context: Context,
             jobId: String,
-            thinkingLevel: com.example.data.models.ThinkingLevelOption = com.example.data.models.ThinkingLevelOption.AUTO_3_GEAR
+            thinkingLevel: com.example.data.models.ThinkingLevelOption = com.example.data.models.ThinkingLevelOption.AUTO_3_GEAR,
+            selectedModelId: String = com.example.multimodal.image.ImageProviderRouter.LUMINA_MODEL_AUTO,
+            carbonThinkingTier: com.example.fusion.CarbonThinkingTier? = null
         ): UUID {
+            val resolvedTier = carbonThinkingTier ?: com.example.fusion.CarbonThinkingTier.fromThinkingLevelOption(thinkingLevel)
             val req = OneTimeWorkRequestBuilder<ImageGenerationWorker>()
                 .setInputData(
                     Data.Builder()
                         .putString(KEY_JOB_ID, jobId)
                         .putString(KEY_THINKING_LEVEL, thinkingLevel.storageKey)
+                        .putString(KEY_CARBON_THINKING_TIER, resolvedTier.wireId)
+                        .putString(KEY_SELECTED_MODEL, selectedModelId)
                         .build()
                 )
                 .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)

@@ -55,12 +55,14 @@ import androidx.compose.ui.unit.dp
 import com.example.data.models.TaskState
 import com.example.data.models.TaskStateMachine
 import com.example.data.models.ThinkingMode
+import com.example.fusion.CarbonEngineType
 import com.example.fusion.CarbonFusionResearchRegistry
 import com.example.fusion.EngineOperationalStatus
 import com.example.fusion.EngineRuntimeStatus
 import com.example.fusion.FrontierEngineCatalog
 import com.example.fusion.FrontierEngineId
 import com.example.fusion.ModelAccessVerificationMatrix
+import com.example.fusion.UnifiedEngineRegistryEntry
 import com.example.models.RankedModelItem
 import com.example.orchestration.IntelligentRouter
 import com.example.thinking.ThinkingModeManager
@@ -299,6 +301,9 @@ fun ModelSelectorDropdownPill(
     carbonFusionStatus: EngineOperationalStatus = EngineOperationalStatus.READY,
     carbonFusionStatusDetail: String = "",
     frontierAccessMatrices: List<ModelAccessVerificationMatrix> = emptyList(),
+    isOmniAutoSelected: Boolean = false,
+    unifiedEngines: List<UnifiedEngineRegistryEntry> = emptyList(),
+    onSelectTriCoreEngine: ((CarbonEngineType) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val tokens = SuperMixedDesign.tokens
@@ -313,6 +318,7 @@ fun ModelSelectorDropdownPill(
     val commercialDescriptors = remember { CarbonFusionResearchRegistry.buildCommercialFrontierDescriptors() }
     val selectedCommercial = commercialDescriptors.find { it.internalId == selectedModelId }
     val selectedLabel = when {
+        isOmniAutoSelected && onSelectTriCoreEngine != null -> CarbonEngineType.OMNI_AUTO.displayName
         FrontierEngineCatalog.isCompoundEngineId(selectedModelId) -> FrontierEngineCatalog.displayLabelFor(selectedModelId)
         selectedCommercial != null -> selectedCommercial.modelName
         else -> topRankedModels.find { it.model.internalId == selectedModelId }?.model?.modelName ?: selectedModelId
@@ -406,6 +412,89 @@ fun ModelSelectorDropdownPill(
                     )
                 }
             )
+
+            if (onSelectTriCoreEngine != null) {
+                DropdownMenuItem(
+                    enabled = false,
+                    onClick = {},
+                    text = {
+                        Text(
+                            text = "CARBON FUSION TRI-CORE ENGINES",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = tokens.colors.secondaryAccent
+                        )
+                    }
+                )
+                CarbonEngineType.entries.forEach { engine ->
+                    val reg = unifiedEngines.firstOrNull { it.engineId == engine }
+                    val isEngineSelected = when (engine) {
+                        CarbonEngineType.OMNI_AUTO -> isOmniAutoSelected
+                        CarbonEngineType.CORE_SUPER_MIXED -> !isOmniAutoSelected && FrontierEngineCatalog.normalizeEngineId(selectedModelId) == FrontierEngineId.SUPER_MIXED
+                        CarbonEngineType.IMAGE_LUMINA_APEX_X,
+                        CarbonEngineType.VIDEO_CHRONOS_APEX_V -> false
+                    }
+                    val healthBadge = formatTriCoreEngineBadge(engine, reg)
+                    DropdownMenuItem(
+                        onClick = {
+                            onSelectTriCoreEngine(engine)
+                            expanded = false
+                        },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Filled.AutoAwesome,
+                                contentDescription = null,
+                                tint = tokens.colors.primaryAccent
+                            )
+                        },
+                        trailingIcon = {
+                            if (isEngineSelected) {
+                                Icon(Icons.Outlined.Check, contentDescription = "Selected", tint = tokens.colors.success)
+                            }
+                        },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = engine.displayName,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
+                                    )
+                                    Surface(
+                                        color = tokens.colors.surfaceBackground,
+                                        shape = RoundedCornerShape(tokens.radii.pill),
+                                        modifier = Modifier.border(
+                                            1.dp,
+                                            tokens.colors.primaryAccent.copy(alpha = 0.4f),
+                                            RoundedCornerShape(tokens.radii.pill)
+                                        )
+                                    ) {
+                                        Text(
+                                            text = healthBadge,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = tokens.colors.primaryAccent,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = engine.subtitle,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = tokens.colors.secondaryText
+                                )
+                            }
+                        },
+                        modifier = Modifier.testTag("tricore_option_${engine.testTagSuffix}")
+                    )
+                }
+                HorizontalDivider(color = tokens.colors.divider)
+            }
 
             DropdownMenuItem(
                 enabled = false,

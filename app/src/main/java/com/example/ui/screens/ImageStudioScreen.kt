@@ -103,6 +103,7 @@ import com.example.media.ImageAspectRatio
 import com.example.media.ImageStylePreset
 import com.example.media.LuminaImageWorker
 import com.example.media.MediaExportHelper
+import com.example.multimodal.image.ImageProviderRouter
 import com.example.multimodal.image.LuminaApexXEngine
 import com.example.multimodal.image.VisionQualityRefiner
 import com.example.data.models.ThinkingLevelOption
@@ -121,26 +122,82 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 
+import androidx.compose.runtime.LaunchedEffect
+import com.example.di.AppContainer
+import com.example.multimodal.image.CarbonImageReferenceRole
+import com.example.multimodal.image.CarbonImageRepository
+import com.example.ui.components.CarbonImageCostApprovalDialog
+import com.example.ui.components.CarbonImageDirectorOptionsCard
+import com.example.ui.components.CarbonImageProjectsSheet
+import com.example.ui.components.CarbonImageQaAndHandoffStrip
+import com.example.ui.components.CarbonImageReferenceTray
+import com.example.ui.components.CarbonImageRoutingBar
+import com.example.ui.components.CarbonImageThinkingCard
+import com.example.ui.components.CarbonImageVisualThinkingBar
+import com.example.ui.components.CarbonInspectableTraceCard
+import com.example.ui.components.CarbonThinkingTierSelectorStrip
+import com.example.ui.state.CarbonImageController
+import com.example.ui.state.CarbonImageUiState
+
 /**
- * Mode 2: LUMINA APEX-X Image Generation Studio.
- * Single unified flagship super-model automatically fusing:
- *  - Stage 1 Deep-Thinking Visual Architect
- *  - Stage 2 Multi-Engine Free FLUX/Phoenix + BYOK Nano Banana 3 Routing
- *  - Stage 3 Vision Quality Auditor ("Enhance with Deep Think")
+ * Mode 2: LUMINA APEX-X + Carbon Fusion Image Intelligence Studio.
+ * Fuses 6 Visual Thinking Modes, Tier 0 Free FLUX & Lucid, optional Zero-Spend Paid APIs,
+ * Vision QA verification, and 1-tap Chronos Video continuity handoff.
  */
 @Composable
 fun ImageStudioScreen(
     mediaJobDao: MediaJobDao,
+    carbonImageRepository: CarbonImageRepository? = null,
+    initialPrompt: String? = null,
+    onConsumeInitialPrompt: () -> Unit = {},
+    onAnimateInVideoStudio: (prompt: String, imagePath: String) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val jobs by mediaJobDao.observeJobsByType("IMAGE").collectAsStateWithLifecycle(initialValue = emptyList())
 
+    val resolvedCarbonRepo = remember(carbonImageRepository, context) {
+        carbonImageRepository ?: runCatching { AppContainer.getInstance(context).carbonImageRepository }.getOrNull()
+    }
+    val resolvedOmniVault = remember(context) {
+        runCatching { AppContainer.getInstance(context).carbonOmniVaultStore }.getOrNull()
+    }
+    val carbonController = remember(resolvedCarbonRepo, mediaJobDao, resolvedOmniVault) {
+        resolvedCarbonRepo?.let {
+            CarbonImageController(
+                context = context.applicationContext,
+                scope = scope,
+                repository = it,
+                mediaJobDao = mediaJobDao,
+                omniVaultStore = resolvedOmniVault
+            )
+        }
+    }
+    LaunchedEffect(carbonController) {
+        carbonController?.refreshProviders()
+    }
+    val carbonState by (carbonController?.uiState ?: remember {
+        kotlinx.coroutines.flow.MutableStateFlow(CarbonImageUiState())
+    }).collectAsStateWithLifecycle()
+    val carbonProjects by (carbonController?.projects ?: remember {
+        kotlinx.coroutines.flow.MutableStateFlow(emptyList())
+    }).collectAsStateWithLifecycle()
+    val carbonSubjects by (carbonController?.subjects ?: remember {
+        kotlinx.coroutines.flow.MutableStateFlow(emptyList())
+    }).collectAsStateWithLifecycle()
+    var showCarbonProjectsSheet by remember { mutableStateOf(false) }
+
     val studioPrefs = remember(context) {
         context.getSharedPreferences("lumina_studio_prefs", android.content.Context.MODE_PRIVATE)
     }
     var prompt by remember { mutableStateOf("") }
+    LaunchedEffect(initialPrompt) {
+        if (!initialPrompt.isNullOrBlank()) {
+            prompt = initialPrompt
+            onConsumeInitialPrompt()
+        }
+    }
     var aspectRatio by remember(studioPrefs) {
         val saved = studioPrefs.getString("last_aspect_ratio", null)
         mutableStateOf(ImageAspectRatio.entries.firstOrNull { it.label == saved } ?: ImageAspectRatio.SQUARE)
@@ -148,6 +205,11 @@ fun ImageStudioScreen(
     var stylePreset by remember(studioPrefs) {
         val saved = studioPrefs.getString("last_style_preset", null)
         mutableStateOf(ImageStylePreset.entries.firstOrNull { it.name == saved } ?: ImageStylePreset.AUTO)
+    }
+    var selectedModelId by remember(studioPrefs) {
+        val saved = studioPrefs.getString("last_selected_model_id", null)
+        val valid = ImageProviderRouter.SELECTABLE_OPTIONS.any { it.id == saved }
+        mutableStateOf(if (valid && saved != null) saved else ImageProviderRouter.LUMINA_MODEL_AUTO)
     }
     var thinkingLevel by remember(context) {
         mutableStateOf(ThinkingLevelPreferences.load(context, ThinkingLevelMode.IMAGES))
@@ -162,6 +224,7 @@ fun ImageStudioScreen(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
+            carbonController?.addReferenceFromUri(uri, CarbonImageReferenceRole.SUBJECT)
             scope.launch(Dispatchers.IO) {
                 val copied = MediaExportHelper.copyUriToPrivateFile(
                     context,
@@ -187,28 +250,98 @@ fun ImageStudioScreen(
             val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
             if (!granted) notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
-        val jobId = UUID.randomUUID().toString()
-        val entity = MediaJobEntity(
-            id = jobId,
-            mediaType = "IMAGE",
-            engineMode = LuminaApexXEngine.ENGINE_ID,
-            prompt = clean,
-            stylePreset = if (stylePreset == ImageStylePreset.AUTO) "" else stylePreset.label,
-            aspectRatio = aspectRatio.label,
-            status = "DEEP_THINKING",
-            statusMessage = "Lumina Deep Thinking...",
-            progressPercent = 5,
-            referenceImagePath = overrideRefPath ?: referencePath,
-            modelUsed = LuminaApexXEngine.DISPLAY_NAME
-        )
+        val activeRefPath = overrideRefPath ?: referencePath
+        val activeStyleLabel = if (stylePreset == ImageStylePreset.AUTO) "" else stylePreset.label
+        val chosenLevel = thinkingLevel
+        val chosenModel = selectedModelId
+
+        val ctrl = carbonController
+        if (overridePrompt == null && ctrl != null && selectedModelId == ImageProviderRouter.LUMINA_MODEL_AUTO) {
+            ctrl.submitCarbonGenerate(
+                prompt = clean,
+                aspectRatio = aspectRatio.label,
+                onSubmittedClearInput = {
+                    prompt = ""
+                    referencePath = null
+                },
+                onFallbackLocalWorker = { fbPrompt, fbRef ->
+                    val fallbackEntity = MediaJobEntity(
+                        id = UUID.randomUUID().toString(),
+                        mediaType = "IMAGE",
+                        engineMode = LuminaApexXEngine.ENGINE_ID,
+                        prompt = fbPrompt,
+                        stylePreset = activeStyleLabel,
+                        aspectRatio = aspectRatio.label,
+                        status = "DEEP_THINKING",
+                        statusMessage = "Lumina Deep Thinking...",
+                        progressPercent = 5,
+                        referenceImagePath = fbRef ?: activeRefPath,
+                        modelUsed = ImageProviderRouter.formatBackendModelBadge(chosenModel),
+                        createdAtEpochMs = System.currentTimeMillis()
+                    )
+                    prompt = ""
+                    referencePath = null
+                    scope.launch(Dispatchers.IO) {
+                        mediaJobDao.upsertJob(fallbackEntity)
+                        LuminaImageWorker.enqueue(
+                            context = context,
+                            jobId = fallbackEntity.id,
+                            thinkingLevel = chosenLevel,
+                            selectedModelId = chosenModel,
+                            carbonThinkingTier = carbonState.carbonThinkingTier
+                        )
+                    }
+                }
+            )
+            return
+        }
+
+        val queuedTargets = if (overridePrompt == null && chosenModel == ImageProviderRouter.LUMINA_MODEL_PARALLEL_COMPARE) {
+            ImageProviderRouter.DEFAULT_PARALLEL_MODELS
+        } else {
+            listOf(chosenModel)
+        }
+
+        val nowMs = System.currentTimeMillis()
+        val entitiesAndModels = queuedTargets.mapIndexed { idx, targetModel ->
+            val jobId = UUID.randomUUID().toString()
+            val labelBadge = ImageProviderRouter.formatBackendModelBadge(targetModel)
+            val entity = MediaJobEntity(
+                id = jobId,
+                mediaType = "IMAGE",
+                engineMode = LuminaApexXEngine.ENGINE_ID,
+                prompt = clean,
+                stylePreset = activeStyleLabel,
+                aspectRatio = aspectRatio.label,
+                status = "DEEP_THINKING",
+                statusMessage = if (queuedTargets.size > 1) {
+                    "Compare (${idx + 1}/${queuedTargets.size}): $labelBadge..."
+                } else {
+                    "Lumina Deep Thinking ($labelBadge)..."
+                },
+                progressPercent = 5,
+                referenceImagePath = activeRefPath,
+                modelUsed = labelBadge,
+                createdAtEpochMs = nowMs + idx
+            )
+            entity to targetModel
+        }
+
         if (overridePrompt == null) {
             prompt = ""
             referencePath = null
         }
-        val chosenLevel = thinkingLevel
         scope.launch(Dispatchers.IO) {
-            mediaJobDao.upsertJob(entity)
-            LuminaImageWorker.enqueue(context, jobId, chosenLevel)
+            entitiesAndModels.forEach { (entity, targetModel) ->
+                mediaJobDao.upsertJob(entity)
+                LuminaImageWorker.enqueue(
+                    context = context,
+                    jobId = entity.id,
+                    thinkingLevel = chosenLevel,
+                    selectedModelId = targetModel,
+                    carbonThinkingTier = carbonState.carbonThinkingTier
+                )
+            }
         }
     }
 
@@ -241,6 +374,44 @@ fun ImageStudioScreen(
                 fontWeight = FontWeight.SemiBold,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+        }
+
+        carbonController?.let { ctrl ->
+            CarbonImageVisualThinkingBar(
+                selectedThinkingMode = carbonState.visualThinkingMode,
+                providersSnapshot = carbonState.providersSnapshot,
+                projectCount = carbonProjects.size,
+                onSelectThinkingMode = ctrl::selectVisualThinkingMode,
+                onOpenProjectsSheet = { showCarbonProjectsSheet = true }
+            )
+            CarbonThinkingTierSelectorStrip(
+                selectedTier = carbonState.carbonThinkingTier,
+                domain = "image",
+                onSelectTier = ctrl::selectCarbonThinkingTier
+            )
+            carbonState.latestBlueprint?.let { bp ->
+                CarbonImageThinkingCard(
+                    blueprint = bp,
+                    warnings = carbonState.latestWarnings
+                )
+            }
+            CarbonInspectableTraceCard(trace = carbonState.latestThinkingTrace)
+            if (!carbonState.statusBanner.isNullOrBlank()) {
+                Text(
+                    text = carbonState.statusBanner.orEmpty(),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 2.dp)
+                )
+            }
+            if (!carbonState.errorBanner.isNullOrBlank()) {
+                Text(
+                    text = carbonState.errorBanner.orEmpty(),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 2.dp)
+                )
+            }
         }
 
         if (jobs.isEmpty()) {
@@ -456,6 +627,18 @@ fun ImageStudioScreen(
                                             }
                                         }
                                     }
+                                    carbonController?.let { ctrl ->
+                                        CarbonImageQaAndHandoffStrip(
+                                            qa = carbonState.latestQaByJobId[job.id],
+                                            exactText = carbonState.exactText,
+                                            onApplyCanvasTextOverlay = { txt -> ctrl.applyCanvasTextOverlay(job, txt) },
+                                            onSaveSubjectSheet = { ctrl.saveAsSubjectSheet(job) },
+                                            onAnimateInVideoStudio = {
+                                                val (handoffPrompt, handoffPath) = ctrl.buildL7VideoHandoff(job)
+                                                onAnimateInVideoStudio(handoffPrompt, handoffPath.ifBlank { file.absolutePath })
+                                            }
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -487,7 +670,56 @@ fun ImageStudioScreen(
             }
         }
 
-        // Aspect Ratio & Style Preset chips (Zero manual backend model hunting!)
+        carbonController?.let { ctrl ->
+            CarbonImageRoutingBar(
+                selectedMode = carbonState.routingMode,
+                providersSnapshot = carbonState.providersSnapshot,
+                onSelectMode = ctrl::selectRoutingMode
+            )
+            CarbonImageDirectorOptionsCard(
+                resolutionTier = carbonState.resolutionTier,
+                outputFormat = carbonState.outputFormat,
+                transparentBg = carbonState.transparentBg,
+                numberOfImages = carbonState.numberOfImages,
+                exactText = carbonState.exactText,
+                onResolutionChange = ctrl::setResolutionTier,
+                onFormatChange = ctrl::setOutputFormat,
+                onTransparentChange = ctrl::setTransparentBg,
+                onCountChange = ctrl::setNumberOfImages,
+                onExactTextChange = ctrl::setExactText
+            )
+            CarbonImageReferenceTray(
+                references = carbonState.references,
+                onCycleRole = ctrl::cycleReferenceRole,
+                onRemove = ctrl::removeReference
+            )
+        }
+
+        // Image Model Selector (Distinct Real Backends + Parallel 4x Comparison)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 12.dp, vertical = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            ImageProviderRouter.SELECTABLE_OPTIONS.forEach { option ->
+                FilterChip(
+                    selected = selectedModelId == option.id,
+                    onClick = {
+                        selectedModelId = option.id
+                        studioPrefs.edit().putString("last_selected_model_id", option.id).apply()
+                    },
+                    label = { Text(option.displayLabel, style = MaterialTheme.typography.labelSmall) },
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("image_model_${option.tagSuffix}")
+                )
+            }
+        }
+
+        // Aspect Ratio & Style Preset chips
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -622,6 +854,26 @@ fun ImageStudioScreen(
                 viewerJob = null
                 submitImageJob(overridePrompt = upgradedPrompt, overrideRefPath = refPath)
             }
+        )
+    }
+
+    carbonState.pendingPaidApproval?.let { pending ->
+        CarbonImageCostApprovalDialog(
+            pending = pending,
+            onConfirm = { cap ->
+                carbonController?.approvePaidAndExecute(aspectRatio.label, cap)
+            },
+            onCancel = { carbonController?.dismissPaidApproval() }
+        )
+    }
+
+    if (showCarbonProjectsSheet) {
+        CarbonImageProjectsSheet(
+            projects = carbonProjects,
+            subjects = carbonSubjects,
+            onAttachSubject = { sheet -> carbonController?.attachSubjectSheetAsReference(sheet) },
+            onDeleteProject = { id -> carbonController?.repository?.projectStore?.deleteProject(id) },
+            onDismiss = { showCarbonProjectsSheet = false }
         )
     }
 }

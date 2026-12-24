@@ -55,6 +55,7 @@ import com.example.repositories.ConnectionMode
 import com.example.repositories.ConversationRepository
 import com.example.repositories.FirestoreSyncRepository
 import com.example.repositories.NetMode
+import com.example.providers.GatewayActivationStatus
 import com.example.providers.GatewayHealthResult
 import com.example.providers.GatewayVerificationResult
 import com.example.repositories.WorkspaceBackupManager
@@ -74,6 +75,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 data class ProviderUiItem(
     val provider: HostingProvider,
@@ -170,7 +172,12 @@ data class SettingsUiState(
     val gatewayTokenMaskedPreview: String? = null,
     val isTestingGateway: Boolean = false,
     val gatewayHealthResult: GatewayHealthResult? = null,
-    val gatewayVerification: GatewayVerificationResult? = null
+    val gatewayVerification: GatewayVerificationResult? = null,
+    val gatewayActivationStatus: GatewayActivationStatus = GatewayActivationStatus(),
+    val carbonVideoProviders: com.example.multimodal.video.CarbonProvidersSnapshot? = null,
+    val isLoadingCarbonVideoProviders: Boolean = false,
+    val carbonImageProviders: com.example.multimodal.image.CarbonImageProvidersSnapshot? = null,
+    val isLoadingCarbonImageProviders: Boolean = false
 )
 
 class SettingsViewModel(
@@ -198,7 +205,9 @@ class SettingsViewModel(
     private val networkMonitor: NetworkMonitor? = null,
     private val liveNetEngine: LiveNetEngine? = null,
     private val workspaceBackupManager: WorkspaceBackupManager? = null,
-    private val preferencesSyncUpdater: ((AppPreferences) -> AppPreferences) -> Unit = {}
+    private val preferencesSyncUpdater: ((AppPreferences) -> AppPreferences) -> Unit = {},
+    private val carbonVideoRepository: com.example.multimodal.video.CarbonVideoRepository? = null,
+    private val carbonImageRepository: com.example.multimodal.image.CarbonImageRepository? = null
 ) : ViewModel() {
 
     private val probeResultsByModel = mutableMapOf<String, ModelProbeResult>()
@@ -301,6 +310,25 @@ class SettingsViewModel(
             viewModelScope.launch {
                 gw.verificationFlow.collect { vRes ->
                     _uiState.update { it.copy(gatewayVerification = vRes) }
+                }
+            }
+            viewModelScope.launch {
+                gw.activationStatusFlow.collect { status ->
+                    _uiState.update { it.copy(gatewayActivationStatus = status) }
+                }
+            }
+        }
+        carbonVideoRepository?.let { repo ->
+            viewModelScope.launch {
+                repo.providersFlow.collect { snap ->
+                    _uiState.update { it.copy(carbonVideoProviders = snap) }
+                }
+            }
+        }
+        carbonImageRepository?.let { repo ->
+            viewModelScope.launch {
+                repo.providersFlow.collect { snap ->
+                    _uiState.update { it.copy(carbonImageProviders = snap) }
                 }
             }
         }
@@ -494,6 +522,9 @@ class SettingsViewModel(
             )
         }
         val activeFusedTotal = fusedGroups.sumOf { it.activeModelNames.size }
+        val gwAdapter = providerManager.smartGatewayAdapter
+        gwAdapter?.refreshActivationStatusSnapshot()
+        val activationSnapshot = gwAdapter?.activationStatusFlow?.value
         _uiState.update {
             it.copy(
                 providers = providerItems,
@@ -509,7 +540,8 @@ class SettingsViewModel(
                 isOwnerPasscodeConfigured = ownerAuthManager.isPasscodeConfigured(),
                 hasActiveWorkspaceFiles = hasWsFiles,
                 costGovernanceSnapshot = govSnap,
-                toolAuditRecords = toolExecutionEngine?.getAuditLog().orEmpty()
+                toolAuditRecords = toolExecutionEngine?.getAuditLog().orEmpty(),
+                gatewayActivationStatus = activationSnapshot ?: it.gatewayActivationStatus
             )
         }
         refreshFrontierAccessMatrices(govSnap)
@@ -1507,7 +1539,9 @@ class SettingsViewModel(
         private val networkMonitor: NetworkMonitor? = null,
         private val liveNetEngine: LiveNetEngine? = null,
         private val workspaceBackupManager: WorkspaceBackupManager? = null,
-        private val preferencesSyncUpdater: ((AppPreferences) -> AppPreferences) -> Unit = {}
+        private val preferencesSyncUpdater: ((AppPreferences) -> AppPreferences) -> Unit = {},
+        private val carbonVideoRepository: com.example.multimodal.video.CarbonVideoRepository? = null,
+        private val carbonImageRepository: com.example.multimodal.image.CarbonImageRepository? = null
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -1535,7 +1569,9 @@ class SettingsViewModel(
                 networkMonitor = networkMonitor,
                 liveNetEngine = liveNetEngine,
                 workspaceBackupManager = workspaceBackupManager,
-                preferencesSyncUpdater = preferencesSyncUpdater
+                preferencesSyncUpdater = preferencesSyncUpdater,
+                carbonVideoRepository = carbonVideoRepository,
+                carbonImageRepository = carbonImageRepository
             ) as T
         }
     }
@@ -1659,6 +1695,7 @@ class SettingsViewModel(
     }
 
     fun saveConnectAndVerifyGateway(rawUrl: String, rawToken: String) {
+        if (_uiState.value.isTestingGateway) return
         val trimmedUrl = AppPreferences.normalizeGatewayUrl(rawUrl)
         if (trimmedUrl.isNotEmpty() && !AppPreferences.isValidGatewayUrl(trimmedUrl)) {
             _uiState.update {
@@ -1691,35 +1728,59 @@ class SettingsViewModel(
             )
         }
         viewModelScope.launch {
-            if (trimmedUrl.isNotEmpty()) {
-                preferencesRepository.setGatewayBaseUrl(trimmedUrl)
-            }
-            if (hasValidUrl) {
-                preferencesRepository.setConnectionMode(ConnectionMode.SMART_GATEWAY)
-            }
-            val verify = providerManager.smartGatewayAdapter?.verifyFiveStageGatewayAccess(liveProbe = true)
-            val health = providerManager.testGatewayAndSyncModels()
-            refreshAll()
-            val activeCount = _uiState.value.activeFusedModelsCount
-            val banner = buildString {
-                if (verify?.ok == true) {
-                    append(verify.message)
-                    append(" • ")
-                } else if (verify != null && !verify.message.isBlank()) {
-                    append("Stage ${verify.failedStage ?: "?"}/5 Failed: ${verify.message} • ")
+            try {
+                if (trimmedUrl.isNotEmpty()) {
+                    preferencesRepository.setGatewayBaseUrl(trimmedUrl)
                 }
-                append(health.message)
-                append(" • $activeCount model(s) ready")
-            }
-            _uiState.update {
-                it.copy(
-                    isTestingGateway = false,
-                    gatewayHealthResult = health,
-                    gatewayVerification = verify,
-                    feedbackBanner = banner
+                if (hasValidUrl) {
+                    preferencesRepository.setConnectionMode(ConnectionMode.SMART_GATEWAY)
+                }
+                val gwAdapter = providerManager.smartGatewayAdapter
+                val verify = if (gwAdapter != null) {
+                    withTimeoutOrNull(40_000L) {
+                        gwAdapter.verifyFiveStageGatewayAccess(liveProbe = true)
+                    } ?: gwAdapter.publishVerificationTimeout(
+                        "Smart Gateway verification timed out after 40s. Tap Re-verify Now."
+                    )
+                } else {
+                    null
+                }
+                val health = withTimeoutOrNull(25_000L) {
+                    providerManager.testGatewayAndSyncModels()
+                } ?: GatewayHealthResult(
+                    ok = false,
+                    message = "Gateway health/model sync timed out.",
+                    latencyMs = 25_000L
                 )
+                refreshAll()
+                val activeCount = _uiState.value.activeFusedModelsCount
+                val banner = buildString {
+                    if (verify?.ok == true) {
+                        append(verify.message)
+                        append(" • ")
+                    } else if (verify != null && verify.message.isNotBlank()) {
+                        append("Stage ${verify.failedStage ?: "?"}/5 Failed: ${verify.message} • ")
+                    }
+                    append(health.message)
+                    append(" • $activeCount model(s) ready")
+                }
+                _uiState.update {
+                    it.copy(
+                        isTestingGateway = false,
+                        gatewayHealthResult = health,
+                        gatewayVerification = verify,
+                        gatewayActivationStatus = gwAdapter?.activationStatusFlow?.value ?: it.gatewayActivationStatus,
+                        feedbackBanner = banner
+                    )
+                }
+            } finally {
+                _uiState.update { it.copy(isTestingGateway = false) }
             }
         }
+    }
+
+    fun reverifySmartGatewayNow() {
+        testGatewayAndSyncModels()
     }
 
     fun retryGatewayVerification() {
@@ -1727,24 +1788,45 @@ class SettingsViewModel(
     }
 
     fun testGatewayAndSyncModels() {
+        val gwAdapter = providerManager.smartGatewayAdapter
+        if (_uiState.value.isTestingGateway || gwAdapter?.isVerifyingFlow?.value == true) return
+        _uiState.update { it.copy(isTestingGateway = true, gatewayHealthResult = null) }
         viewModelScope.launch {
-            _uiState.update { it.copy(isTestingGateway = true, gatewayHealthResult = null) }
-            val verify = providerManager.smartGatewayAdapter?.verifyFiveStageGatewayAccess(liveProbe = true)
-            val result = providerManager.testGatewayAndSyncModels()
-            refreshAll()
-            _uiState.update {
-                it.copy(
-                    isTestingGateway = false,
-                    gatewayHealthResult = result,
-                    gatewayVerification = verify,
-                    feedbackBanner = if (verify?.ok == true) {
-                        "${verify.message} • ${result.message}"
-                    } else if (verify != null) {
-                        "Stage ${verify.failedStage ?: "?"}/5 Failed: ${verify.message}"
-                    } else {
-                        result.message
-                    }
+            try {
+                val verify = if (gwAdapter != null) {
+                    withTimeoutOrNull(40_000L) {
+                        gwAdapter.verifyFiveStageGatewayAccess(liveProbe = true)
+                    } ?: gwAdapter.publishVerificationTimeout(
+                        "Smart Gateway verification timed out after 40s. Tap Re-verify Now."
+                    )
+                } else {
+                    null
+                }
+                val result = withTimeoutOrNull(25_000L) {
+                    providerManager.testGatewayAndSyncModels()
+                } ?: GatewayHealthResult(
+                    ok = false,
+                    message = "Gateway health/model sync timed out.",
+                    latencyMs = 25_000L
                 )
+                refreshAll()
+                _uiState.update {
+                    it.copy(
+                        isTestingGateway = false,
+                        gatewayHealthResult = result,
+                        gatewayVerification = verify,
+                        gatewayActivationStatus = gwAdapter?.activationStatusFlow?.value ?: it.gatewayActivationStatus,
+                        feedbackBanner = if (verify?.ok == true) {
+                            "${verify.message} • ${result.message}"
+                        } else if (verify != null) {
+                            "Stage ${verify.failedStage ?: "?"}/5 Failed: ${verify.message}"
+                        } else {
+                            result.message
+                        }
+                    )
+                }
+            } finally {
+                _uiState.update { it.copy(isTestingGateway = false) }
             }
         }
     }
@@ -1776,5 +1858,59 @@ class SettingsViewModel(
     fun clearByokVideoKey() {
         credentialStore.saveByokVideoKey("")
         _uiState.update { it.copy(feedbackBanner = "BYOK Video API key cleared.") }
+    }
+
+    fun refreshCarbonVideoProviders() {
+        val repo = carbonVideoRepository ?: return
+        if (_uiState.value.isLoadingCarbonVideoProviders) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingCarbonVideoProviders = true) }
+            val res = repo.fetchProviders()
+            res.onSuccess { snap ->
+                _uiState.update {
+                    it.copy(
+                        isLoadingCarbonVideoProviders = false,
+                        carbonVideoProviders = snap,
+                        feedbackBanner = if (snap.hasPaidVideoProvider) {
+                            "Carbon Fusion: ${snap.configuredVideoProviderCount} cloud video provider(s) configured on Worker."
+                        } else {
+                            "Carbon Fusion: Free Director & Storyboard Mode ($0.00) active."
+                        }
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isLoadingCarbonVideoProviders = false,
+                        feedbackBanner = err.localizedMessage ?: "Failed to query /v1/video/providers."
+                    )
+                }
+            }
+        }
+    }
+
+    fun refreshCarbonImageProviders() {
+        val repo = carbonImageRepository ?: return
+        if (_uiState.value.isLoadingCarbonImageProviders) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(isLoadingCarbonImageProviders = true) }
+            val res = repo.fetchProviders()
+            res.onSuccess { snap ->
+                _uiState.update {
+                    it.copy(
+                        isLoadingCarbonImageProviders = false,
+                        carbonImageProviders = snap,
+                        feedbackBanner = "Carbon Fusion Image: Tier 0 Free active, ${snap.configuredPaidProviderCount} paid provider(s) configured on Worker."
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isLoadingCarbonImageProviders = false,
+                        feedbackBanner = err.localizedMessage ?: "Failed to query /v1/image/providers."
+                    )
+                }
+            }
+        }
     }
 }

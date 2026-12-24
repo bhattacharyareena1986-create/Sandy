@@ -264,6 +264,7 @@ class ChatViewModel(
             rebindToSnapshot(activeSnap)
         }
         viewModelScope.launch {
+            var lastGatewaySig: String? = null
             preferencesRepository.preferencesFlow.collect { prefs ->
                 workspaceManager.switchTargetFramework(prefs.targetFramework, clearExistingArtifacts = false)
                 _uiState.update { current ->
@@ -274,6 +275,20 @@ class ChatViewModel(
                         targetFramework = prefs.targetFramework,
                         netMode = prefs.defaultNetMode
                     )
+                }
+                val sig = "${prefs.connectionMode.name}|${prefs.gatewayBaseUrl}"
+                if (lastGatewaySig != null && lastGatewaySig != sig) {
+                    refreshActiveProviderCount()
+                }
+                lastGatewaySig = sig
+            }
+        }
+        providerManager.smartGatewayAdapter?.let { gw ->
+            viewModelScope.launch {
+                gw.verificationFlow.collect { vRes ->
+                    if (vRes != null) {
+                        refreshActiveProviderCount()
+                    }
                 }
             }
         }
