@@ -1,0 +1,55 @@
+{
+  "project_info": {
+    "project_number": "348151557212",
+    "project_id": "sandeep-8cde3",
+    "storage_bucket": "sandeep-8cde3.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:348151557212:android:86d6d876745eead0c90a99",
+        "android_client_info": {
+          "package_name": "com.sandyos.supermixed.app"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "348151557212-52m7142hjf256bt6qudr2lugqmpa44ds.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.sandyos.supermixed.app",
+            "certificate_hash": "bb94c8ada6c2667b38b74e76459faf2ba236ab31"
+          }
+        },
+        {
+          "client_id": "348151557212-v75mmr7n50331vciir99ks6mfd6k1n88.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.sandyos.supermixed.app",
+            "certificate_hash": "d69b801dff34c16ca344384542fde349c756a811"
+          }
+        },
+        {
+          "client_id": "348151557212-rai2b6c3dpa938mg8e37knoogk3mb27d.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyB4fHAeuxgZFQjysF6nzqQfHBmHuLR0idI"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "348151557212-rai2b6c3dpa938mg8e37knoogk3mb27d.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
