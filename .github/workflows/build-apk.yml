@@ -48,6 +48,7 @@ jobs:
         with:
           gradle-version: '9.3.1'
           cache-disabled: true
+          add-job-summary: 'never'
 
       - name: Restore or generate debug keystore
         id: keystore
@@ -100,57 +101,73 @@ jobs:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
           GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
         run: |
-          GS_SOURCE=""
+          SOURCE=""
           if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
             echo "Decoding google-services.json from GOOGLE_SERVICES_JSON_BASE64 secret..."
             if ! printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | tr -d '\r\n ' | base64 --decode > app/google-services.json; then
               echo "::error::Failed to decode GOOGLE_SERVICES_JSON_BASE64 secret into app/google-services.json."
               exit 1
             fi
-            GS_SOURCE="GOOGLE_SERVICES_JSON_BASE64 secret"
+            SOURCE="secret (GOOGLE_SERVICES_JSON_BASE64)"
           elif [ -n "$GOOGLE_SERVICES_JSON" ]; then
             echo "Writing google-services.json from GOOGLE_SERVICES_JSON secret..."
             printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
-            GS_SOURCE="GOOGLE_SERVICES_JSON secret"
+            SOURCE="secret (GOOGLE_SERVICES_JSON)"
           elif [ -f "app/google-services.json" ]; then
-            echo "Using committed app/google-services.json from repository."
-            GS_SOURCE="committed app/google-services.json"
+            SOURCE="committed repository file"
           fi
 
           GS_VALID=false
           if [ -s "app/google-services.json" ]; then
             if python3 -c '
           import json, sys
-          data = json.load(open("app/google-services.json", encoding="utf-8"))
+          with open("app/google-services.json", encoding="utf-8") as fh:
+              data = json.load(fh)
+          if not isinstance(data, dict):
+              print("Validation failed: app/google-services.json root is not a JSON object", file=sys.stderr)
+              sys.exit(1)
           clients = data.get("client") or []
           matched = None
           for c in clients:
-              pkg = (c.get("client_info") or {}).get("android_client_info", {}).get("package_name")
+              pkg = ((c.get("client_info") or {}).get("android_client_info") or {}).get("package_name")
               if pkg == "com.sandyos.supermixed.app":
                   matched = c
                   break
           if matched is None:
-              pkgs = [(c.get("client_info") or {}).get("android_client_info", {}).get("package_name") for c in clients]
+              pkgs = [((c.get("client_info") or {}).get("android_client_info") or {}).get("package_name") for c in clients]
               print(f"Validation failed: package_name com.sandyos.supermixed.app not found (found {pkgs})", file=sys.stderr)
               sys.exit(1)
           oauths = list(matched.get("oauth_client") or [])
           other_oauths = list(((matched.get("services") or {}).get("appinvite_service") or {}).get("other_platform_oauth_client") or [])
-          has_web_client = any(o.get("client_type") == 3 and str(o.get("client_id") or "").strip() for o in (oauths + other_oauths))
-          if not has_web_client:
+          web_clients = [str(o.get("client_id") or "").strip() for o in (oauths + other_oauths) if o.get("client_type") == 3 and str(o.get("client_id") or "").strip()]
+          if not web_clients:
               print("Validation failed: missing client_type==3 Web OAuth client in app/google-services.json", file=sys.stderr)
               sys.exit(1)
+          cert_hashes = [str((o.get("android_info") or {}).get("certificate_hash") or "").strip() for o in oauths if o.get("client_type") == 1 and str((o.get("android_info") or {}).get("certificate_hash") or "").strip()]
+          expected_sha1 = "d69b801dff34c16ca344384542fde349c756a811"
+          has_expected_sha1 = any(h.replace(":", "").lower() == expected_sha1 for h in cert_hashes)
+          print("package_name=com.sandyos.supermixed.app")
+          print(f"web_client_id={web_clients[0]}")
+          print(f"certificate_hashes={cert_hashes}")
+          print(f"expected_debug_sha1_present={has_expected_sha1} ({expected_sha1})")
           '; then
               GS_VALID=true
             else
+              echo "Diagnostic: removing invalid app/google-services.json (source: ${SOURCE:-unknown})."
               rm -f app/google-services.json
             fi
           elif [ -f "app/google-services.json" ]; then
+            echo "Diagnostic: app/google-services.json exists but is empty (0 bytes); removing."
             rm -f app/google-services.json
+          else
+            echo "Diagnostic: no app/google-services.json found. Matching files in workspace:"
+            find . -maxdepth 4 -iname "*google-services*" 2>/dev/null || true
           fi
 
           if [ "$GS_VALID" = "true" ]; then
-            echo "Verified app/google-services.json is valid (source: $GS_SOURCE)"
+            echo "✅ Verified app/google-services.json (source: $SOURCE)"
             echo "missing_google_services=false" >> "$GITHUB_OUTPUT"
+            echo "firebase_status=Verified Active (com.sandyos.supermixed.app)" >> "$GITHUB_OUTPUT"
           elif [ "${{ github.event_name }}" = "release" ] || [ "${{ env.REQUIRE_FIREBASE_CONFIG }}" = "true" ]; then
             echo "::error::Missing or invalid GOOGLE_SERVICES_JSON_BASE64 / GOOGLE_SERVICES_JSON secret and no valid committed app/google-services.json found!"
             exit 1
@@ -161,6 +178,7 @@ jobs:
               echo "No valid \`app/google-services.json\` was found from secrets or the repository — Firebase Auth & Google Sign-In will be disabled in this APK."
             } >> "$GITHUB_STEP_SUMMARY"
             echo "missing_google_services=true" >> "$GITHUB_OUTPUT"
+            echo "firebase_status=Disabled (no valid app/google-services.json found)" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Run Sandy OS Forensic Guard
@@ -246,6 +264,8 @@ jobs:
       - name: Report APK download result
         env:
           GH_TOKEN: ${{ github.token }}
+          KEYSTORE_SOURCE: ${{ steps.keystore.outputs.keystore_source }}
+          FIREBASE_STATUS: ${{ steps.google-services.outputs.firebase_status }}
         run: |
           TAG_NAME="debug-apk-build-${{ github.run_number }}-${{ github.run_attempt }}"
           RELEASE_URL="https://github.com/${{ github.repository }}/releases/tag/$TAG_NAME"
@@ -258,8 +278,9 @@ jobs:
           echo "Direct APK Download: $DIRECT_URL"
 
           {
-            echo "### APK Build & Release Summary"
-            echo "- [Direct APK Download (app-debug.apk)]($DIRECT_URL)"
-            echo "- [Release Page ($TAG_NAME)]($RELEASE_URL)"
-            echo "- Signing Source: \`${{ steps.keystore.outputs.keystore_source }}\`"
+            echo "## ⬇️ DOWNLOAD YOUR APK HERE (1-Click)"
+            echo "- **[👉 Click Here: Direct Download app-debug.apk]($DIRECT_URL)**"
+            echo "- **[📦 Open GitHub Release Page ($TAG_NAME)]($RELEASE_URL)**"
+            echo "- **Signing Source:** \`$KEYSTORE_SOURCE\`"
+            echo "- **Firebase Config (\`app/google-services.json\`):** $FIREBASE_STATUS"
           } >> "$GITHUB_STEP_SUMMARY"
