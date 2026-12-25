@@ -1,4 +1,3 @@
-import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
 import java.util.Properties
 
 
@@ -7,7 +6,22 @@ plugins {
   alias(libs.plugins.kotlin.compose)
   alias(libs.plugins.google.devtools.ksp)
   alias(libs.plugins.secrets)
-  alias(libs.plugins.google.services)
+}
+
+val googleServicesCandidates = listOf(
+  file("google-services.json"),
+  file("src/debug/google-services.json"),
+  file("src/release/google-services.json"),
+  file("src/main/google-services.json")
+)
+val hasValidGoogleServicesJson = googleServicesCandidates.any { candidate ->
+  candidate.isFile && candidate.length() > 2L &&
+    candidate.readText().trim().let { it.startsWith("{") && it.endsWith("}") }
+}
+if (hasValidGoogleServicesJson) {
+  apply(plugin = libs.plugins.google.services.get().pluginId)
+} else {
+  logger.warn("Sandy OS Build: google-services.json not found or empty — skipping com.google.gms.google-services plugin so debug APK builds cleanly without Firebase config.")
 }
 
 android {
@@ -113,8 +127,6 @@ secrets {
   defaultPropertiesFileName = ".env.example"
   ignoreList.add("FIREBASE_APPCHECK_DEBUG_TOKEN")
 }
-
-googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.ERROR }
 
 // Some unused dependencies are commented out below instead of being removed.
 // This makes it easy to add them back in the future if needed.

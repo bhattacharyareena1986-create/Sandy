@@ -57,13 +57,20 @@ def main() -> int:
     check(f'namespace = "{CANONICAL_NAMESPACE}"' in gradle, "Gradle namespace matches com.example")
     check(CANONICAL_WEB_CLIENT_ID in gradle, "Gradle MANUAL_GOOGLE_WEB_CLIENT_ID matches canonical OAuth client")
     check(CANONICAL_GATEWAY_URL in gradle, "Gradle DEFAULT_SMART_GATEWAY_URL matches live Worker URL")
+    plugins_block_match = re.search(r"plugins\s*\{([^}]*)\}", gradle, re.S)
+    plugins_block = plugins_block_match.group(1) if plugins_block_match else ""
     check(
-        re.search(r"^\s*alias\(libs\.plugins\.google\.services\)|com\.google\.gms\.google-services", gradle, re.M) is not None,
-        "Gradle applies com.google.gms.google-services plugin unconditionally"
+        plugins_block_match is not None
+        and "alias(libs.plugins.google.services)" not in plugins_block
+        and "com.google.gms.google-services" not in plugins_block,
+        "Gradle does NOT unconditionally apply google-services inside plugins {}"
     )
     check(
-        "MissingGoogleServicesStrategy.ERROR" in gradle,
-        "Gradle enforces MissingGoogleServicesStrategy.ERROR"
+        "google-services.json" in gradle
+        and "if (hasValidGoogleServicesJson)" in gradle
+        and "apply(plugin = libs.plugins.google.services.get().pluginId)" in gradle
+        and "MissingGoogleServicesStrategy" not in gradle,
+        "Gradle guards libs.plugins.google.services behind google-services.json existence check"
     )
 
     # 2. Firebase google-services.json lock (never prints raw current_key)

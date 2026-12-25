@@ -3,6 +3,7 @@ package com.example
 import android.content.Context
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -267,6 +268,7 @@ class SuperMixedUiAndRoomTest {
 
         composeRule.onNodeWithTag("settings_back_button").assertIsDisplayed()
         composeRule.onNodeWithText("Account").assertIsDisplayed()
+        composeRule.onNodeWithTag("settings_list").performScrollToNode(hasText("AI Providers & API Keys", substring = true))
         composeRule.onNodeWithText("AI Providers & API Keys", substring = true).assertIsDisplayed()
         composeRule.onNodeWithTag("settings_list").performScrollToNode(hasTestTag("settings_advanced_toggle"))
         composeRule.onNodeWithTag("settings_advanced_toggle").performClick()

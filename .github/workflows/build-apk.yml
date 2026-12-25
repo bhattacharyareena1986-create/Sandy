@@ -49,7 +49,10 @@ jobs:
         run: |
           if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
             echo "Decoding deterministic debug keystore from DEBUG_KEYSTORE_BASE64 secret..."
-            echo "$DEBUG_KEYSTORE_BASE64" | base64 --decode > ./debug.keystore
+            if ! printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > ./debug.keystore; then
+              echo "::error::Failed to decode DEBUG_KEYSTORE_BASE64 secret into ./debug.keystore."
+              exit 1
+            fi
             echo "keystore_source=configured DEBUG_KEYSTORE_BASE64 secret" >> "$GITHUB_OUTPUT"
           elif [ ! -f "./debug.keystore" ]; then
             echo "::warning::DEBUG_KEYSTORE_BASE64 secret is not set — generating a temporary debug keystore. Google Sign-In requires DEBUG_KEYSTORE_BASE64 matching your Firebase Console SHA-1 fingerprint!"
@@ -77,6 +80,10 @@ jobs:
             echo "Error: Failed to prepare ./debug.keystore"
             exit 1
           fi
+          if ! keytool -list -keystore ./debug.keystore -storepass android -alias androiddebugkey >/dev/null 2>&1; then
+            echo "::error::./debug.keystore failed keytool validation (invalid keystore, password, or missing alias androiddebugkey)."
+            exit 1
+          fi
           echo "Debug keystore certificate fingerprints:"
           keytool -list -v -keystore ./debug.keystore -storepass android -alias androiddebugkey | grep -E "SHA1:|SHA256:"
 
@@ -88,14 +95,19 @@ jobs:
         run: |
           if [ -n "$GOOGLE_SERVICES_JSON" ]; then
             echo "Writing google-services.json from GOOGLE_SERVICES_JSON secret..."
-            echo "$GOOGLE_SERVICES_JSON" > app/google-services.json
+            printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
           elif [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
             echo "Decoding google-services.json from GOOGLE_SERVICES_JSON_BASE64 secret..."
-            echo "$GOOGLE_SERVICES_JSON_BASE64" | base64 --decode > app/google-services.json
+            if ! printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | tr -d '\r\n ' | base64 --decode > app/google-services.json; then
+              echo "::warning::GOOGLE_SERVICES_JSON_BASE64 could not be decoded — removing invalid app/google-services.json."
+              rm -f app/google-services.json
+            fi
           fi
           if [ -s "app/google-services.json" ]; then
-            python3 -m json.tool app/google-services.json > /dev/null
-            python3 -c '
+            if ! python3 -c "import json,sys; json.load(open('app/google-services.json', encoding='utf-8'))"; then
+              echo "::warning::app/google-services.json is invalid JSON — removing broken file so debug APK build can continue without Firebase."
+              rm -f app/google-services.json
+            elif ! python3 -c '
           import json, sys
           data = json.load(open("app/google-services.json", encoding="utf-8"))
           pkgs = [
@@ -103,19 +115,27 @@ jobs:
               for c in (data.get("client") or [])
           ]
           if "com.sandyos.supermixed.app" not in pkgs:
-              print(f"Error: google-services.json does not contain package_name com.sandyos.supermixed.app (found {pkgs})", file=sys.stderr)
+              print(f"Warning: google-services.json does not contain package_name com.sandyos.supermixed.app (found {pkgs})", file=sys.stderr)
               sys.exit(1)
           print("Validated app/google-services.json for com.sandyos.supermixed.app")
-          '
+          '; then
+              echo "::warning::app/google-services.json does not match com.sandyos.supermixed.app — removing mismatched file."
+              rm -f app/google-services.json
+            fi
+          elif [ -f "app/google-services.json" ]; then
+            echo "::warning::app/google-services.json is empty — removing empty file."
+            rm -f app/google-services.json
+          fi
+          if [ -s "app/google-services.json" ]; then
             echo "missing_google_services=false" >> "$GITHUB_OUTPUT"
           elif [ "${{ github.event_name }}" = "release" ] || [ "${{ env.REQUIRE_FIREBASE_CONFIG }}" = "true" ]; then
-            echo "::error::Missing GOOGLE_SERVICES_JSON / GOOGLE_SERVICES_JSON_BASE64 secret required for signed/release builds!"
+            echo "::error::Missing or invalid GOOGLE_SERVICES_JSON / GOOGLE_SERVICES_JSON_BASE64 secret required for signed/release builds!"
             exit 1
           else
-            echo "::warning::GOOGLE_SERVICES_JSON / GOOGLE_SERVICES_JSON_BASE64 secret is missing — Firebase Auth & Google Sign-In will be disabled in this APK!"
+            echo "::warning::GOOGLE_SERVICES_JSON / GOOGLE_SERVICES_JSON_BASE64 secret is missing or invalid — Firebase Auth & Google Sign-In will be disabled in this APK!"
             {
               echo "### Firebase Config Warning"
-              echo "\`GOOGLE_SERVICES_JSON\` / \`GOOGLE_SERVICES_JSON_BASE64\` secret is missing — Firebase Auth & Google Sign-In will be disabled in this APK!"
+              echo "\`GOOGLE_SERVICES_JSON\` / \`GOOGLE_SERVICES_JSON_BASE64\` secret is missing or invalid — Firebase Auth & Google Sign-In will be disabled in this APK!"
             } >> "$GITHUB_STEP_SUMMARY"
             echo "missing_google_services=true" >> "$GITHUB_OUTPUT"
           fi
