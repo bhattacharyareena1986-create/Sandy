@@ -69,6 +69,15 @@ export const FREE_MODEL_REGISTRY: RegistryModelEntry[] = [
     contextWindow: 131_072,
     freeTier: true
   },
+  {
+    id: "openai/gpt-oss-20b",
+    provider: "groq",
+    displayName: "GPT-OSS 20B (Groq Free)",
+    priority: 4,
+    capabilities: ["coding", "reasoning", "json_mode"],
+    contextWindow: 131_072,
+    freeTier: true
+  },
 
   // Google AI Studio (Gemini Free Tier OpenAI-compatible endpoint)
   {
@@ -90,13 +99,40 @@ export const FREE_MODEL_REGISTRY: RegistryModelEntry[] = [
     contextWindow: 1_048_576,
     freeTier: true
   },
+  {
+    id: "gemini-2.5-pro",
+    provider: "gemini",
+    displayName: "Gemini 2.5 Pro (Google AI Studio Free)",
+    priority: 3,
+    capabilities: ["vision", "coding", "reasoning", "json_mode"],
+    contextWindow: 1_048_576,
+    freeTier: true
+  },
+  {
+    id: "gemma-3-27b-it",
+    provider: "gemini",
+    displayName: "Gemma 3 27B IT (Google AI Free)",
+    priority: 4,
+    capabilities: ["coding", "json_mode"],
+    contextWindow: 131_072,
+    freeTier: true
+  },
 
   // Cerebras Free Tier
+  {
+    id: "llama-3.3-70b",
+    provider: "cerebras",
+    displayName: "Llama 3.3 70B (Cerebras Free)",
+    priority: 1,
+    capabilities: ["coding", "reasoning", "json_mode"],
+    contextWindow: 128_000,
+    freeTier: true
+  },
   {
     id: "llama3.1-8b",
     provider: "cerebras",
     displayName: "Llama 3.1 8B (Cerebras Free)",
-    priority: 1,
+    priority: 2,
     capabilities: ["coding", "json_mode"],
     contextWindow: 128_000,
     freeTier: true
@@ -105,7 +141,7 @@ export const FREE_MODEL_REGISTRY: RegistryModelEntry[] = [
     id: "qwen-3-32b",
     provider: "cerebras",
     displayName: "Qwen 3 32B (Cerebras Free)",
-    priority: 2,
+    priority: 3,
     capabilities: ["coding", "reasoning", "json_mode"],
     contextWindow: 65_536,
     freeTier: true
@@ -165,6 +201,15 @@ export const FREE_MODEL_REGISTRY: RegistryModelEntry[] = [
     displayName: "Codestral (Mistral Free)",
     priority: 2,
     capabilities: ["coding", "json_mode"],
+    contextWindow: 128_000,
+    freeTier: true
+  },
+  {
+    id: "mistral-large-latest",
+    provider: "mistral",
+    displayName: "Mistral Large (Mistral Free)",
+    priority: 3,
+    capabilities: ["coding", "reasoning", "json_mode"],
     contextWindow: 128_000,
     freeTier: true
   },
@@ -228,6 +273,7 @@ export interface PlanOptions {
   excludeProviders?: string[];
   requiresVision?: boolean;
   configuredProviders: ProviderKey[];
+  strictProvider?: boolean;
 }
 
 /**
@@ -237,6 +283,7 @@ export interface PlanOptions {
 export function buildFailoverPlan(opts: PlanOptions): RouteCandidate[] {
   const rawModel = (opts.requestedModel ?? "auto").trim();
   const modeLower = rawModel.toLowerCase();
+  const strict = Boolean(opts.strictProvider);
   const excluded = new Set(
     (opts.excludeProviders ?? [])
       .map((p) => normalizeProviderKey(p))
@@ -269,6 +316,12 @@ export function buildFailoverPlan(opts: PlanOptions): RouteCandidate[] {
         modelId: explicitModel,
         displayName: `${explicitModel} (${maybeProvider})`
       };
+      if (strict) {
+        if (excluded.has(maybeProvider) || !configuredSet.has(maybeProvider)) {
+          return [];
+        }
+        return [explicit];
+      }
       const fallbacks = orderProviders()
         .filter((p) => p !== maybeProvider)
         .map((p) => pickBestModelForProvider(p, "auto", Boolean(opts.requiresVision)))
@@ -283,16 +336,33 @@ export function buildFailoverPlan(opts: PlanOptions): RouteCandidate[] {
     const match = FREE_MODEL_REGISTRY.find(
       (m) => m.id === canonical || m.aliases?.includes(rawModel)
     );
-    if (match && configuredSet.has(match.provider) && !excluded.has(match.provider)) {
-      const fallbacks = orderProviders()
-        .filter((p) => p !== match.provider)
-        .map((p) => pickBestModelForProvider(p, "auto", Boolean(opts.requiresVision)))
-        .filter((c): c is RouteCandidate => c !== null);
-      return [
-        { provider: match.provider, modelId: match.id, displayName: match.displayName },
-        ...fallbacks
-      ];
+    if (match) {
+      if (strict) {
+        if (!configuredSet.has(match.provider) || excluded.has(match.provider)) {
+          return [];
+        }
+        return [{ provider: match.provider, modelId: match.id, displayName: match.displayName }];
+      }
+      if (configuredSet.has(match.provider) && !excluded.has(match.provider)) {
+        const fallbacks = orderProviders()
+          .filter((p) => p !== match.provider)
+          .map((p) => pickBestModelForProvider(p, "auto", Boolean(opts.requiresVision)))
+          .filter((c): c is RouteCandidate => c !== null);
+        return [
+          { provider: match.provider, modelId: match.id, displayName: match.displayName },
+          ...fallbacks
+        ];
+      }
     }
+  }
+
+  if (strict && preferred) {
+    if (!configuredSet.has(preferred) || excluded.has(preferred)) {
+      return [];
+    }
+    const effectiveMode = opts.requiresVision ? "vision" : modeLower;
+    const chosen = pickBestModelForProvider(preferred, effectiveMode, Boolean(opts.requiresVision));
+    return chosen ? [chosen] : [];
   }
 
   const effectiveMode = opts.requiresVision ? "vision" : modeLower;

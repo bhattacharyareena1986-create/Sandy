@@ -13,10 +13,13 @@ import com.example.providers.SmartGatewayAdapter
 import com.example.repositories.AppPreferences
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -117,6 +120,147 @@ class CarbonVideoRepository(
             CarbonVideoPlanResult.fromJson(JSONObject(raw))
         }.onFailure { if (it is CancellationException) throw it }
     }
+
+    /**
+     * Stage 1 — Parallel Dual-Director Fusion:
+     *  - Track A: Instant $0.00 Fast Director (L1–L3 local shot pacing, framing & timing).
+     *  - Track B: Deep Auto Carbon Fusion Director (L5–L7 4D Continuity Bible, lens physics & lighting)
+     *    via Smart Gateway with bounded timeout. If Track B times out or fails, Track A seamlessly drives rendering.
+     */
+    suspend fun planVideoDualFusion(
+        prompt: String,
+        preferredProvider: String? = null,
+        durationSec: Int = 8,
+        aspectRatio: String = "16:9",
+        resolution: String = "720p",
+        includeAudio: Boolean = true,
+        freePlanMode: Boolean = false,
+        references: List<CarbonReferenceMedia> = emptyList(),
+        previousInteractionId: String? = null,
+        deepTier: CarbonThinkingTier? = null,
+        deepTimeoutMs: Long = 12_000L
+    ): CarbonVideoDualFusionPlan = withContext(Dispatchers.IO) {
+        val resolvedDeepTier = (deepTier ?: CarbonThinkingTier.resolveAutoTier(
+            prompt = prompt,
+            hasReferences = references.isNotEmpty(),
+            durationSec = durationSec,
+            isVideo = true
+        )).let { if (it.ordinal < CarbonThinkingTier.L5_MAXIMUM_THINK.ordinal) CarbonThinkingTier.L5_MAXIMUM_THINK else it }
+
+        supervisorScope {
+            val fastDeferred = async {
+                val t0 = System.currentTimeMillis()
+                val fast = buildOfflineFreePlan(
+                    prompt = prompt,
+                    durationSec = durationSec,
+                    aspectRatio = aspectRatio,
+                    resolution = resolution,
+                    includeAudio = includeAudio,
+                    thinkingTier = CarbonThinkingTier.L2_HIGH_THINK
+                )
+                fast to (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+            }
+            val deepDeferred = async {
+                val t0 = System.currentTimeMillis()
+                val deep = try {
+                    withTimeoutOrNull(deepTimeoutMs) {
+                        val base = normalizedGatewayBase()
+                        if (!AppPreferences.isValidGatewayUrl(base) || authCredentialProvider(false) == null) {
+                            null
+                        } else {
+                            planVideo(
+                                prompt = prompt,
+                                preferredProvider = preferredProvider,
+                                durationSec = durationSec.coerceIn(3, 45),
+                                aspectRatio = aspectRatio,
+                                resolution = resolution,
+                                includeAudio = includeAudio,
+                                freePlanMode = freePlanMode,
+                                references = references,
+                                previousInteractionId = previousInteractionId,
+                                thinkingTier = resolvedDeepTier
+                            ).getOrNull()
+                        }
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    null
+                }
+                deep to (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+            }
+
+            val (fastPlan, fastMs) = fastDeferred.await()
+            val (deepPlan, deepMs) = deepDeferred.await()
+            val merged = if (deepPlan != null) {
+                fuseVideoPlans(fastPlan, deepPlan, resolvedDeepTier)
+            } else {
+                fastPlan
+            }
+            CarbonVideoDualFusionPlan(
+                fastTrackPlan = fastPlan,
+                deepTrackPlan = deepPlan,
+                mergedPlan = merged,
+                usedDeepFallback = deepPlan == null,
+                fastLatencyMs = fastMs,
+                deepLatencyMs = deepMs,
+                fusedDirectorLabel = if (deepPlan != null) {
+                    "Dual Director (Track A Fast + Track B ${resolvedDeepTier.code})"
+                } else {
+                    "Fast Director Track A Fallback ($0.00)"
+                }
+            )
+        }
+    }
+
+    internal fun fuseVideoPlans(
+        fastTrack: CarbonVideoPlanResult,
+        deepTrack: CarbonVideoPlanResult,
+        deepTier: CarbonThinkingTier
+    ): CarbonVideoPlanResult {
+        val fb = fastTrack.blueprint
+        val db = deepTrack.blueprint
+        // Preserve deep 4D Continuity Bible while ensuring Track A's shot timing / mute flags remain coherent
+        val mergedBible = CarbonContinuityBible(
+            characterSheets = (db.characterSheetsIfPresent() + fb.continuityBible.characterSheets).distinct(),
+            creatureOrObjectAnatomy = (db.continuityBible.creatureOrObjectAnatomy + fb.continuityBible.creatureOrObjectAnatomy).distinct(),
+            environmentLighting = db.continuityBible.environmentLighting.ifBlank { fb.continuityBible.environmentLighting },
+            colorPalette = db.continuityBible.colorPalette.ifBlank { fb.continuityBible.colorPalette },
+            lensAndFilmLook = db.continuityBible.lensAndFilmLook.ifBlank { fb.continuityBible.lensAndFilmLook }
+        )
+        val baseShots = if (db.shots.isNotEmpty()) db.shots else fb.shots
+        val reconciledShots = baseShots.mapIndexed { idx, shot ->
+            val fallbackShot = fb.shots.getOrNull(idx)
+            shot.copy(
+                durationSec = if (shot.durationSec > 0) shot.durationSec else (fallbackShot?.durationSec ?: 4),
+                cameraMovement = shot.cameraMovement.ifBlank { fallbackShot?.cameraMovement.orEmpty() },
+                physicsConstraints = shot.physicsConstraints.ifBlank { fallbackShot?.physicsConstraints.orEmpty() },
+                sfxAndAmbience = if (!fb.includeAudio) "Silent" else shot.sfxAndAmbience.ifBlank { fallbackShot?.sfxAndAmbience.orEmpty() },
+                dialogueWithSpeaker = if (!fb.includeAudio) "" else shot.dialogueWithSpeaker
+            )
+        }
+        val mergedBlueprint = db.copy(
+            title = db.title.ifBlank { fb.title },
+            includeAudio = fb.includeAudio && db.includeAudio,
+            continuityBible = mergedBible,
+            shots = reconciledShots,
+            plannerProvider = "dual-director-fusion",
+            plannerModel = "${db.plannerModel} + ${fb.plannerModel}",
+            plannerMode = "DUAL_TRACK_FUSION",
+            thinkingTier = deepTier
+        )
+        return deepTrack.copy(
+            blueprint = mergedBlueprint,
+            zeroSpendNotice = if (deepTrack.hasPaidVideoProvider) {
+                deepTrack.zeroSpendNotice
+            } else {
+                "Dual-Track Director Fusion ($0.00 • Track A Fast + Track B ${deepTier.code})."
+            }
+        )
+    }
+
+    private fun CarbonDirectorBlueprint.characterSheetsIfPresent(): List<String> =
+        continuityBible.characterSheets.filter { it.isNotBlank() }
 
     suspend fun createVideoJob(
         prompt: String,

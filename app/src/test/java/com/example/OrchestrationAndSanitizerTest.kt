@@ -94,9 +94,9 @@ class OrchestrationAndSanitizerTest {
     }
 
     @Test
-    fun `sanitizer enforces gemma 4 high-minimal and token floors`() {
+    fun `sanitizer enforces gemma 3 high-minimal and token floors`() {
         val registry = ModelRegistry()
-        val gemma = registry.getModelById("firebase_gemma_4_31b_it")!!
+        val gemma = registry.getModelById("firebase_gemma_3_27b_it")!!
 
         val chatOff = RequestParameterSanitizer.sanitize(
             provider = gemma.hostingProvider,
@@ -118,7 +118,7 @@ class OrchestrationAndSanitizerTest {
     }
 
     @Test
-    fun `sanitizer enforces groq gpt-oss and qwen3_8 rules and never combines include_reasoning`() {
+    fun `sanitizer enforces groq gpt-oss and cerebras qwen3 rules and never combines include_reasoning`() {
         val registry = ModelRegistry()
         val gptOss = registry.getModelById("groq_openai_gpt_oss_120b")!!
         val sanitized = RequestParameterSanitizer.sanitize(
@@ -138,10 +138,10 @@ class OrchestrationAndSanitizerTest {
         assertFalse(payload.has("include_reasoning"))
         assertEquals("high", payload.optString("reasoning_effort"))
 
-        val qwen = registry.getModelById("groq_qwen3_8_27b")!!
+        val qwen = registry.getModelById("cerebras_qwen_3_32b")!!
         val qwenXhigh = RequestParameterSanitizer.sanitize(qwen.hostingProvider, qwen.officialModelId, "xhigh", false)
         assertEquals("high", qwenXhigh.reasoningEffort)
-        assertEquals("parsed", qwenXhigh.groqReasoningFormat)
+        assertNull(qwenXhigh.groqReasoningFormat)
         assertNull(qwenXhigh.includeReasoning)
         val qwenNone = RequestParameterSanitizer.sanitize(qwen.hostingProvider, qwen.officialModelId, "none", false)
         assertEquals("none", qwenNone.reasoningEffort)
@@ -149,36 +149,36 @@ class OrchestrationAndSanitizerTest {
     }
 
     @Test
-    fun `sanitizer clamps gemini 3 and 4 thinking levels accurately`() {
+    fun `sanitizer clamps gemini 2_5 pro thinking levels accurately`() {
         val registry = ModelRegistry()
-        val hydrogen = registry.getModelById("firebase_gemini_4_hydrogen")!!
-        val hMin = RequestParameterSanitizer.sanitize(
-            provider = hydrogen.hostingProvider,
-            officialModelId = hydrogen.officialModelId,
+        val geminiPro = registry.getModelById("firebase_gemini_2_5_pro")!!
+        val pMin = RequestParameterSanitizer.sanitize(
+            provider = geminiPro.hostingProvider,
+            officialModelId = geminiPro.officialModelId,
             requestedEffort = "minimal",
             isBuildMode = false
         )
-        assertEquals("low", hMin.thinkingLevel)
+        assertEquals("low", pMin.thinkingLevel)
 
-        val hNone = RequestParameterSanitizer.sanitize(
-            provider = hydrogen.hostingProvider,
-            officialModelId = hydrogen.officialModelId,
+        val pNone = RequestParameterSanitizer.sanitize(
+            provider = geminiPro.hostingProvider,
+            officialModelId = geminiPro.officialModelId,
             requestedEffort = "none",
             isBuildMode = false
         )
-        assertEquals("low", hNone.thinkingLevel)
+        assertEquals("low", pNone.thinkingLevel)
 
-        val hMax = RequestParameterSanitizer.sanitize(
-            provider = hydrogen.hostingProvider,
-            officialModelId = hydrogen.officialModelId,
+        val pMax = RequestParameterSanitizer.sanitize(
+            provider = geminiPro.hostingProvider,
+            officialModelId = geminiPro.officialModelId,
             requestedEffort = "xhigh",
             isBuildMode = false
         )
-        assertEquals("xhigh", hMax.thinkingLevel)
+        assertEquals("high", pMax.thinkingLevel)
 
         val flash = registry.getAllModels().firstOrNull {
             it.hostingProvider == HostingProvider.FIREBASE_AI_LOGIC &&
-                it.officialModelId.contains("3.8-flash", ignoreCase = true)
+                it.officialModelId.contains("2.5-flash", ignoreCase = true)
         }
         if (flash != null) {
             val fMin = RequestParameterSanitizer.sanitize(flash.hostingProvider, flash.officialModelId, "minimal", false)

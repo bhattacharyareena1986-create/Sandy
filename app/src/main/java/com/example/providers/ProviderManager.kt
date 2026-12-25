@@ -34,11 +34,14 @@ class ProviderManager(
         return firebase?.isConfigured() != true && directGemini?.isConfigured() == true
     }
 
-    private fun isProviderConfirmedOnGateway(
+    fun isProviderConfirmedOnGateway(provider: HostingProvider): Boolean =
+        isProviderConfirmedOnGateway(provider, smartGatewayAdapter?.verifiedGatewayProviders.orEmpty())
+
+    internal fun isProviderConfirmedOnGateway(
         provider: HostingProvider,
         verifiedMap: Map<String, Boolean>
     ): Boolean {
-        if (verifiedMap.isEmpty() || verifiedMap.values.none { it }) return true
+        if (verifiedMap.isEmpty()) return false
         return when (provider) {
             HostingProvider.FIREBASE_AI_LOGIC,
             HostingProvider.GEMINI_PLATFORM_DIRECT -> verifiedMap["gemini"] == true
@@ -86,12 +89,22 @@ class ProviderManager(
         if (provider.isCommercialProvider || gateway == null || !isSmartGatewayActive()) {
             return effectiveDirect
         }
+        val gatewayMap = gateway.verifiedGatewayProviders
+        val confirmedOnGateway = isProviderConfirmedOnGateway(provider, gatewayMap)
+        val hasLocalByok = effectiveDirect?.isConfigured() == true
+        // Hybrid BYOK + Gateway routing:
+        // If user has a local key and Gateway has NOT confirmed this provider, use local BYOK directly.
+        if (hasLocalByok && !confirmedOnGateway) {
+            return effectiveDirect
+        }
+        // If both local BYOK and Gateway are confirmed, pass strict_provider=true so Gateway never silently swaps providers.
         return GatewayRoutingAdapter(
             hostingProvider = provider,
             gateway = gateway,
             directAdapter = effectiveDirect,
             allowFallback = autoFallbackToDirectProvider,
-            onFallback = onGatewayFallbackNotice
+            onFallback = onGatewayFallbackNotice,
+            strictProviderForGateway = hasLocalByok && confirmedOnGateway
         )
     }
 
@@ -213,12 +226,20 @@ class GatewayRoutingAdapter(
     private val gateway: SmartGatewayAdapter,
     private val directAdapter: AIProviderAdapter?,
     private val allowFallback: () -> Boolean,
-    private val onFallback: (String) -> Unit
+    private val onFallback: (String) -> Unit,
+    private val strictProviderForGateway: Boolean = false
 ) : AIProviderAdapter {
 
     override fun isConfigured(): Boolean = gateway.isConfigured() || (directAdapter?.isConfigured() == true)
 
     override suspend fun testConnection(): ConnectionTestResult = gateway.testConnection()
+
+    private fun prepareGatewayRequest(request: ProviderRequest): ProviderRequest =
+        if (strictProviderForGateway && !request.strictProvider) {
+            request.copy(strictProvider = true)
+        } else {
+            request
+        }
 
     override fun streamChat(request: ProviderRequest): Flow<ProviderStreamEvent> = flow {
         var emittedAnyDelta = false
@@ -228,7 +249,8 @@ class GatewayRoutingAdapter(
                 directAdapter?.isConfigured() == true &&
                 isEligibleGatewayFallbackError(err)
         }
-        gateway.streamChat(request)
+        val gwRequest = prepareGatewayRequest(request)
+        gateway.streamChat(gwRequest)
             .onEach { event ->
                 if (event is ProviderStreamEvent.TextDelta || event is ProviderStreamEvent.ThinkingDelta) {
                     emittedAnyDelta = true
@@ -260,8 +282,9 @@ class GatewayRoutingAdapter(
     }
 
     override suspend fun generateChat(request: ProviderRequest): ProviderCompletionResult {
+        val gwRequest = prepareGatewayRequest(request)
         return try {
-            gateway.generateChat(request)
+            gateway.generateChat(gwRequest)
         } catch (err: Throwable) {
             if (allowFallback() && directAdapter?.isConfigured() == true && isEligibleGatewayFallbackError(err)) {
                 val notice = SmartGatewayAdapter.GATEWAY_BUSY_FALLBACK_NOTICE
@@ -288,9 +311,15 @@ class GatewayRoutingAdapter(
         }
 
     companion object {
+        private val FALLBACK_HTTP_CODES = setOf(401, 403, 408, 424, 429)
+
         fun isEligibleGatewayFallbackError(err: Throwable): Boolean {
             if (err is ProviderException) {
-                return err.isGatewayFallbackEligible || err.isTransient || (err.httpCode ?: 0) >= 500 ||
+                val code = err.httpCode ?: 0
+                return err.isGatewayFallbackEligible ||
+                    err.isTransient ||
+                    code in FALLBACK_HTTP_CODES ||
+                    code >= 500 ||
                     err.message.contains("1027")
             }
             return err is java.io.IOException || err is java.net.SocketTimeoutException

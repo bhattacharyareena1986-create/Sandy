@@ -340,7 +340,11 @@ class ApexFusionV11UnitTest {
         val gateway = SmartGatewayAdapter(
             baseUrlProvider = { "https://proxy.example.workers.dev" },
             clientTokenProvider = { "tok_test" }
-        )
+        ).apply {
+            val field = SmartGatewayAdapter::class.java.getDeclaredField("verifiedGatewayProviders")
+            field.isAccessible = true
+            field.set(this, mapOf("groq" to true, "cerebras" to true))
+        }
         val pm = ProviderManager(
             adapters = mapOf(
                 HostingProvider.CEREBRAS to unconfiguredCerebras,

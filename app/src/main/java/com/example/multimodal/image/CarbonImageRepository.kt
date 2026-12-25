@@ -14,10 +14,13 @@ import com.example.BuildConfig
 import com.example.fusion.CarbonThinkingTier
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -123,6 +126,205 @@ class CarbonImageRepository(
         }.onFailure { if (it is CancellationException) throw it }
     }
 
+    /**
+     * Stage 1 — Unified Parallel Dual-Depth Visual Brain (Fast L1-L2 || Deep L5-L7 Omni-Fusion):
+     * Branch A builds immediate low-latency structural framing, subject anchor, and typography rules.
+     * Branch B queries the Smart Gateway in parallel for deep L5-L7 director lighting, lens physics, and micro-texture.
+     * If Branch B times out or fails, Branch A seamlessly drives Stage 2 with zero user-facing failure.
+     */
+    suspend fun planImageParallelFusion(
+        prompt: String,
+        routingMode: CarbonImageRoutingMode,
+        aspectRatio: String,
+        resolution: String,
+        outputFormat: String,
+        background: String,
+        numberOfImages: Int,
+        exactText: String? = null,
+        references: List<CarbonImageReference> = emptyList(),
+        deepTimeoutMs: Long = 12_000L
+    ): CarbonImageDualFusionPlan = withContext(Dispatchers.IO) {
+        val autoDeepTier = CarbonThinkingTier.resolveAutoTier(
+            prompt = prompt,
+            hasReferences = references.isNotEmpty(),
+            exactText = exactText
+        ).let { if (it.ordinal < CarbonThinkingTier.L5_MAXIMUM_THINK.ordinal) CarbonThinkingTier.L5_MAXIMUM_THINK else it }
+
+        supervisorScope {
+            val fastDeferred = async {
+                val t0 = System.currentTimeMillis()
+                val fast = buildFastLocalPlan(
+                    prompt = prompt,
+                    aspectRatio = aspectRatio,
+                    resolution = resolution,
+                    outputFormat = outputFormat,
+                    background = background,
+                    exactText = exactText,
+                    references = references
+                )
+                fast to (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+            }
+            val deepDeferred = async {
+                val t0 = System.currentTimeMillis()
+                val deep = try {
+                    withTimeoutOrNull(deepTimeoutMs) {
+                        planImage(
+                            prompt = prompt,
+                            thinkingMode = autoDeepTier.toLegacyVisualMode(),
+                            routingMode = routingMode,
+                            aspectRatio = aspectRatio,
+                            resolution = resolution,
+                            outputFormat = outputFormat,
+                            background = background,
+                            numberOfImages = numberOfImages,
+                            exactText = exactText,
+                            references = references,
+                            thinkingTier = autoDeepTier
+                        ).getOrNull()
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    null
+                }
+                deep to (System.currentTimeMillis() - t0).coerceAtLeast(1L)
+            }
+
+            val (fastPlan, fastMs) = fastDeferred.await()
+            val (deepPlan, deepMs) = deepDeferred.await()
+            val merged = if (deepPlan != null) {
+                fuseVisualPlans(fastPlan, deepPlan, autoDeepTier)
+            } else {
+                fastPlan
+            }
+            CarbonImageDualFusionPlan(
+                fastPlan = fastPlan,
+                deepPlan = deepPlan,
+                mergedPlan = merged,
+                usedDeepFallback = deepPlan == null,
+                fastLatencyMs = fastMs,
+                deepLatencyMs = deepMs,
+                fusedBrainLabel = if (deepPlan != null) {
+                    "Dual Brain (L1–L2 Fast + ${autoDeepTier.code} Deep)"
+                } else {
+                    "Fast Brain Fallback (L1–L2 Local)"
+                }
+            )
+        }
+    }
+
+    internal fun buildFastLocalPlan(
+        prompt: String,
+        aspectRatio: String,
+        resolution: String,
+        outputFormat: String,
+        background: String,
+        exactText: String? = null,
+        references: List<CarbonImageReference> = emptyList()
+    ): CarbonImagePlanResult {
+        val clean = prompt.trim()
+        val lower = clean.lowercase()
+        val styleDir = when {
+            listOf("anime", "manga", "sakuga").any { it in lower } -> "Crisp stylized anime feature illustration"
+            listOf("3d", "pixar", "unreal").any { it in lower } -> "Polished 3D animated studio render"
+            listOf("logo", "icon", "vector", "svg").any { it in lower } || outputFormat.equals("svg", ignoreCase = true) ->
+                "Clean minimalist geometric vector mark"
+            else -> "Photorealistic cinematic framing with balanced depth"
+        }
+        val enrichedPrompt = buildString {
+            append(clean)
+            if (!exactText.isNullOrBlank()) append(", crisp exact text \"${exactText.trim()}\"")
+            if (background.equals("transparent", ignoreCase = true)) {
+                append(", isolated centered subject on clean neutral cutout background")
+            }
+            append(", $aspectRatio framing, $resolution detail")
+        }
+        val trace = com.example.fusion.CarbonThinkingTrace.buildLocalDeterministic(
+            tier = CarbonThinkingTier.L2_HIGH_THINK,
+            domain = "image",
+            promptSummary = clean,
+            hasReferences = references.isNotEmpty()
+        )
+        val bp = CarbonImageBlueprint(
+            thinkingMode = VisualThinkingMode.HIGH_VISUAL,
+            detectedLanguage = if (clean.any { it.code > 127 }) "Multilingual" else "English",
+            intent = if (!exactText.isNullOrBlank()) "poster_thumbnail" else "cinematic_still",
+            title = clean.take(48).ifBlank { "Lumina Visual" },
+            styleDirection = styleDir,
+            cameraFraming = "$aspectRatio balanced rule-of-thirds anchor",
+            directorPlan = "Fast L1–L2 structural lock: crisp subject, aspect ($aspectRatio), typography & cutout cues.",
+            lightingRig = "Natural directional key light with subtle rim separation",
+            materials = listOf("crisp subject edges", "authentic surface micro-detail"),
+            negativeSpaceZones = if (!exactText.isNullOrBlank()) listOf("top clean title zone") else emptyList(),
+            exactTypographyTexts = exactText?.takeIf { it.isNotBlank() }?.let { listOf(it.trim()) } ?: emptyList(),
+            nonLatinTypographyDetected = exactText.orEmpty().any { it.code > 127 },
+            masterPromptEn = enrichedPrompt,
+            negativePrompt = VisualPromptArchitect.DEFAULT_NEGATIVE_PROMPT,
+            qualityRubric = listOf("subject clarity", "aspect integrity", "clean lighting"),
+            thinkEngineUsed = "Lumina Fast L1-L2 Local Brain",
+            rawJson = "",
+            thinkingTier = CarbonThinkingTier.L2_HIGH_THINK,
+            thinkingTrace = trace
+        )
+        return CarbonImagePlanResult(
+            tier0FreeAvailable = true,
+            recommendedProvider = "cloudflare_flux",
+            blueprint = bp,
+            costMatrix = listOf(
+                CarbonImageCostEstimate(
+                    provider = "cloudflare_flux",
+                    modelId = ImageProviderRouter.CF_FLUX_SCHNELL,
+                    tier = "tier_0_free",
+                    resolution = resolution,
+                    imageCount = 1,
+                    unitCostUsd = 0.0,
+                    estimatedCostUsd = 0.0,
+                    billingNotes = "$0.00 Cloudflare Workers AI Free Tier"
+                )
+            ),
+            requirementWarnings = emptyList(),
+            zeroSpendNotice = "Unified Parallel Free Mode ($0.00 • L1–L2 fast structural pass)."
+        )
+    }
+
+    internal fun fuseVisualPlans(
+        fast: CarbonImagePlanResult,
+        deep: CarbonImagePlanResult,
+        deepTier: CarbonThinkingTier
+    ): CarbonImagePlanResult {
+        val fb = fast.blueprint
+        val db = deep.blueprint
+        val mergedMasterPrompt = buildString {
+            val base = db.masterPromptEn.trim().ifBlank { fb.masterPromptEn.trim() }
+            append(base)
+            fb.exactTypographyTexts.forEach { txt ->
+                if (!base.contains(txt, ignoreCase = true)) {
+                    append(", exact text \"$txt\"")
+                }
+            }
+        }
+        val mergedBlueprint = db.copy(
+            title = db.title.ifBlank { fb.title },
+            styleDirection = db.styleDirection.ifBlank { fb.styleDirection },
+            cameraFraming = db.cameraFraming.ifBlank { fb.cameraFraming },
+            lightingRig = db.lightingRig.ifBlank { fb.lightingRig },
+            materials = (db.materials + fb.materials).distinct(),
+            negativeSpaceZones = (db.negativeSpaceZones + fb.negativeSpaceZones).distinct(),
+            exactTypographyTexts = (fb.exactTypographyTexts + db.exactTypographyTexts).distinct(),
+            nonLatinTypographyDetected = fb.nonLatinTypographyDetected || db.nonLatinTypographyDetected,
+            masterPromptEn = mergedMasterPrompt,
+            negativePrompt = db.negativePrompt.ifBlank { fb.negativePrompt },
+            qualityRubric = (db.qualityRubric + fb.qualityRubric).distinct(),
+            directorPlan = "${fb.directorPlan} | ${db.directorPlan}".take(320),
+            thinkEngineUsed = "Dual-Depth Fusion (L1-L2 + ${deepTier.code})",
+            thinkingTier = deepTier
+        )
+        return deep.copy(
+            blueprint = mergedBlueprint,
+            requirementWarnings = (deep.requirementWarnings + fast.requirementWarnings).distinct()
+        )
+    }
+
     suspend fun generateImage(
         prompt: String,
         thinkingMode: VisualThinkingMode,
@@ -167,6 +369,136 @@ class CarbonImageRepository(
             }
             val raw = executeAuthedRequest(method = "POST", path = "/v1/image/generate", body = payload)
             parseAndSaveArtifacts(JSONObject(raw))
+        }.onFailure { if (it is CancellationException) throw it }
+    }
+
+    /**
+     * Stage 2 — Parallel Multi-Engine Free Render Pool via Gateway `/v1/images/multi`
+     * (Fast FLUX.1-Schnell || High-Fidelity FLUX.2-Dev/Klein/Lucid).
+     * Automatically scores returned candidates, promotes the winner, and preserves secondary renders.
+     */
+    suspend fun generateFreeSuperMixParallel(
+        prompt: String,
+        blueprint: CarbonImageBlueprint?,
+        aspectRatio: String,
+        resolution: String,
+        outputFormat: String,
+        background: String,
+        exactText: String? = null,
+        references: List<CarbonImageReference> = emptyList(),
+        styleHint: String? = null,
+        timeoutMs: Long = 45_000L
+    ): Result<CarbonImageGenerateResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            val baseUrl = gatewayBaseUrlProvider().trim().trimEnd('/')
+            val token = authCredentialProvider(false)
+            if (baseUrl.isEmpty() || token.isNullOrBlank()) {
+                throw IllegalStateException("Smart Gateway credentials unavailable for parallel multi-engine image pool.")
+            }
+            val aspect = LuminaAspectSpec.fromLabel(aspectRatio)
+            val alignedW = ImageProviderRouter.alignMultipleOf16(aspect.width.coerceAtMost(1280))
+            val alignedH = ImageProviderRouter.alignMultipleOf16(aspect.height.coerceAtMost(1280))
+            val lower = "${prompt} ${styleHint.orEmpty()}".lowercase()
+            val highFidelityModel = when {
+                listOf("anime", "manga", "cyberpunk", "vfx", "fantasy").any { it in lower } -> ImageProviderRouter.CF_LUCID_ORIGIN
+                resolution == "2K" || resolution == "4K" -> ImageProviderRouter.CF_FLUX_2_DEV
+                else -> ImageProviderRouter.CF_FLUX_2_DEV
+            }
+            val parallelModels = listOf(ImageProviderRouter.CF_FLUX_SCHNELL, highFidelityModel).distinct()
+            val masterPrompt = buildString {
+                append((blueprint?.masterPromptEn?.takeIf { it.isNotBlank() } ?: prompt.trim()))
+                if (!exactText.isNullOrBlank() && !contains(exactText.trim(), ignoreCase = true)) {
+                    append(", exact crisp text \"${exactText.trim()}\"")
+                }
+                if (background.equals("transparent", ignoreCase = true)) {
+                    append(", isolated centered subject on clean solid neutral background")
+                }
+            }
+            val payload = JSONObject().apply {
+                put("prompt", masterPrompt)
+                put("negative_prompt", blueprint?.negativePrompt?.ifBlank { VisualPromptArchitect.DEFAULT_NEGATIVE_PROMPT } ?: VisualPromptArchitect.DEFAULT_NEGATIVE_PROMPT)
+                put("models", JSONArray(parallelModels))
+                put("width", alignedW)
+                put("height", alignedH)
+                put("steps", 6)
+                val firstRefB64 = references.firstOrNull { !it.dataBase64.isNullOrBlank() }?.dataBase64
+                if (!firstRefB64.isNullOrBlank()) {
+                    put("image", firstRefB64)
+                }
+            }
+
+            val raw = withTimeoutOrNull(timeoutMs) {
+                executeAuthedRequest(method = "POST", path = "/v1/images/multi", body = payload)
+            } ?: throw IllegalStateException("Parallel multi-engine pool timed out after ${timeoutMs / 1000}s.")
+
+            val root = JSONObject(raw)
+            val arr = root.optJSONArray("results") ?: JSONArray()
+            val candidates = mutableListOf<Pair<CarbonImageSavedArtifact, SuperMixRenderCandidate>>()
+            val ts = System.currentTimeMillis()
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val isOk = item.optBoolean("ok", false) || item.optString("status").equals("ok", ignoreCase = true)
+                val b64 = item.optString("b64_json").trim()
+                if (!isOk || b64.isBlank()) continue
+                val bytes = runCatching { Base64.decode(b64.substringAfter("base64,", b64), Base64.DEFAULT) }.getOrNull() ?: continue
+                if (bytes.isEmpty()) continue
+                val modelId = item.optString("model").ifBlank { parallelModels.getOrElse(i) { ImageProviderRouter.CF_FLUX_SCHNELL } }
+                val latency = item.optLong("latency_ms", 1L).coerceAtLeast(1L)
+                val ext = ImageProviderRouter.detectImageExtension(bytes)
+                val outFile = File(projectStore.assetsDir(), "carbon_sm_${ts}_${i}_${UUID.randomUUID().toString().take(6)}.$ext")
+                outFile.writeBytes(bytes)
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(outFile.absolutePath, bounds)
+                val w = if (bounds.outWidth > 0) bounds.outWidth else alignedW
+                val h = if (bounds.outHeight > 0) bounds.outHeight else alignedH
+                val modelScore = when (modelId) {
+                    ImageProviderRouter.CF_FLUX_2_DEV -> 90
+                    ImageProviderRouter.CF_LUCID_ORIGIN, ImageProviderRouter.CF_FLUX_KLEIN_9B -> 87
+                    ImageProviderRouter.CF_FLUX_KLEIN -> 82
+                    else -> 76
+                } + ((outFile.length() / 32_768L).toInt()).coerceIn(0, 8)
+                val artifact = CarbonImageSavedArtifact(
+                    localPath = outFile.absolutePath,
+                    mimeType = if (ext == "jpg") "image/jpeg" else "image/$ext",
+                    isSvg = outputFormat.equals("svg", ignoreCase = true)
+                )
+                candidates.add(
+                    artifact to SuperMixRenderCandidate(
+                        modelId = modelId,
+                        backendLabel = ImageProviderRouter.friendlyBackendName(modelId),
+                        localFilePath = outFile.absolutePath,
+                        tierLabel = "$0.00 Free Cloud",
+                        latencyMs = latency,
+                        qualityScore = modelScore.coerceIn(1, 100),
+                        width = w,
+                        height = h,
+                        isWinner = false
+                    )
+                )
+            }
+            if (candidates.isEmpty()) {
+                throw IllegalStateException("No candidate image succeeded from parallel pool.")
+            }
+            val ranked = candidates.sortedByDescending { it.second.qualityScore }
+            val promotedCandidates = ranked.mapIndexed { idx, pair -> pair.second.copy(isWinner = idx == 0) }
+            val winningArtifact = ranked.first().first
+            val winningCandidate = promotedCandidates.first()
+            val summary = if (promotedCandidates.size > 1) {
+                "${promotedCandidates.size} engines fused"
+            } else {
+                winningCandidate.backendLabel
+            }
+            CarbonImageGenerateResult(
+                provider = "cloudflare_flux",
+                modelId = winningCandidate.modelId,
+                tier = "tier_0_free",
+                estimatedCostUsd = 0.0,
+                requirementWarnings = emptyList(),
+                blueprint = blueprint,
+                savedArtifacts = listOf(winningArtifact),
+                parallelCandidates = promotedCandidates,
+                fusedEngineSummary = summary
+            )
         }.onFailure { if (it is CancellationException) throw it }
     }
 
@@ -248,7 +580,7 @@ class CarbonImageRepository(
                 .obtain(exactText, 0, exactText.length, textPaint, textWidth)
                 .setAlignment(Layout.Alignment.ALIGN_CENTER)
                 .build()
-            val bandHeight = (layout.height + src.height * 0.06f).toFloat()
+            val bandHeight = layout.height + src.height * 0.06f
             val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.argb(145, 10, 12, 20)
             }

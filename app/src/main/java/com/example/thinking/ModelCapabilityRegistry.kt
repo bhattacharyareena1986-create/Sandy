@@ -10,7 +10,7 @@ import com.example.models.HostingProvider
 enum class ReasoningParamStyle {
     NONE,
     GEMMA4_THINKING_LEVEL,      // "high" (ON) or "minimal" (OFF) only
-    GEMINI_THINKING_LEVEL,      // "low" | "medium" | "high" (optional "xhigh" on Hydrogen/Neon)
+    GEMINI_THINKING_LEVEL,      // "low" | "medium" | "high" (optional "xhigh" on Neon)
     GROQ_GPT_OSS_EFFORT,        // "low" | "medium" | "high" + parsed/hidden format
     GROQ_QWEN_EFFORT,           // "none" | "default" | "low" | "medium" | "high"
     GROQ_SPARK_EFFORT,          // "low" | "medium" | "high" (clamped safely)
@@ -34,8 +34,8 @@ data class ModelCapabilitySpec(
 
 object ModelCapabilityRegistry {
 
-    private val gemma4Spec = ModelCapabilitySpec(
-        canonicalIdPattern = "gemma-4",
+    private val gemma3Spec = ModelCapabilitySpec(
+        canonicalIdPattern = "gemma-3",
         provider = null,
         paramStyle = ReasoningParamStyle.GEMMA4_THINKING_LEVEL,
         allowedEffortValues = setOf("minimal", "high"),
@@ -46,20 +46,8 @@ object ModelCapabilityRegistry {
         maxBuildOutputTokens = 16384
     )
 
-    private val gemini4XhighSpec = ModelCapabilitySpec(
-        canonicalIdPattern = "gemini-4-hydrogen|gemini-4-neon",
-        provider = null,
-        paramStyle = ReasoningParamStyle.GEMINI_THINKING_LEVEL,
-        allowedEffortValues = setOf("low", "medium", "high", "xhigh"),
-        supportsXhigh = true,
-        supportsMinimal = false,
-        supportsNoneEffort = false,
-        maxChatOutputTokens = 16384,
-        maxBuildOutputTokens = 32768
-    )
-
-    private val gemini34StandardSpec = ModelCapabilitySpec(
-        canonicalIdPattern = "gemini-4|gemini-3.8-flash",
+    private val gemini25StandardSpec = ModelCapabilitySpec(
+        canonicalIdPattern = "gemini-2.5-pro|gemini-2.5-flash",
         provider = null,
         paramStyle = ReasoningParamStyle.GEMINI_THINKING_LEVEL,
         allowedEffortValues = setOf("low", "medium", "high"),
@@ -70,8 +58,32 @@ object ModelCapabilityRegistry {
         maxBuildOutputTokens = 32768
     )
 
+    private val gemini4CarbonSpec = ModelCapabilitySpec(
+        canonicalIdPattern = "gemini-4-carbon",
+        provider = null,
+        paramStyle = ReasoningParamStyle.GEMINI_THINKING_LEVEL,
+        allowedEffortValues = setOf("low", "medium", "high"),
+        supportsXhigh = false,
+        supportsMinimal = false,
+        supportsNoneEffort = false,
+        maxChatOutputTokens = 16384,
+        maxBuildOutputTokens = 32768
+    )
+
+    private val gemini4XhighSpec = ModelCapabilitySpec(
+        canonicalIdPattern = "gemini-4-neon",
+        provider = null,
+        paramStyle = ReasoningParamStyle.GEMINI_THINKING_LEVEL,
+        allowedEffortValues = setOf("low", "medium", "high", "xhigh"),
+        supportsXhigh = true,
+        supportsMinimal = false,
+        supportsNoneEffort = false,
+        maxChatOutputTokens = 16384,
+        maxBuildOutputTokens = 32768
+    )
+
     private val geminiFlashLiteSpec = ModelCapabilitySpec(
-        canonicalIdPattern = "gemini-3.5-flash-lite|gemini-3.6-flash",
+        canonicalIdPattern = "gemini-2.5-flash-lite",
         provider = null,
         paramStyle = ReasoningParamStyle.GEMINI_THINKING_LEVEL,
         allowedEffortValues = setOf("minimal", "low", "medium", "high"),
@@ -95,9 +107,9 @@ object ModelCapabilityRegistry {
         supportsJsonModeReasoningFormat = true
     )
 
-    private val groqQwen38Spec = ModelCapabilitySpec(
-        canonicalIdPattern = "qwen/qwen3.8-27b",
-        provider = HostingProvider.GROQ,
+    private val qwen3Spec = ModelCapabilitySpec(
+        canonicalIdPattern = "qwen-3-32b",
+        provider = HostingProvider.CEREBRAS,
         paramStyle = ReasoningParamStyle.GROQ_QWEN_EFFORT,
         allowedEffortValues = setOf("none", "default", "low", "medium", "high"),
         supportsXhigh = false,
@@ -105,39 +117,14 @@ object ModelCapabilityRegistry {
         supportsNoneEffort = true,
         maxChatOutputTokens = 8192,
         maxBuildOutputTokens = 16384,
-        supportsJsonModeReasoningFormat = true
-    )
-
-    private val groqMuseSparkSpec = ModelCapabilitySpec(
-        canonicalIdPattern = "meta-models/muse-spark-open",
-        provider = HostingProvider.GROQ,
-        paramStyle = ReasoningParamStyle.GROQ_SPARK_EFFORT,
-        allowedEffortValues = setOf("low", "medium", "high"),
-        supportsXhigh = false,
-        supportsMinimal = false,
-        supportsNoneEffort = false,
-        maxChatOutputTokens = 8192,
-        maxBuildOutputTokens = 16384,
-        supportsJsonModeReasoningFormat = true
+        supportsJsonModeReasoningFormat = false
     )
 
     private val openRouterReasoningObjSpec = ModelCapabilitySpec(
-        canonicalIdPattern = "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+        canonicalIdPattern = "deepseek/deepseek-r1:free",
         provider = HostingProvider.OPENROUTER_FREE,
         paramStyle = ReasoningParamStyle.OPENROUTER_REASONING_OBJECT,
         allowedEffortValues = emptySet(),
-        maxChatOutputTokens = 8192,
-        maxBuildOutputTokens = 16384
-    )
-
-    private val openRouterEffortSpec = ModelCapabilitySpec(
-        canonicalIdPattern = "meta/muse-ember-1.1:free|z-ai/glm-5.3:free|nvidia/nemotron-3-ultra-550b-a55b:free",
-        provider = HostingProvider.OPENROUTER_FREE,
-        paramStyle = ReasoningParamStyle.OPENAI_REASONING_EFFORT,
-        allowedEffortValues = setOf("low", "medium", "high"),
-        supportsXhigh = false,
-        supportsMinimal = false,
-        supportsNoneEffort = false,
         maxChatOutputTokens = 8192,
         maxBuildOutputTokens = 16384
     )
@@ -154,37 +141,33 @@ object ModelCapabilityRegistry {
     fun resolve(provider: HostingProvider, officialModelId: String): ModelCapabilitySpec {
         val cleanId = officialModelId.trim().lowercase().removePrefix("models/")
 
-        if (cleanId.contains("gemma-4")) {
-            return gemma4Spec
+        if (cleanId.contains("gemma-3")) {
+            return gemma3Spec
         }
-        if (cleanId == "gemini-4-hydrogen" || cleanId == "gemini-4-neon") {
+        if (cleanId == "gemini-2.5-pro" || cleanId == "gemini-2.5-flash") {
+            return gemini25StandardSpec
+        }
+        if (cleanId == "gemini-4-carbon") {
+            return gemini4CarbonSpec
+        }
+        if (cleanId == "gemini-4-neon") {
             return gemini4XhighSpec
         }
-        if (cleanId.startsWith("gemini-4") || cleanId == "gemini-3.8-flash") {
-            return gemini34StandardSpec
-        }
-        if (cleanId == "gemini-3.5-flash-lite") {
+        if (cleanId == "gemini-2.5-flash-lite") {
             return geminiFlashLiteSpec
-        }
-        if (cleanId == "gemini-3.6-flash") {
-            return gemini34StandardSpec.copy(canonicalIdPattern = "gemini-3.6-flash")
         }
         if (provider == HostingProvider.GROQ) {
             return when {
                 cleanId.startsWith("openai/gpt-oss-") -> groqGptOssSpec
-                cleanId.contains("qwen3.8") || cleanId.contains("qwen/qwen3.8") -> groqQwen38Spec
-                cleanId.contains("muse-spark-open") -> groqMuseSparkSpec
                 else -> standardNoThinkingSpec
             }
         }
+        if (provider == HostingProvider.CEREBRAS && cleanId.contains("qwen-3")) {
+            return qwen3Spec
+        }
         if (provider == HostingProvider.OPENROUTER_FREE) {
             return when {
-                cleanId == "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free" -> openRouterReasoningObjSpec
-                cleanId in setOf(
-                    "meta/muse-ember-1.1:free",
-                    "z-ai/glm-5.3:free",
-                    "nvidia/nemotron-3-ultra-550b-a55b:free"
-                ) -> openRouterEffortSpec
+                cleanId == "deepseek/deepseek-r1:free" -> openRouterReasoningObjSpec
                 else -> standardNoThinkingSpec
             }
         }

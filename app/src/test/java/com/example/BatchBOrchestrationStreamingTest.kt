@@ -124,7 +124,7 @@ class BatchBOrchestrationStreamingTest {
         )
         val gemEvents = geminiAdapter.streamChat(
             ProviderRequest(
-                model = registry.getModelById("firebase_gemma_4_31b_it")!!,
+                model = registry.getModelById("firebase_gemma_3_27b_it")!!,
                 prompt = "Analyze",
                 thinkingMode = ThinkingMode.HIGH,
                 powerStop = PowerStop.DEFAULT

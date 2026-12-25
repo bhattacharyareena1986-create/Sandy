@@ -22,6 +22,7 @@ object ArtifactExtractor {
         val htmlBlocks = mutableListOf<String>()
         val cssArtifacts = mutableListOf<GeneratedArtifactFile>()
         val jsArtifacts = mutableListOf<GeneratedArtifactFile>()
+        val jsxArtifacts = mutableListOf<GeneratedArtifactFile>()
         val usedCounts = mutableMapOf<String, Int>()
 
         FENCE_REGEX.findAll(markdown).forEachIndexed { index, match ->
@@ -55,14 +56,16 @@ object ArtifactExtractor {
             when (rawLang) {
                 "html", "htm" -> htmlBlocks.add(cleanContent)
                 "css" -> cssArtifacts.add(artifact)
-                "js", "javascript" -> jsArtifacts.add(artifact)
+                "js", "javascript", "mjs" -> jsArtifacts.add(artifact)
+                "jsx", "tsx", "react" -> jsxArtifacts.add(artifact)
             }
         }
 
         val previewHtml = buildPreviewHtml(
             html = htmlBlocks.firstOrNull(),
             cssArtifacts = cssArtifacts,
-            jsArtifacts = jsArtifacts
+            jsArtifacts = jsArtifacts,
+            jsxArtifacts = jsxArtifacts
         )
         return ExtractedOutput(artifacts = artifacts, previewHtml = previewHtml)
     }
@@ -112,41 +115,41 @@ object ArtifactExtractor {
         val reasons = mutableListOf<String>()
 
         for (patch in patches) {
+            val normSearch = patch.searchBlock.replace("\r\n", "\n").replace("\r", "\n")
+            val normReplace = patch.replaceBlock.replace("\r\n", "\n").replace("\r", "\n")
             val targetIdx = when {
                 patch.filePath != null -> {
                     val byExact = mutable.indexOfFirst { it.path.equals(patch.filePath, ignoreCase = true) }
                     if (byExact >= 0) byExact else mutable.indexOfFirst { it.path.endsWith("/${patch.filePath}", ignoreCase = true) }
                 }
-                else -> mutable.indexOfFirst { it.content.contains(patch.searchBlock) }
+                else -> mutable.indexOfFirst {
+                    it.content.replace("\r\n", "\n").replace("\r", "\n").contains(normSearch)
+                }
             }
             if (targetIdx < 0) {
-                // Fallback: locate any existing file containing the search snippet verbatim
-                val fallbackIdx = mutable.indexOfFirst { it.content.contains(patch.searchBlock) }
+                // Fallback: locate any existing file containing the normalized search snippet
+                val fallbackIdx = mutable.indexOfFirst {
+                    it.content.replace("\r\n", "\n").replace("\r", "\n").contains(normSearch)
+                }
                 if (fallbackIdx < 0) {
                     failed++
                     reasons.add("Target block not found${patch.filePath?.let { " in $it" }.orEmpty()}")
                     continue
                 }
                 val target = mutable[fallbackIdx]
-                mutable[fallbackIdx] = target.copy(content = target.content.replaceFirst(patch.searchBlock, patch.replaceBlock))
+                val normContent = target.content.replace("\r\n", "\n").replace("\r", "\n")
+                mutable[fallbackIdx] = target.copy(content = normContent.replaceFirst(normSearch, normReplace))
                 applied++
                 continue
             }
             val target = mutable[targetIdx]
-            if (target.content.contains(patch.searchBlock)) {
-                mutable[targetIdx] = target.copy(content = target.content.replaceFirst(patch.searchBlock, patch.replaceBlock))
+            val normContent = target.content.replace("\r\n", "\n").replace("\r", "\n")
+            if (normContent.contains(normSearch)) {
+                mutable[targetIdx] = target.copy(content = normContent.replaceFirst(normSearch, normReplace))
                 applied++
             } else {
-                // Try normalized line-ending match (\r\n -> \n)
-                val normContent = target.content.replace("\r\n", "\n")
-                val normSearch = patch.searchBlock.replace("\r\n", "\n")
-                if (normContent.contains(normSearch)) {
-                    mutable[targetIdx] = target.copy(content = normContent.replaceFirst(normSearch, patch.replaceBlock.replace("\r\n", "\n")))
-                    applied++
-                } else {
-                    failed++
-                    reasons.add("SEARCH snippet did not match ${target.path}")
-                }
+                failed++
+                reasons.add("SEARCH snippet did not match ${target.path}")
             }
         }
         return PatchApplyResult(
@@ -160,8 +163,14 @@ object ArtifactExtractor {
     fun rebuildPreviewHtmlFromFiles(files: List<GeneratedArtifactFile>): String? {
         val html = files.firstOrNull { it.language.lowercase() in setOf("html", "htm") }?.content
         val cssArtifacts = files.filter { it.language.lowercase() == "css" }
-        val jsArtifacts = files.filter { it.language.lowercase() in setOf("js", "javascript") }
-        return buildPreviewHtml(html = html, cssArtifacts = cssArtifacts, jsArtifacts = jsArtifacts)
+        val jsArtifacts = files.filter { it.language.lowercase() in setOf("js", "javascript", "mjs") }
+        val jsxArtifacts = files.filter { it.language.lowercase() in setOf("jsx", "tsx", "react") }
+        return buildPreviewHtml(
+            html = html,
+            cssArtifacts = cssArtifacts,
+            jsArtifacts = jsArtifacts,
+            jsxArtifacts = jsxArtifacts
+        )
     }
 
     internal fun buildPreviewHtml(
@@ -218,12 +227,94 @@ object ArtifactExtractor {
             ?: artifacts.firstOrNull { normalizeLocalRef(it.path).substringAfterLast('/') == baseName }
     }
 
+    private val ES_MODULE_REGEX = Regex("""(?m)^\s*(?:import\s+[\s\S]*?\s+from\s+["']|import\s*["']|export\s+(?:default|const|let|var|function|class|\{))""")
+    private val SCRIPT_TYPE_MODULE_REGEX = Regex("""\btype\s*=\s*["']module["']""", RegexOption.IGNORE_CASE)
+    private val SCRIPT_DEFER_REGEX = Regex("""\bdefer(?:\s*=\s*["']?defer["']?)?\b""", RegexOption.IGNORE_CASE)
+    private val SCRIPT_ASYNC_REGEX = Regex("""\basync(?:\s*=\s*["']?async["']?)?\b""", RegexOption.IGNORE_CASE)
+
+    private fun buildScriptOpenTag(
+        js: GeneratedArtifactFile,
+        originalTag: String? = null
+    ): String {
+        val isModule = (originalTag != null && SCRIPT_TYPE_MODULE_REGEX.containsMatchIn(originalTag)) ||
+            js.path.endsWith(".mjs", ignoreCase = true) ||
+            js.language.equals("mjs", ignoreCase = true) ||
+            ES_MODULE_REGEX.containsMatchIn(js.content)
+        val hasDefer = originalTag != null && SCRIPT_DEFER_REGEX.containsMatchIn(originalTag)
+        val hasAsync = originalTag != null && SCRIPT_ASYNC_REGEX.containsMatchIn(originalTag)
+        return buildString {
+            append("<script")
+            if (isModule) append(" type='module'")
+            if (hasDefer) append(" defer")
+            if (hasAsync) append(" async")
+            append(" data-file='${js.path}'>")
+        }
+    }
+
+    private fun buildReactPreviewHtml(
+        jsxArtifacts: List<GeneratedArtifactFile>,
+        cssArtifacts: List<GeneratedArtifactFile>
+    ): String {
+        val combinedCss = cssArtifacts.filter { it.content.isNotBlank() }
+            .joinToString("\n") { "<style data-file='${it.path}'>\n${it.content}\n</style>" }
+        val combinedJsx = jsxArtifacts.filter { it.content.isNotBlank() }.joinToString("\n\n") { artifact ->
+            artifact.content
+                .replace(Regex("""(?m)^\s*import\s+[\s\S]*?from\s+["']react(?:-dom(?:/client)?)?["'];?\s*$"""), "")
+                .replace(Regex("""(?m)^\s*export\s+default\s+"""), "window.__DefaultExport = ")
+        }
+        val mountHint = if (!combinedJsx.contains("createRoot") && !combinedJsx.contains("ReactDOM.render")) {
+            "\nif (typeof window.__DefaultExport === 'function') { ReactDOM.createRoot(document.getElementById('root')).render(React.createElement(window.__DefaultExport)); }"
+        } else {
+            ""
+        }
+        return """
+            <!DOCTYPE html>
+            <html>
+            <head>
+              <meta charset="utf-8"/>
+              <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover"/>
+              <title>React Live Preview</title>
+              $combinedCss
+              <style>
+                #__offline_fallback { display:none; font-family:system-ui,sans-serif; padding:20px; margin:16px; border-radius:12px; background:#fef3c7; color:#92400e; border:1px solid #f59e0b; }
+              </style>
+              <script src="https://unpkg.com/react@18/umd/react.development.js" crossorigin></script>
+              <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js" crossorigin></script>
+              <script src="https://unpkg.com/@babel/standalone/babel.min.js" crossorigin></script>
+            </head>
+            <body>
+              <div id="root"></div>
+              <div id="__offline_fallback">
+                <strong>Offline / CDN Unavailable:</strong> React/Babel preview requires network access to load runtime scripts. Connect to the internet and tap Reload Preview.
+              </div>
+              <script>
+                if (!window.React || !window.ReactDOM || !window.Babel) {
+                  var fb = document.getElementById('__offline_fallback');
+                  if (fb) fb.style.display = 'block';
+                }
+              </script>
+              <script type="text/babel" data-presets="react,typescript">
+                const { useState, useEffect, useMemo, useRef, useCallback, useReducer, useContext, createContext } = React || {};
+                $combinedJsx
+                $mountHint
+              </script>
+            </body>
+            </html>
+        """.trimIndent()
+    }
+
     private fun buildPreviewHtml(
         html: String?,
         cssArtifacts: List<GeneratedArtifactFile>,
-        jsArtifacts: List<GeneratedArtifactFile>
+        jsArtifacts: List<GeneratedArtifactFile>,
+        jsxArtifacts: List<GeneratedArtifactFile> = emptyList()
     ): String? {
-        if (html == null) return null
+        if (html == null) {
+            if (jsxArtifacts.any { it.content.isNotBlank() }) {
+                return buildReactPreviewHtml(jsxArtifacts = jsxArtifacts, cssArtifacts = cssArtifacts)
+            }
+            return null
+        }
         val nonBlankCss = cssArtifacts.filter { it.content.isNotBlank() }
         val nonBlankJs = jsArtifacts.filter { it.content.isNotBlank() }
         val hasFullDoc = "<html" in html.lowercase() || "<!doctype" in html.lowercase()
@@ -239,7 +330,7 @@ object ArtifactExtractor {
                 appendLine("</head><body>")
                 appendLine(html)
                 nonBlankJs.forEach { js ->
-                    appendLine("<script data-file='${js.path}'>\n${js.content}\n</script>")
+                    appendLine("${buildScriptOpenTag(js)}\n${js.content}\n</script>")
                 }
                 appendLine("</body></html>")
             }
@@ -264,7 +355,7 @@ object ArtifactExtractor {
             val matched = findMatchingArtifact(src, nonBlankJs)
             if (matched != null) {
                 inlinedPaths.add(matched.path)
-                "<script data-file='${matched.path}'>\n${matched.content}\n</script>"
+                "${buildScriptOpenTag(matched, match.value)}\n${matched.content}\n</script>"
             } else {
                 match.value
             }
@@ -300,7 +391,7 @@ object ArtifactExtractor {
 
         if (extraJs.isNotEmpty()) {
             val jsTags = extraJs.joinToString("\n") { js ->
-                "<script data-file='${js.path}'>\n${js.content}\n</script>"
+                "${buildScriptOpenTag(js)}\n${js.content}\n</script>"
             }
             val bodyCloseMatch = BODY_CLOSE_REGEX.find(doc)
             val htmlCloseMatch = HTML_CLOSE_REGEX.find(doc)

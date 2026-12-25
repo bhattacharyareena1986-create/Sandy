@@ -52,12 +52,13 @@ import com.example.ui.theme.JetBrainsMonoFontFamily
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun FirebaseAuthDiagnosticCard(
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    refreshTrigger: Any? = Unit
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     var refreshNonce by remember { mutableIntStateOf(0) }
-    val diagnostics: FirebaseAuthDiagnostics = remember(context, refreshNonce) {
+    val diagnostics: FirebaseAuthDiagnostics = remember(context, refreshNonce, refreshTrigger) {
         FirebaseAuthPreflight.getDiagnostics(context)
     }
 
@@ -131,7 +132,7 @@ fun FirebaseAuthDiagnosticCard(
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 DiagnosticStatusBadge(
-                    label = if (diagnostics.isFirebaseAppInitialized) "Firebase: Connected" else "Firebase: Missing google-services.json",
+                    label = diagnostics.firebaseStatusBadge,
                     ok = diagnostics.isFirebaseAppInitialized,
                     testTag = "firebase_diag_config_badge"
                 )
@@ -152,6 +153,19 @@ fun FirebaseAuthDiagnosticCard(
                     text = "Client ID source: ${diagnostics.resolvedWebClientIdSource}",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            if (diagnostics.resourceProbeSummary.isNotBlank()) {
+                Text(
+                    text = "APK resources: ${diagnostics.resourceProbeSummary}",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontFamily = JetBrainsMonoFontFamily,
+                    color = if (diagnostics.missingResources.isEmpty()) {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    } else {
+                        MaterialTheme.colorScheme.error
+                    },
+                    modifier = Modifier.testTag("firebase_diag_resources_summary")
                 )
             }
 

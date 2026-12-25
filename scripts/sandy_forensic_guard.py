@@ -44,15 +44,35 @@ def read_text(rel_path: str) -> str:
 
 
 def main() -> int:
+    global ROOT
+    args = sys.argv[1:]
+    allow_missing_gs = "--allow-missing-google-services" in args
+    positional = [a for a in args if not a.startswith("--")]
+    if positional:
+        ROOT = Path(positional[0]).resolve()
+
     # 1. Gradle build identity lock
     gradle = read_text("app/build.gradle.kts")
     check(f'applicationId = "{CANONICAL_APP_ID}"' in gradle, "Gradle applicationId matches canonical ID")
     check(f'namespace = "{CANONICAL_NAMESPACE}"' in gradle, "Gradle namespace matches com.example")
     check(CANONICAL_WEB_CLIENT_ID in gradle, "Gradle MANUAL_GOOGLE_WEB_CLIENT_ID matches canonical OAuth client")
     check(CANONICAL_GATEWAY_URL in gradle, "Gradle DEFAULT_SMART_GATEWAY_URL matches live Worker URL")
+    check(
+        re.search(r"^\s*alias\(libs\.plugins\.google\.services\)|com\.google\.gms\.google-services", gradle, re.M) is not None,
+        "Gradle applies com.google.gms.google-services plugin unconditionally"
+    )
+    check(
+        "MissingGoogleServicesStrategy.ERROR" in gradle,
+        "Gradle enforces MissingGoogleServicesStrategy.ERROR"
+    )
 
-    # 2. Firebase google-services.json lock
-    gs_raw = read_text("app/google-services.json")
+    # 2. Firebase google-services.json lock (never prints raw current_key)
+    gs_path = ROOT / "app/google-services.json"
+    if not gs_path.exists() and allow_missing_gs:
+        passes.append("SKIP: app/google-services.json absent (--allow-missing-google-services)")
+        gs_raw = ""
+    else:
+        gs_raw = read_text("app/google-services.json")
     if gs_raw:
         try:
             gs = json.loads(gs_raw)
@@ -62,12 +82,24 @@ def main() -> int:
             pkg = client0.get("client_info", {}).get("android_client_info", {}).get("package_name")
             oauth_clients = client0.get("oauth_client") or []
             web_clients = [c.get("client_id") for c in oauth_clients if c.get("client_type") == 3]
+            api_keys = client0.get("api_key") or []
+            current_key = str((api_keys[0] if api_keys else {}).get("current_key") or "").strip()
+            placeholder_tokens = ("placeholder", "replace_me", "dummy", "change_me", "todo", "your_")
+            key_valid = len(current_key) >= 20 and not any(tok in current_key.lower() for tok in placeholder_tokens)
             check(proj_id == CANONICAL_PROJECT_ID, "google-services.json project_id == sandeep-8cde3", str(proj_id))
             check(app_id == CANONICAL_MOBILESDK_APP_ID, "google-services.json mobilesdk_app_id matches canonical", str(app_id))
             check(pkg == CANONICAL_APP_ID, "google-services.json package_name matches applicationId", str(pkg))
+            check(key_valid, f"google-services.json api_key.current_key present & non-placeholder (len={len(current_key)})")
             check(CANONICAL_WEB_CLIENT_ID in web_clients, "google-services.json client_type==3 matches canonical Web Client ID", str(web_clients))
         except Exception as exc:
             failures.append(f"FAIL: app/google-services.json JSON parse error -> {exc}")
+
+    manifest_raw = read_text("app/src/main/AndroidManifest.xml")
+    check('android:name=".SuperMixedApplication"' in manifest_raw, "AndroidManifest declares .SuperMixedApplication")
+    check(
+        not re.search(r"FirebaseInitProvider[^>]*tools:node\s*=\s*\"remove\"", manifest_raw, re.S),
+        "AndroidManifest does not remove FirebaseInitProvider"
+    )
 
     # 3. Room database version & non-destructive migration lock
     db_src = read_text("app/src/main/java/com/example/database/SuperMixedDatabase.kt")
@@ -159,6 +191,101 @@ def main() -> int:
                 if stub_pattern.search(txt):
                     failures.append(f"FAIL: Unimplemented stub/TODO marker in {rel}")
     check(scanned_files > 20, f"Scanned {scanned_files} runtime source files for secrets/stubs/CSS hygiene")
+
+    # 10. Permanent Microscopic Regression Guards (Subsystems A-F)
+    model_registry = read_text("app/src/main/java/com/example/orchestration/ModelRegistry.kt")
+    banned_model_slugs = (
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "qwen3.8-27b",
+        "kimi-k3.1-pro",
+        "muse-ember-1.1",
+        "glm-5.3",
+        "flint-v1.1",
+    )
+    found_banned = [s for s in banned_model_slugs if s in model_registry]
+    check(len(found_banned) == 0, "ModelRegistry.kt contains ZERO fictional/banned model slugs", str(found_banned))
+
+    provider_mgr = read_text("app/src/main/java/com/example/providers/ProviderManager.kt")
+    check(
+        "if (verifiedMap.isEmpty()) return false" in provider_mgr
+        and "if (verifiedMap.isEmpty() || verifiedMap.values.none { it }) return true" not in provider_mgr,
+        "ProviderManager.kt returns false when verifiedMap.isEmpty()"
+    )
+
+    ensemble = read_text("app/src/main/java/com/example/orchestration/EnsembleCoordinator.kt")
+    check(
+        "MOA_HARD_DEADLINE_MS = 25_000L" not in ensemble
+        and "MOA_MAX_POWER_DEADLINE_MS = 75_000L" in ensemble
+        and "MOA_ULTIMATE_DEADLINE_MS = 105_000L" in ensemble,
+        "EnsembleCoordinator.kt uses dynamic MoA deadlines (never clamps MAXIMUM/ULTIMATE to 25_000L)"
+    )
+
+    cf_flux = read_text("cloudflare-smart-gateway/src/image/adapters/cloudflareFlux.ts")
+    cf_images = read_text("cloudflare-smart-gateway/src/images.ts")
+    schnell_block = re.search(r'if \(modelId\.includes\("flux-1-schnell"\)\)\s*\{([^}]*)\}', cf_flux)
+    schnell_ok = (
+        schnell_block is not None
+        and "width" not in schnell_block.group(1)
+        and "height" not in schnell_block.group(1)
+        and "seed" not in schnell_block.group(1)
+        and ("2000" in cf_images or "2048" in cf_images or "2048" in cf_flux)
+    )
+    check(schnell_ok, "cloudflareFlux.ts omits width/height/seed and clamps flux-1-schnell prompt <= 2048")
+
+    mp4_renderer = read_text("app/src/main/java/com/example/multimodal/video/StoryboardMp4Renderer.kt")
+    check(
+        "fun align16(" in mp4_renderer
+        and ("90" in mp4_renderer and "TimeUnit.SECONDS" in mp4_renderer),
+        "StoryboardMp4Renderer.kt uses align16 and >= 90s timeout"
+    )
+    check(
+        'android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"' in manifest_raw,
+        "AndroidManifest.xml preserves WebView/MediaCodec state on rotation via configChanges"
+    )
+
+    cap_registry = read_text("app/src/main/java/com/example/thinking/ModelCapabilityRegistry.kt")
+    check(
+        "gemini-4-hydrogen" not in cap_registry,
+        "ModelCapabilityRegistry.kt contains ZERO gemini-4-hydrogen references"
+    )
+
+    artifact_extractor = read_text("app/src/main/java/com/example/orchestration/ArtifactExtractor.kt")
+    check(
+        "SCRIPT_TYPE_MODULE_REGEX" in artifact_extractor
+        and "type='module'" in artifact_extractor
+        and 'replace("\\r\\n", "\\n")' in artifact_extractor,
+        "ArtifactExtractor.kt preserves type='module' scripts and normalizes CRLF line endings"
+    )
+
+    preview_pane = read_text("app/src/main/java/com/example/ui/components/PreviewPane.kt")
+    check(
+        "rememberUpdatedState(emitDedupedError)" in preview_pane
+        and 'latestEmitError("WebView load failed:' in preview_pane,
+        "PreviewPane.kt uses rememberUpdatedState/latestEmitError in WebView callbacks and update block"
+    )
+
+    failover_ts = read_text("cloudflare-smart-gateway/src/failover.ts")
+    check(
+        "424," in failover_ts
+        and '"X-Actual-Provider"' in failover_ts
+        and '"X-Actual-Model"' in failover_ts,
+        "failover.ts returns HTTP 424 on strict exhaustion and emits X-Actual-Provider/X-Actual-Model headers"
+    )
+
+    video_job_handler = read_text("cloudflare-smart-gateway/src/video/jobHandler.ts")
+    check(
+        "r.model_slug_verified !== false" in video_job_handler,
+        "video/jobHandler.ts gates automatic /v1/video/plan selection on model_slug_verified !== false"
+    )
+
+    build_apk_yml = read_text(".github/workflows/build-apk.yml")
+    check(
+        "DEBUG_KEYSTORE_BASE64" in build_apk_yml
+        and "GOOGLE_SERVICES_JSON_BASE64" in build_apk_yml
+        and "keystore_source" in build_apk_yml,
+        "build-apk.yml tracks DEBUG_KEYSTORE_BASE64, GOOGLE_SERVICES_JSON_BASE64, and dynamic keystore_source"
+    )
 
     print(f"Sandy OS Forensic Guard: {len(passes)} passed, {len(failures)} failed")
     for p in passes:

@@ -39,7 +39,8 @@ export type ImageRoutingMode =
   | "recraft_v4_1"
   | "meta_muse_image_2"
   | "kling_image_4"
-  | "parallel_compare";
+  | "parallel_compare"
+  | "super_mix_parallel";
 
 export type ImageProviderId =
   | "cloudflare_flux"

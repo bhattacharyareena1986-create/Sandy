@@ -118,11 +118,11 @@ class CrashGuardAndLiveNetTest {
     // --- RequestParameterSanitizer tests ---
 
     @Test
-    fun sanitizer_gemma4OnlyEmitsHighOrMinimal() {
+    fun sanitizer_gemma3OnlyEmitsHighOrMinimal() {
         listOf("low", "medium", "high", "xhigh", "max").forEach { effort ->
             val sanitized = RequestParameterSanitizer.sanitize(
                 provider = HostingProvider.FIREBASE_AI_LOGIC,
-                officialModelId = "gemma-4-31b-it",
+                officialModelId = "gemma-3-27b-it",
                 requestedEffort = effort
             )
             assertEquals("high", sanitized.thinkingLevel)
@@ -130,7 +130,7 @@ class CrashGuardAndLiveNetTest {
         listOf("", "off", "minimal", "none").forEach { effort ->
             val sanitized = RequestParameterSanitizer.sanitize(
                 provider = HostingProvider.FIREBASE_AI_LOGIC,
-                officialModelId = "gemma-4-31b-it",
+                officialModelId = "gemma-3-27b-it",
                 requestedEffort = effort
             )
             assertEquals("minimal", sanitized.thinkingLevel)
@@ -167,8 +167,8 @@ class CrashGuardAndLiveNetTest {
     }
 
     @Test
-    fun sanitizer_gemini4And38NeverEmitMinimalOrNone() {
-        listOf("gemini-4-argon", "gemini-3.8-flash", "gemini-4-hydrogen").forEach { modelId ->
+    fun sanitizer_gemini25ProAndFlashNeverEmitMinimalOrNone() {
+        listOf("gemini-2.5-pro", "gemini-2.5-flash").forEach { modelId ->
             val minimal = RequestParameterSanitizer.sanitize(
                 provider = HostingProvider.FIREBASE_AI_LOGIC,
                 officialModelId = modelId,
@@ -183,12 +183,12 @@ class CrashGuardAndLiveNetTest {
             )
             assertEquals("low", none.thinkingLevel)
         }
-        val hydrogenXhigh = RequestParameterSanitizer.sanitize(
+        val proClampedHigh = RequestParameterSanitizer.sanitize(
             provider = HostingProvider.FIREBASE_AI_LOGIC,
-            officialModelId = "gemini-4-hydrogen",
+            officialModelId = "gemini-2.5-pro",
             requestedEffort = "xhigh"
         )
-        assertEquals("xhigh", hydrogenXhigh.thinkingLevel)
+        assertEquals("high", proClampedHigh.thinkingLevel)
     }
 
     // --- LiveNetEngine tests ---

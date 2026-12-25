@@ -14,6 +14,7 @@ import com.example.orchestration.QuotaManager
 import com.example.providers.OpenAiCompatibleAdapter
 import com.example.providers.ProviderManager
 import com.example.thinking.NativeThinkingAdapter
+import com.example.thinking.RequestParameterSanitizer
 import com.google.firebase.ai.type.ThinkingLevel
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.MockResponse
@@ -46,25 +47,25 @@ class ModelVerificationAuditTest {
     }
 
     @Test
-    fun `model registry contains exact 23 zero-cost models and zero github models`() {
+    fun `model registry contains exact 20 zero-cost models and zero github models`() {
         val registry = ModelRegistry()
         val all = registry.getAllModels()
-        assertEquals(23, all.size)
+        assertEquals(20, all.size)
         assertTrue(all.all { it.isStrictlyZeroCost })
         assertFalse(all.any { it.hostingProvider == HostingProvider.GITHUB_MODELS })
 
         val firebaseModels = registry.getModelsByProvider(HostingProvider.FIREBASE_AI_LOGIC)
-        assertEquals(5, firebaseModels.size)
+        assertEquals(4, firebaseModels.size)
         assertTrue(firebaseModels.all { it.apiEndpoint == "firebase-ai-logic://app-check-sdk" })
     }
 
     @Test
     fun `free tier guard enforces strict zero cost and blocks commercial or non-free slugs`() {
         val registry = ModelRegistry()
-        val openRouterFree = registry.getModelById("openrouter_glm_5_3_free")!!
+        val openRouterFree = registry.getModelById("openrouter_deepseek_r1_free")!!
         assertTrue(FreeTierGuard.validate(openRouterFree, isProviderConfigured = true) is GuardDecision.Allowed)
 
-        val nonFreeSlug = openRouterFree.copy(officialModelId = "z-ai/glm-5.3")
+        val nonFreeSlug = openRouterFree.copy(officialModelId = "deepseek/deepseek-r1")
         assertTrue(FreeTierGuard.validate(nonFreeSlug, isProviderConfigured = true) is GuardDecision.Rejected)
 
         val paidModel = openRouterFree.copy(inputPricePer1M = 0.50)
@@ -75,19 +76,18 @@ class ModelVerificationAuditTest {
     }
 
     @Test
-    fun `parameter sanitization enforces gemma 4 high-minimal and groq gpt-oss qwen3_8 rules`() {
+    fun `parameter sanitization enforces gemma 3 high-minimal and groq gpt-oss cerebras qwen3 rules`() {
         val registry = ModelRegistry()
-        val gemma = registry.getModelById("firebase_gemma_4_31b_it")!!
+        val gemma = registry.getModelById("firebase_gemma_3_27b_it")!!
         val gemmaHigh = NativeThinkingAdapter.resolveForModel(gemma, ThinkingMode.SUPER_EXTREME, PowerStop.MAXIMUM_POWER)
         assertEquals(ThinkingLevel.HIGH, gemmaHigh.firebaseThinkingLevel)
         assertNull(gemmaHigh.openAiReasoningEffort)
         val gemmaOff = NativeThinkingAdapter.resolveForModel(gemma, ThinkingMode.NORMAL, PowerStop.DEFAULT)
         assertEquals(ThinkingLevel.MINIMAL, gemmaOff.firebaseThinkingLevel)
 
-        val groqQwen = registry.getModelById("groq_qwen3_8_27b")!!
-        assertTrue(groqQwen.reasoningEffortParamSupported)
-        val qwenCfg = NativeThinkingAdapter.resolveForModel(groqQwen, ThinkingMode.SUPER_EXTREME, PowerStop.MAXIMUM_POWER)
-        assertEquals("high", qwenCfg.openAiReasoningEffort)
+        val cerebrasQwen = registry.getModelById("cerebras_qwen_3_32b")!!
+        val qwenCfg = RequestParameterSanitizer.sanitize(cerebrasQwen.hostingProvider, cerebrasQwen.officialModelId, "xhigh")
+        assertEquals("high", qwenCfg.reasoningEffort)
         assertFalse(qwenCfg.groqReasoningFormat == "raw")
 
         val groqOss = registry.getModelById("groq_openai_gpt_oss_120b")!!
@@ -126,8 +126,8 @@ class ModelVerificationAuditTest {
                 .setHeader("Content-Type", "application/json")
                 .setBody("""{"model":"some/other-spoofed-model","choices":[{"message":{"content":"OK"}}]}""")
         )
-        val glm = registry.getModelById("openrouter_glm_5_3_free")!!
-        val mismatchEntry = runner.verifySingleModel(glm)
+        val r1 = registry.getModelById("openrouter_deepseek_r1_free")!!
+        val mismatchEntry = runner.verifySingleModel(r1)
         assertTrue("Expected responseReceived=true, got: $mismatchEntry", mismatchEntry.responseReceived)
         assertEquals("200", mismatchEntry.httpStatus)
         assertEquals("some/other-spoofed-model", mismatchEntry.actualModelReturned)
@@ -141,7 +141,7 @@ class ModelVerificationAuditTest {
                 .setHeader("Content-Type", "application/json")
                 .setBody("""{"choices":[{"message":{"content":"OK"}}]}""")
         )
-        val omittedEntry = runner.verifySingleModel(glm)
+        val omittedEntry = runner.verifySingleModel(r1)
         assertTrue("Expected responseReceived=true, got: $omittedEntry", omittedEntry.responseReceived)
         assertNull(omittedEntry.actualModelReturned)
         assertFalse(omittedEntry.modelMismatchDetected)
@@ -151,9 +151,9 @@ class ModelVerificationAuditTest {
             MockResponse()
                 .setResponseCode(200)
                 .setHeader("Content-Type", "application/json")
-                .setBody("""{"model":"z-ai/glm-5.3:free","choices":[{"message":{"content":""}}]}""")
+                .setBody("""{"model":"deepseek/deepseek-r1:free","choices":[{"message":{"content":""}}]}""")
         )
-        val emptyEntry = runner.verifySingleModel(glm)
+        val emptyEntry = runner.verifySingleModel(r1)
         assertFalse(emptyEntry.responseReceived)
         assertEquals(ModelVerificationSummary.STATUS_EMPTY_OUTPUT, emptyEntry.httpStatus)
 
@@ -162,9 +162,9 @@ class ModelVerificationAuditTest {
             MockResponse()
                 .setResponseCode(200)
                 .setHeader("Content-Type", "application/json")
-                .setBody("""{"model":"z-ai/glm-5.3:free","choices":[{"message":{"content":"","reasoning_content":"Thinking deeply..."}}]}""")
+                .setBody("""{"model":"deepseek/deepseek-r1:free","choices":[{"message":{"content":"","reasoning_content":"Thinking deeply..."}}]}""")
         )
-        val truncatedEntry = runner.verifySingleModel(glm)
+        val truncatedEntry = runner.verifySingleModel(r1)
         assertFalse(truncatedEntry.responseReceived)
         assertEquals(ModelVerificationSummary.STATUS_REASONING_TRUNCATED, truncatedEntry.httpStatus)
         assertEquals(ModelVerificationSummary.STATUS_REASONING_TRUNCATED, ModelVerificationSummary.diagnosticLabelFor(truncatedEntry))
@@ -213,14 +213,14 @@ class ModelVerificationAuditTest {
         )
         assertFalse(
             ModelVerificationRunner.detectModelMismatch(
-                requestedModelId = "gemini-4-hydrogen",
-                actualModelReturned = "models/gemini-4-hydrogen",
+                requestedModelId = "gemini-2.5-pro",
+                actualModelReturned = "models/gemini-2.5-pro",
                 hostingProvider = HostingProvider.FIREBASE_AI_LOGIC
             )
         )
         assertTrue(
             ModelVerificationRunner.detectModelMismatch(
-                requestedModelId = "z-ai/glm-5.3:free",
+                requestedModelId = "deepseek/deepseek-r1:free",
                 actualModelReturned = "openai/gpt-oss-20b",
                 hostingProvider = HostingProvider.OPENROUTER_FREE
             )

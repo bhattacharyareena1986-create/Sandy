@@ -4,8 +4,10 @@ import android.content.Context
 import android.util.Base64
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.models.PowerStop
@@ -552,18 +554,27 @@ class FullStackMultiProviderAndMediaAuditTest {
                 ImageStudioScreen(mediaJobDao = fakeDao)
             }
         }
-
-        ImageProviderRouter.SELECTABLE_OPTIONS.forEach { opt ->
-            composeRule.onNodeWithTag("image_model_${opt.tagSuffix}").assertExists()
-        }
-
-        composeRule.onNodeWithTag("image_model_flux_2_klein_9b").performClick()
         composeRule.waitForIdle()
-        assertEquals(ImageProviderRouter.CF_FLUX_KLEIN_9B, prefs.getString("last_selected_model_id", null))
 
-        composeRule.onNodeWithTag("image_model_compare_4x").performClick()
+        // Image Settings sheet is accessed via slim top header tune icon with zero (Key Off) clutter
+        composeRule.onNodeWithTag("image_settings_button").assertIsDisplayed().performClick()
         composeRule.waitForIdle()
-        assertEquals(ImageProviderRouter.LUMINA_MODEL_PARALLEL_COMPARE, prefs.getString("last_selected_model_id", null))
+        composeRule.onNodeWithTag("image_settings_sheet").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("image_aspect_auto").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("image_res_2k").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("image_fmt_webp").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("image_visual_mode_critical_visual").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("image_tier_auto").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("image_engine_auto_fusion").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("image_batch_2").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("image_exact_text_input").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("image_transparent_switch").performScrollTo().assertIsDisplayed()
+        assertEquals(0, composeRule.onAllNodesWithText("(Key Off)", substring = true).fetchSemanticsNodes().size)
+
+        // Default parallel fusion pool remains wired in ImageProviderRouter
+        assertTrue(ImageProviderRouter.DEFAULT_PARALLEL_MODELS.contains(ImageProviderRouter.CF_FLUX_SCHNELL))
+        assertTrue(ImageProviderRouter.DEFAULT_PARALLEL_MODELS.size >= 2)
     }
 
     // -----------------------------------------------------------------------

@@ -19,6 +19,8 @@ import com.example.multimodal.image.CarbonImageRoutingMode
 import com.example.multimodal.image.CarbonImageVersion
 import com.example.multimodal.image.CarbonSubjectSheet
 import com.example.multimodal.image.LuminaApexXEngine
+import com.example.multimodal.image.LuminaCandidateStore
+import com.example.multimodal.image.SuperMixRenderCandidate
 import com.example.multimodal.image.VisualThinkingMode
 import com.example.fusion.CarbonOmniVaultStore
 import com.example.fusion.CarbonThinkingTier
@@ -67,6 +69,8 @@ data class CarbonImageUiState(
     val latestThinkingTrace: CarbonThinkingTrace? = null,
     val latestWarnings: List<String> = emptyList(),
     val latestQaByJobId: Map<String, CarbonImageQaReport> = emptyMap(),
+    val candidatesByJobId: Map<String, List<SuperMixRenderCandidate>> = emptyMap(),
+    val fusedSummaryByJobId: Map<String, String> = emptyMap(),
     val activeProjectId: String? = null,
     val pendingPaidApproval: PendingImagePaidApproval? = null,
     val statusBanner: String? = null,
@@ -103,12 +107,81 @@ class CarbonImageController(
     val projects: StateFlow<List<CarbonImageProject>> = repository.projectStore.projects
     val subjects: StateFlow<List<CarbonSubjectSheet>> = repository.projectStore.subjects
 
+    init {
+        refreshStoredCandidates()
+    }
+
+    fun refreshStoredCandidates() {
+        scope.launch(Dispatchers.IO) {
+            val loaded = LuminaCandidateStore.loadAll(context)
+            if (loaded.isNotEmpty()) {
+                val candMap = loaded.mapValues { it.value.candidates }
+                val sumMap = loaded.mapValues { it.value.summary }
+                withContext(Dispatchers.Main) {
+                    _uiState.update { st ->
+                        st.copy(
+                            candidatesByJobId = candMap + st.candidatesByJobId,
+                            fusedSummaryByJobId = sumMap + st.fusedSummaryByJobId
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun promoteCandidate(jobId: String, candidate: SuperMixRenderCandidate) {
+        val currentList = _uiState.value.candidatesByJobId[jobId].orEmpty()
+        val updatedList = currentList.map { it.copy(isWinner = it.localFilePath == candidate.localFilePath) }
+        val summary = _uiState.value.fusedSummaryByJobId[jobId].orEmpty()
+        _uiState.update { st ->
+            st.copy(
+                candidatesByJobId = st.candidatesByJobId + (jobId to updatedList),
+                statusBanner = "Switched to ${candidate.backendLabel} (score ${candidate.qualityScore})"
+            )
+        }
+        scope.launch(Dispatchers.IO) {
+            LuminaCandidateStore.save(context, jobId, summary, updatedList)
+            val fusedSuffix = if (updatedList.size > 1) " • ${updatedList.size} fused" else ""
+            mediaJobDao.markCompleted(
+                id = jobId,
+                outputPath = candidate.localFilePath,
+                thumbnailPath = candidate.localFilePath,
+                modelUsed = "${candidate.backendLabel} (${candidate.tierLabel})$fusedSuffix",
+                message = "Promoted from parallel comparison (score ${candidate.qualityScore}, ${candidate.latencyMs}ms)"
+            )
+        }
+    }
+
     fun refreshProviders() {
         scope.launch {
             repository.fetchProviders().onSuccess { snap ->
-                _uiState.update { it.copy(providersSnapshot = snap) }
+                _uiState.update { st ->
+                    val currentRouting = st.routingMode
+                    val configuredSet = snap.providers.filter { it.configured }.map { it.provider }.toSet()
+                    val coercedRouting = if (currentRouting.isPaidTier && !isRoutingConfigured(currentRouting, configuredSet)) {
+                        prefs.edit().putString("routing_mode", CarbonImageRoutingMode.AUTO.wireName).apply()
+                        CarbonImageRoutingMode.AUTO
+                    } else {
+                        currentRouting
+                    }
+                    st.copy(providersSnapshot = snap, routingMode = coercedRouting)
+                }
             }
         }
+    }
+
+    private fun isRoutingConfigured(mode: CarbonImageRoutingMode, configuredProviders: Set<String>): Boolean {
+        val key = when (mode) {
+            CarbonImageRoutingMode.GPT_IMAGE_2_6 -> "openai_gpt_image"
+            CarbonImageRoutingMode.NANO_BANANA_3 -> "nano_banana_3"
+            CarbonImageRoutingMode.IDEOGRAM_4_6 -> "ideogram_4_6"
+            CarbonImageRoutingMode.FLUX_3_1 -> "flux_bfl"
+            CarbonImageRoutingMode.RECRAFT_V4_1 -> "recraft"
+            CarbonImageRoutingMode.META_MUSE_IMAGE_2 -> "meta_muse_image"
+            CarbonImageRoutingMode.KLING_IMAGE_4 -> "kling_image"
+            else -> return true
+        }
+        return key in configuredProviders
     }
 
     fun selectVisualThinkingMode(mode: VisualThinkingMode) {
@@ -232,6 +305,23 @@ class CarbonImageController(
         _uiState.update { it.copy(statusBanner = null, errorBanner = null) }
     }
 
+    fun resetDraftSession() {
+        _uiState.update {
+            it.copy(
+                exactText = "",
+                references = emptyList(),
+                activeProjectId = null,
+                pendingPaidApproval = null,
+                latestBlueprint = null,
+                latestThinkingTrace = null,
+                latestWarnings = emptyList(),
+                statusBanner = null,
+                errorBanner = null,
+                isPlanning = false
+            )
+        }
+    }
+
     fun submitCarbonGenerate(
         prompt: String,
         aspectRatio: String,
@@ -241,13 +331,25 @@ class CarbonImageController(
         val clean = prompt.trim()
         if (clean.isEmpty()) return
 
+        val stSnapshot = _uiState.value
+        val autoTier = CarbonThinkingTier.resolveAutoTier(
+            prompt = clean,
+            hasReferences = stSnapshot.references.isNotEmpty(),
+            exactText = stSnapshot.exactText.ifBlank { null }
+        )
+        val autoVisualMode = autoTier.toLegacyVisualMode()
+        _uiState.update {
+            it.copy(
+                carbonThinkingTier = autoTier,
+                visualThinkingMode = autoVisualMode
+            )
+        }
         val st = _uiState.value
         scope.launch {
-            _uiState.update { it.copy(isPlanning = true, errorBanner = null, statusBanner = "Visual Thinking Director planning...") }
+            _uiState.update { it.copy(isPlanning = true, errorBanner = null, statusBanner = "Dual-Depth Visual Fusion (L1–L2 || ${autoTier.shortBadge})...") }
 
-            val planRes = repository.planImage(
+            val dualPlan = repository.planImageParallelFusion(
                 prompt = clean,
-                thinkingMode = st.visualThinkingMode,
                 routingMode = st.routingMode,
                 aspectRatio = aspectRatio,
                 resolution = st.resolutionTier,
@@ -255,26 +357,12 @@ class CarbonImageController(
                 background = if (st.transparentBg) "transparent" else "opaque",
                 numberOfImages = st.numberOfImages,
                 exactText = st.exactText.ifBlank { null },
-                references = st.references,
-                thinkingTier = st.carbonThinkingTier
+                references = st.references
             )
 
-            if (planRes.isFailure) {
-                // Gateway offline/unconfigured -> seamlessly fall back to local LUMINA APEX-X WorkManager pipeline
-                val localTrace = CarbonThinkingTrace.buildLocalDeterministic(
-                    tier = st.carbonThinkingTier,
-                    domain = "image",
-                    promptSummary = clean,
-                    hasReferences = st.references.isNotEmpty()
-                )
-                _uiState.update { it.copy(isPlanning = false, latestThinkingTrace = localTrace, statusBanner = null) }
-                onFallbackLocalWorker(clean, st.references.firstOrNull()?.localPath)
-                return@launch
-            }
-
-            val plan = planRes.getOrThrow()
+            val plan = dualPlan.mergedPlan
             val resolvedTrace = plan.blueprint.thinkingTrace ?: CarbonThinkingTrace.buildLocalDeterministic(
-                tier = st.carbonThinkingTier,
+                tier = autoTier,
                 domain = "image",
                 promptSummary = clean,
                 hasReferences = st.references.isNotEmpty()
@@ -283,8 +371,21 @@ class CarbonImageController(
                 it.copy(
                     latestBlueprint = plan.blueprint,
                     latestThinkingTrace = resolvedTrace,
-                    latestWarnings = plan.requirementWarnings
+                    latestWarnings = plan.requirementWarnings,
+                    statusBanner = dualPlan.fusedBrainLabel
                 )
+            }
+
+            // If gateway deep branch fell back AND user has no gateway token / wants local fallback worker,
+            // seamlessly fall back to local LUMINA APEX-X WorkManager pipeline which has direct/Pollinations tiers.
+            if (dualPlan.usedDeepFallback && st.routingMode == CarbonImageRoutingMode.AUTO) {
+                val snap = st.providersSnapshot
+                val hasConfiguredPaid = snap?.providers?.any { !it.isTier0Free && it.configured } == true
+                if (!hasConfiguredPaid) {
+                    _uiState.update { it.copy(isPlanning = false) }
+                    onFallbackLocalWorker(clean, st.references.firstOrNull()?.localPath)
+                    return@launch
+                }
             }
 
             val selectedCost = findCostForChoice(st.routingMode, plan.recommendedProvider, plan.costMatrix)
@@ -373,24 +474,59 @@ class CarbonImageController(
         withContext(Dispatchers.IO) { mediaJobDao.upsertJob(pendingEntity) }
         _uiState.update { it.copy(isPlanning = false, isGenerating = true, statusBanner = "Synthesizing with ${st.routingMode.displayLabel}...") }
 
-        val res = repository.generateImage(
-            prompt = prompt,
-            thinkingMode = st.visualThinkingMode,
-            routingMode = st.routingMode,
-            aspectRatio = aspectRatio,
-            resolution = st.resolutionTier,
-            outputFormat = st.outputFormat,
-            background = if (st.transparentBg) "transparent" else "opaque",
-            numberOfImages = st.numberOfImages,
-            complexity = st.complexity,
-            quality = st.quality,
-            exactText = st.exactText.ifBlank { null },
-            references = st.references,
-            blueprintRawJson = blueprintRawJson,
-            confirmPaidRender = confirmPaid,
-            maxApprovedCostUsd = maxCostUsd,
-            thinkingTier = st.carbonThinkingTier
-        )
+        val res = if (st.routingMode == CarbonImageRoutingMode.AUTO && !confirmPaid && st.numberOfImages <= 1) {
+            val parallelRes = repository.generateFreeSuperMixParallel(
+                prompt = prompt,
+                blueprint = st.latestBlueprint,
+                aspectRatio = aspectRatio,
+                resolution = st.resolutionTier,
+                outputFormat = st.outputFormat,
+                background = if (st.transparentBg) "transparent" else "opaque",
+                exactText = st.exactText.ifBlank { null },
+                references = st.references
+            )
+            if (parallelRes.isSuccess) {
+                parallelRes
+            } else {
+                repository.generateImage(
+                    prompt = prompt,
+                    thinkingMode = st.visualThinkingMode,
+                    routingMode = st.routingMode,
+                    aspectRatio = aspectRatio,
+                    resolution = st.resolutionTier,
+                    outputFormat = st.outputFormat,
+                    background = if (st.transparentBg) "transparent" else "opaque",
+                    numberOfImages = st.numberOfImages,
+                    complexity = st.complexity,
+                    quality = st.quality,
+                    exactText = st.exactText.ifBlank { null },
+                    references = st.references,
+                    blueprintRawJson = blueprintRawJson,
+                    confirmPaidRender = false,
+                    maxApprovedCostUsd = null,
+                    thinkingTier = st.carbonThinkingTier
+                )
+            }
+        } else {
+            repository.generateImage(
+                prompt = prompt,
+                thinkingMode = st.visualThinkingMode,
+                routingMode = st.routingMode,
+                aspectRatio = aspectRatio,
+                resolution = st.resolutionTier,
+                outputFormat = st.outputFormat,
+                background = if (st.transparentBg) "transparent" else "opaque",
+                numberOfImages = st.numberOfImages,
+                complexity = st.complexity,
+                quality = st.quality,
+                exactText = st.exactText.ifBlank { null },
+                references = st.references,
+                blueprintRawJson = blueprintRawJson,
+                confirmPaidRender = confirmPaid,
+                maxApprovedCostUsd = maxCostUsd,
+                thinkingTier = st.carbonThinkingTier
+            )
+        }
 
         res.onSuccess { out ->
             val primary = out.savedArtifacts.firstOrNull()
@@ -400,13 +536,25 @@ class CarbonImageController(
                 return@onSuccess
             }
 
+            if (out.parallelCandidates.isNotEmpty()) {
+                withContext(Dispatchers.IO) {
+                    LuminaCandidateStore.save(
+                        context = context,
+                        jobId = jobId,
+                        summary = out.fusedEngineSummary,
+                        candidates = out.parallelCandidates
+                    )
+                }
+            }
+            val fusedSuffix = if (out.parallelCandidates.size > 1) " • ${out.parallelCandidates.size} fused" else ""
+
             // Record into MediaJobDao so ImageStudioScreen feed shows it seamlessly
             withContext(Dispatchers.IO) {
                 mediaJobDao.markCompleted(
                     id = jobId,
                     outputPath = primary.localPath,
                     thumbnailPath = primary.localPath,
-                    modelUsed = "${out.modelId} ($${String.format(java.util.Locale.US, "%.2f", out.estimatedCostUsd)})",
+                    modelUsed = "${out.modelId} ($${String.format(java.util.Locale.US, "%.2f", out.estimatedCostUsd)})$fusedSuffix",
                     message = out.blueprint?.directorPlan ?: "Carbon Fusion Image Complete"
                 )
             }
@@ -434,7 +582,17 @@ class CarbonImageController(
                     isGenerating = false,
                     activeProjectId = proj.projectId,
                     latestWarnings = out.requirementWarnings,
-                    statusBanner = "Generated via ${out.modelId} ($${String.format(java.util.Locale.US, "%.2f", out.estimatedCostUsd)})."
+                    candidatesByJobId = if (out.parallelCandidates.isNotEmpty()) {
+                        it.candidatesByJobId + (jobId to out.parallelCandidates)
+                    } else {
+                        it.candidatesByJobId
+                    },
+                    fusedSummaryByJobId = if (out.fusedEngineSummary.isNotBlank()) {
+                        it.fusedSummaryByJobId + (jobId to out.fusedEngineSummary)
+                    } else {
+                        it.fusedSummaryByJobId
+                    },
+                    statusBanner = "Generated via ${out.modelId}$fusedSuffix ($${String.format(java.util.Locale.US, "%.2f", out.estimatedCostUsd)})."
                 )
             }
 

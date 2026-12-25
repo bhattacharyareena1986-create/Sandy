@@ -90,15 +90,11 @@ class ForensicBugFixesTest {
     }
 
     @Test
-    fun `nvidia nim qwen4 model id uses lowercase canonical slug and github models are retired`() {
+    fun `nvidia nim uses verified canonical slugs and github models are retired`() {
         val registry = ModelRegistry()
-        val qwen4Model = registry.getAllModels().firstOrNull {
-            it.hostingProvider == HostingProvider.NVIDIA_NIM &&
-                it.officialModelId.contains("qwen4", ignoreCase = true)
-        }
-        assertNotNull("Expected NVIDIA NIM Qwen 4 35B model in registry", qwen4Model)
-        assertEquals("qwen/qwen4-35b-a3b", qwen4Model?.officialModelId)
-        assertEquals("qwen4-35b-a3b", qwen4Model?.version)
+        val nimModels = registry.getModelsByProvider(HostingProvider.NVIDIA_NIM)
+        assertTrue(nimModels.any { it.officialModelId == "meta/llama-3.3-70b-instruct" })
+        assertTrue(nimModels.any { it.officialModelId == "nvidia/llama-3.1-nemotron-70b-instruct" })
         assertFalse(registry.getAllModels().any { it.hostingProvider == HostingProvider.GITHUB_MODELS })
     }
 

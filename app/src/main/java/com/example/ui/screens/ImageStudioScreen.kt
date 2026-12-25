@@ -20,26 +20,30 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.Undo
 import androidx.compose.material.icons.automirrored.rounded.Send
@@ -51,18 +55,30 @@ import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Crop
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.FolderCopy
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -99,57 +115,76 @@ import coil.compose.SubcomposeAsyncImage
 import coil.request.ImageRequest
 import com.example.database.MediaJobDao
 import com.example.database.MediaJobEntity
+import com.example.di.AppContainer
+import com.example.fusion.CarbonThinkingTier
 import com.example.media.ImageAspectRatio
 import com.example.media.ImageStylePreset
 import com.example.media.LuminaImageWorker
 import com.example.media.MediaExportHelper
+import com.example.multimodal.image.CarbonImageReferenceRole
+import com.example.multimodal.image.CarbonImageRepository
+import com.example.multimodal.image.CarbonImageRoutingMode
 import com.example.multimodal.image.ImageProviderRouter
 import com.example.multimodal.image.LuminaApexXEngine
 import com.example.multimodal.image.VisionQualityRefiner
-import com.example.data.models.ThinkingLevelOption
-import com.example.repositories.ThinkingLevelMode
-import com.example.repositories.ThinkingLevelPreferences
+import com.example.multimodal.image.VisualThinkingMode
+import com.example.ui.components.CarbonImageCostApprovalDialog
+import com.example.ui.components.CarbonImageProjectsSheet
+import com.example.ui.components.CarbonImageQaAndHandoffStrip
+import com.example.ui.components.CarbonImageReferenceTray
 import com.example.ui.components.CinematicGenerationLoaderCard
 import com.example.ui.components.EnhancerMode
 import com.example.ui.components.IMAGE_STARTERS
 import com.example.ui.components.MagicEnhanceButton
 import com.example.ui.components.StarterTemplateGrid
-import com.example.ui.components.ThinkingLevelDropdown
 import com.example.ui.components.VoiceInputButton
+import com.example.ui.state.CarbonImageController
+import com.example.ui.state.CarbonImageUiState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 
-import androidx.compose.runtime.LaunchedEffect
-import com.example.di.AppContainer
-import com.example.multimodal.image.CarbonImageReferenceRole
-import com.example.multimodal.image.CarbonImageRepository
-import com.example.ui.components.CarbonImageCostApprovalDialog
-import com.example.ui.components.CarbonImageDirectorOptionsCard
-import com.example.ui.components.CarbonImageProjectsSheet
-import com.example.ui.components.CarbonImageQaAndHandoffStrip
-import com.example.ui.components.CarbonImageReferenceTray
-import com.example.ui.components.CarbonImageRoutingBar
-import com.example.ui.components.CarbonImageThinkingCard
-import com.example.ui.components.CarbonImageVisualThinkingBar
-import com.example.ui.components.CarbonInspectableTraceCard
-import com.example.ui.components.CarbonThinkingTierSelectorStrip
-import com.example.ui.state.CarbonImageController
-import com.example.ui.state.CarbonImageUiState
+private const val ASPECT_AUTO = "AUTO"
+private val IMAGE_RESOLUTION_TIERS = listOf("1K", "2K", "4K")
+private val IMAGE_OUTPUT_FORMATS = listOf("png", "webp", "jpeg", "svg")
+private val IMAGE_BATCH_COUNTS = listOf(1, 2, 4)
+
+private fun resolveAutoImageAspectRatio(promptText: String): ImageAspectRatio {
+    val lower = promptText.lowercase()
+    return when {
+        listOf("wallpaper landscape", "landscape", "panorama", "widescreen", "cinema", "banner", "youtube", "16:9")
+            .any { it in lower } -> ImageAspectRatio.LANDSCAPE
+        listOf("portrait", "vertical", "phone wallpaper", "reel", "story", "9:16", "tall")
+            .any { it in lower } -> ImageAspectRatio.PORTRAIT
+        listOf("instagram", "editorial", "magazine", "4:5", "poster")
+            .any { it in lower } -> ImageAspectRatio.FOUR_FIVE
+        listOf("4:3", "classic photo", "presentation").any { it in lower } -> ImageAspectRatio.FOUR_THREE
+        else -> ImageAspectRatio.SQUARE
+    }
+}
 
 /**
  * Mode 2: LUMINA APEX-X + Carbon Fusion Image Intelligence Studio.
- * Fuses 6 Visual Thinking Modes, Tier 0 Free FLUX & Lucid, optional Zero-Spend Paid APIs,
- * Vision QA verification, and 1-tap Chronos Video continuity handoff.
+ * Clean canvas with Zero-Friction Auto-Inbuilt Best Mode (L1-L7 auto-scaled internally),
+ * $0.00 Cloudflare Workers AI FLUX default routing, and a single Image Settings bottom sheet.
  */
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ImageStudioScreen(
     mediaJobDao: MediaJobDao,
     carbonImageRepository: CarbonImageRepository? = null,
     initialPrompt: String? = null,
     onConsumeInitialPrompt: () -> Unit = {},
+    resetTrigger: Int = 0,
+    isSignedInWithGoogle: Boolean = false,
+    hasGatewayCredential: Boolean? = null,
+    hasByokImageKey: Boolean? = null,
+    isFirebaseReady: Boolean = false,
+    isAuthBusy: Boolean = false,
+    onSignInWithGoogle: (() -> Unit)? = null,
+    onOpenSettings: (() -> Unit)? = null,
     onAnimateInVideoStudio: (prompt: String, imagePath: String) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
@@ -186,21 +221,35 @@ fun ImageStudioScreen(
     val carbonSubjects by (carbonController?.subjects ?: remember {
         kotlinx.coroutines.flow.MutableStateFlow(emptyList())
     }).collectAsStateWithLifecycle()
+
     var showCarbonProjectsSheet by remember { mutableStateOf(false) }
+    var showImageSettingsSheet by remember { mutableStateOf(false) }
+    var compareCandidatesJobId by remember { mutableStateOf<String?>(null) }
 
     val studioPrefs = remember(context) {
         context.getSharedPreferences("lumina_studio_prefs", android.content.Context.MODE_PRIVATE)
     }
     var prompt by remember { mutableStateOf("") }
+    var referencePath by remember { mutableStateOf<String?>(null) }
+
     LaunchedEffect(initialPrompt) {
         if (!initialPrompt.isNullOrBlank()) {
             prompt = initialPrompt
             onConsumeInitialPrompt()
         }
     }
-    var aspectRatio by remember(studioPrefs) {
+    LaunchedEffect(resetTrigger) {
+        if (resetTrigger > 0) {
+            prompt = ""
+            referencePath = null
+            carbonController?.resetDraftSession()
+        }
+    }
+
+    var aspectSelection by remember(studioPrefs) {
         val saved = studioPrefs.getString("last_aspect_ratio", null)
-        mutableStateOf(ImageAspectRatio.entries.firstOrNull { it.label == saved } ?: ImageAspectRatio.SQUARE)
+        val valid = saved == ASPECT_AUTO || ImageAspectRatio.entries.any { it.label == saved }
+        mutableStateOf(if (valid && saved != null) saved else ASPECT_AUTO)
     }
     var stylePreset by remember(studioPrefs) {
         val saved = studioPrefs.getString("last_style_preset", null)
@@ -211,10 +260,36 @@ fun ImageStudioScreen(
         val valid = ImageProviderRouter.SELECTABLE_OPTIONS.any { it.id == saved }
         mutableStateOf(if (valid && saved != null) saved else ImageProviderRouter.LUMINA_MODEL_AUTO)
     }
-    var thinkingLevel by remember(context) {
-        mutableStateOf(ThinkingLevelPreferences.load(context, ThinkingLevelMode.IMAGES))
+    var selectedPowerTierWire by remember(studioPrefs) {
+        mutableStateOf(studioPrefs.getString("selected_power_tier", "AUTO") ?: "AUTO")
     }
-    var referencePath by remember { mutableStateOf<String?>(null) }
+
+    val resolvedGatewayReady = hasGatewayCredential ?: (
+        isSignedInWithGoogle || runCatching {
+            AppContainer.getInstance(context).smartGatewayAdapter.hasAnyGatewayCredential()
+        }.getOrDefault(false)
+    )
+    val resolvedByokReady = hasByokImageKey ?: runCatching {
+        AppContainer.getInstance(context).credentialStore.let { store ->
+            store.hasPaidGeminiBillingKey() ||
+                (!store.getCloudflareAccountId().isNullOrBlank() && !store.getCloudflareAiToken().isNullOrBlank()) ||
+                !store.getPollinationsApiKey().isNullOrBlank()
+        }
+    }.getOrDefault(false)
+    val configuredGatewayPaidProviders = remember(carbonState.providersSnapshot) {
+        carbonState.providersSnapshot?.providers.orEmpty().filter { !it.isTier0Free && it.configured }
+    }
+    val showSignInCta = !resolvedGatewayReady && !resolvedByokReady &&
+        configuredGatewayPaidProviders.isEmpty() && carbonImageRepository == null
+
+    // Prevent stale unconfigured BYOK selection from locking user into a failing path
+    LaunchedEffect(resolvedByokReady, configuredGatewayPaidProviders) {
+        if (selectedModelId == ImageProviderRouter.GEMINI_BYOK_MODEL_SELECTION && !resolvedByokReady) {
+            selectedModelId = ImageProviderRouter.LUMINA_MODEL_AUTO
+            studioPrefs.edit().putString("last_selected_model_id", selectedModelId).apply()
+        }
+    }
+
     var viewerJob by remember { mutableStateOf<MediaJobEntity?>(null) }
     var savedFilePaths by remember { mutableStateOf(setOf<String>()) }
     var lastSaveClickMs by remember { mutableStateOf(mapOf<String, Long>()) }
@@ -243,6 +318,13 @@ fun ImageStudioScreen(
         ActivityResultContracts.RequestPermission()
     ) { }
 
+    fun resolveActiveAspect(promptText: String): ImageAspectRatio =
+        if (aspectSelection == ASPECT_AUTO) {
+            resolveAutoImageAspectRatio(promptText)
+        } else {
+            ImageAspectRatio.entries.firstOrNull { it.label == aspectSelection } ?: ImageAspectRatio.SQUARE
+        }
+
     fun submitImageJob(overridePrompt: String? = null, overrideRefPath: String? = null) {
         val clean = (overridePrompt ?: prompt).trim()
         if (clean.isEmpty()) return
@@ -250,46 +332,76 @@ fun ImageStudioScreen(
             val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
             if (!granted) notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
+
         val activeRefPath = overrideRefPath ?: referencePath
+        val effectiveAspect = resolveActiveAspect(clean)
         val activeStyleLabel = if (stylePreset == ImageStylePreset.AUTO) "" else stylePreset.label
-        val chosenLevel = thinkingLevel
+        val promptWithStyle = if (stylePreset.promptSuffix.isNotBlank() && overridePrompt == null) {
+            "$clean, ${stylePreset.promptSuffix}"
+        } else {
+            clean
+        }
+        val autoTier = if (selectedPowerTierWire == "AUTO") {
+            CarbonThinkingTier.resolveAutoTier(
+                prompt = clean,
+                hasReferences = !activeRefPath.isNullOrBlank() || carbonState.references.isNotEmpty(),
+                exactText = carbonState.exactText.ifBlank { null }
+            )
+        } else {
+            CarbonThinkingTier.fromWire(selectedPowerTierWire)
+        }
+        val chosenLevel = autoTier.toThinkingLevelOption()
         val chosenModel = selectedModelId
 
         val ctrl = carbonController
-        if (overridePrompt == null && ctrl != null && selectedModelId == ImageProviderRouter.LUMINA_MODEL_AUTO) {
+        val useGatewayCarbonPath = overridePrompt == null &&
+            ctrl != null &&
+            chosenModel != ImageProviderRouter.LUMINA_MODEL_PARALLEL_COMPARE &&
+            chosenModel != ImageProviderRouter.GEMINI_BYOK_MODEL_SELECTION &&
+            !chosenModel.startsWith("@cf/")
+
+        if (useGatewayCarbonPath && ctrl != null) {
             ctrl.submitCarbonGenerate(
-                prompt = clean,
-                aspectRatio = aspectRatio.label,
+                prompt = promptWithStyle,
+                aspectRatio = effectiveAspect.label,
                 onSubmittedClearInput = {
                     prompt = ""
                     referencePath = null
                 },
                 onFallbackLocalWorker = { fbPrompt, fbRef ->
-                    val fallbackEntity = MediaJobEntity(
-                        id = UUID.randomUUID().toString(),
-                        mediaType = "IMAGE",
-                        engineMode = LuminaApexXEngine.ENGINE_ID,
-                        prompt = fbPrompt,
-                        stylePreset = activeStyleLabel,
-                        aspectRatio = aspectRatio.label,
-                        status = "DEEP_THINKING",
-                        statusMessage = "Lumina Deep Thinking...",
-                        progressPercent = 5,
-                        referenceImagePath = fbRef ?: activeRefPath,
-                        modelUsed = ImageProviderRouter.formatBackendModelBadge(chosenModel),
-                        createdAtEpochMs = System.currentTimeMillis()
-                    )
+                    val batchCount = carbonState.numberOfImages.coerceIn(1, 4)
+                    val nowMs = System.currentTimeMillis()
                     prompt = ""
                     referencePath = null
                     scope.launch(Dispatchers.IO) {
-                        mediaJobDao.upsertJob(fallbackEntity)
-                        LuminaImageWorker.enqueue(
-                            context = context,
-                            jobId = fallbackEntity.id,
-                            thinkingLevel = chosenLevel,
-                            selectedModelId = chosenModel,
-                            carbonThinkingTier = carbonState.carbonThinkingTier
-                        )
+                        repeat(batchCount) { idx ->
+                            val entity = MediaJobEntity(
+                                id = UUID.randomUUID().toString(),
+                                mediaType = "IMAGE",
+                                engineMode = LuminaApexXEngine.ENGINE_ID,
+                                prompt = fbPrompt,
+                                stylePreset = activeStyleLabel,
+                                aspectRatio = effectiveAspect.label,
+                                status = "DEEP_THINKING",
+                                statusMessage = "Lumina Deep Thinking...",
+                                progressPercent = 5,
+                                referenceImagePath = fbRef ?: activeRefPath,
+                                modelUsed = ImageProviderRouter.formatBackendModelBadge(chosenModel),
+                                createdAtEpochMs = nowMs + idx
+                            )
+                            mediaJobDao.upsertJob(entity)
+                            LuminaImageWorker.enqueue(
+                                context = context,
+                                jobId = entity.id,
+                                thinkingLevel = chosenLevel,
+                                selectedModelId = chosenModel,
+                                carbonThinkingTier = autoTier,
+                                resolutionTier = carbonState.resolutionTier,
+                                outputFormat = carbonState.outputFormat,
+                                transparentBg = carbonState.transparentBg,
+                                exactText = carbonState.exactText.ifBlank { null }
+                            )
+                        }
                     }
                 }
             )
@@ -299,7 +411,8 @@ fun ImageStudioScreen(
         val queuedTargets = if (overridePrompt == null && chosenModel == ImageProviderRouter.LUMINA_MODEL_PARALLEL_COMPARE) {
             ImageProviderRouter.DEFAULT_PARALLEL_MODELS
         } else {
-            listOf(chosenModel)
+            val repeatCount = if (overridePrompt == null) carbonState.numberOfImages.coerceIn(1, 4) else 1
+            List(repeatCount) { chosenModel }
         }
 
         val nowMs = System.currentTimeMillis()
@@ -312,9 +425,9 @@ fun ImageStudioScreen(
                 engineMode = LuminaApexXEngine.ENGINE_ID,
                 prompt = clean,
                 stylePreset = activeStyleLabel,
-                aspectRatio = aspectRatio.label,
+                aspectRatio = effectiveAspect.label,
                 status = "DEEP_THINKING",
-                statusMessage = if (queuedTargets.size > 1) {
+                statusMessage = if (chosenModel == ImageProviderRouter.LUMINA_MODEL_PARALLEL_COMPARE) {
                     "Compare (${idx + 1}/${queuedTargets.size}): $labelBadge..."
                 } else {
                     "Lumina Deep Thinking ($labelBadge)..."
@@ -339,7 +452,11 @@ fun ImageStudioScreen(
                     jobId = entity.id,
                     thinkingLevel = chosenLevel,
                     selectedModelId = targetModel,
-                    carbonThinkingTier = carbonState.carbonThinkingTier
+                    carbonThinkingTier = autoTier,
+                    resolutionTier = carbonState.resolutionTier,
+                    outputFormat = carbonState.outputFormat,
+                    transparentBg = carbonState.transparentBg,
+                    exactText = carbonState.exactText.ifBlank { null }
                 )
             }
         }
@@ -353,70 +470,143 @@ fun ImageStudioScreen(
             .navigationBarsPadding()
             .testTag("image_studio_screen")
     ) {
+        // Single Slim Top Header: Title + compact active pill + Projects + Image Settings button
+        val headerAspectLabel = if (aspectSelection == ASPECT_AUTO) "Auto" else aspectSelection
+        val headerEngineShort = if (selectedModelId == ImageProviderRouter.LUMINA_MODEL_AUTO) {
+            "Super-Mix Auto"
+        } else {
+            ImageProviderRouter.displayOptionLabel(selectedModelId)
+        }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 6.dp),
+                .padding(horizontal = 14.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            ThinkingLevelDropdown(
-                selected = thinkingLevel,
-                onSelect = {
-                    thinkingLevel = it
-                    ThinkingLevelPreferences.save(context, ThinkingLevelMode.IMAGES, it)
-                },
-                testTag = "image_thinking_dropdown"
-            )
-            Text(
-                text = LuminaApexXEngine.DISPLAY_NAME,
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = LuminaApexXEngine.DISPLAY_NAME,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onBackground,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Surface(
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier.testTag("image_active_status_pill")
+                ) {
+                    Text(
+                        text = "$headerEngineShort • $headerAspectLabel",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = RoundedCornerShape(999.dp),
+                    onClick = { showCarbonProjectsSheet = true },
+                    modifier = Modifier
+                        .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(999.dp))
+                        .minimumInteractiveComponentSize()
+                        .testTag("carbon_image_projects_button")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.FolderCopy,
+                            contentDescription = "Projects",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = "Projects (${carbonProjects.size})",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = { showImageSettingsSheet = true },
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("image_settings_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Tune,
+                        contentDescription = "Image Settings",
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
         }
 
-        carbonController?.let { ctrl ->
-            CarbonImageVisualThinkingBar(
-                selectedThinkingMode = carbonState.visualThinkingMode,
-                providersSnapshot = carbonState.providersSnapshot,
-                projectCount = carbonProjects.size,
-                onSelectThinkingMode = ctrl::selectVisualThinkingMode,
-                onOpenProjectsSheet = { showCarbonProjectsSheet = true }
+        if (!carbonState.statusBanner.isNullOrBlank()) {
+            Text(
+                text = carbonState.statusBanner.orEmpty(),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp)
             )
-            CarbonThinkingTierSelectorStrip(
-                selectedTier = carbonState.carbonThinkingTier,
-                domain = "image",
-                onSelectTier = ctrl::selectCarbonThinkingTier
-            )
-            carbonState.latestBlueprint?.let { bp ->
-                CarbonImageThinkingCard(
-                    blueprint = bp,
-                    warnings = carbonState.latestWarnings
-                )
-            }
-            CarbonInspectableTraceCard(trace = carbonState.latestThinkingTrace)
-            if (!carbonState.statusBanner.isNullOrBlank()) {
-                Text(
-                    text = carbonState.statusBanner.orEmpty(),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 2.dp)
-                )
-            }
-            if (!carbonState.errorBanner.isNullOrBlank()) {
-                Text(
-                    text = carbonState.errorBanner.orEmpty(),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.error,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 2.dp)
-                )
+        }
+        if (!carbonState.errorBanner.isNullOrBlank()) {
+            Surface(
+                color = MaterialTheme.colorScheme.errorContainer,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                    .testTag("image_error_banner")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = carbonState.errorBanner.orEmpty(),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        onClick = { carbonController?.clearBanners() },
+                        modifier = Modifier.minimumInteractiveComponentSize()
+                    ) {
+                        Text("Dismiss")
+                    }
+                }
             }
         }
 
         if (jobs.isEmpty()) {
             Box(
-                modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 20.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp, vertical = 12.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Column(
@@ -427,7 +617,7 @@ fun ImageStudioScreen(
                         imageVector = Icons.Outlined.AutoAwesome,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(40.dp)
+                        modifier = Modifier.size(38.dp)
                     )
                     Text(
                         text = LuminaApexXEngine.DISPLAY_NAME,
@@ -436,16 +626,28 @@ fun ImageStudioScreen(
                         color = MaterialTheme.colorScheme.onBackground
                     )
                     Text(
-                        text = "Deep-Thinking Visual Director + Multi-Engine Free FLUX & optional BYOK Nano Banana 3.",
+                        text = "Unified Parallel Multi-Engine Visual Fusion • $0.00 Auto",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center
                     )
+                    if (showSignInCta) {
+                        ImageSignInCtaCard(
+                            isFirebaseReady = isFirebaseReady,
+                            isAuthBusy = isAuthBusy,
+                            onSignInWithGoogle = {
+                                if (isFirebaseReady && onSignInWithGoogle != null) {
+                                    onSignInWithGoogle.invoke()
+                                } else {
+                                    onOpenSettings?.invoke()
+                                }
+                            },
+                            onOpenSettings = onOpenSettings
+                        )
+                    }
                     StarterTemplateGrid(
                         templates = IMAGE_STARTERS,
-                        onSelect = { starter ->
-                            prompt = starter
-                        },
+                        onSelect = { starter -> prompt = starter },
                         testTagPrefix = "image_starter"
                     )
                 }
@@ -456,6 +658,22 @@ fun ImageStudioScreen(
                 contentPadding = PaddingValues(16.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
+                if (showSignInCta) {
+                    item(key = "image_signin_cta_top") {
+                        ImageSignInCtaCard(
+                            isFirebaseReady = isFirebaseReady,
+                            isAuthBusy = isAuthBusy,
+                            onSignInWithGoogle = {
+                                if (isFirebaseReady && onSignInWithGoogle != null) {
+                                    onSignInWithGoogle.invoke()
+                                } else {
+                                    onOpenSettings?.invoke()
+                                }
+                            },
+                            onOpenSettings = onOpenSettings
+                        )
+                    }
+                }
                 items(jobs, key = { it.id }) { job ->
                     val ratioFloat = ImageAspectRatio.entries.find { it.label == job.aspectRatio }?.ratioFloat ?: 1f
                     if (job.isActive) {
@@ -498,7 +716,7 @@ fun ImageStudioScreen(
                                             .fillMaxWidth()
                                             .aspectRatio(ratioFloat.coerceIn(0.6f, 1.85f))
                                             .clip(RoundedCornerShape(14.dp))
-                                            .background(Color(0xFFF1F3F4))
+                                            .background(MaterialTheme.colorScheme.surfaceVariant)
                                     )
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
@@ -538,7 +756,7 @@ fun ImageStudioScreen(
                                                             modifier = Modifier.testTag("image_free_fallback_badge")
                                                         ) {
                                                             Text(
-                                                                text = com.example.multimodal.image.ImageProviderRouter.FREE_FALLBACK_TIER_LABEL,
+                                                                text = ImageProviderRouter.FREE_FALLBACK_TIER_LABEL,
                                                                 style = MaterialTheme.typography.labelSmall,
                                                                 color = MaterialTheme.colorScheme.onSecondaryContainer,
                                                                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
@@ -548,7 +766,7 @@ fun ImageStudioScreen(
                                                 }
                                                 if (isFreeFallback) {
                                                     Text(
-                                                        text = com.example.multimodal.image.ImageProviderRouter.FREE_FALLBACK_WARNING,
+                                                        text = ImageProviderRouter.FREE_FALLBACK_WARNING,
                                                         style = MaterialTheme.typography.labelSmall,
                                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                         modifier = Modifier
@@ -627,6 +845,30 @@ fun ImageStudioScreen(
                                             }
                                         }
                                     }
+                                    val jobCandidates = carbonState.candidatesByJobId[job.id].orEmpty()
+                                    if (jobCandidates.size > 1) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.Start
+                                        ) {
+                                            Surface(
+                                                color = MaterialTheme.colorScheme.primaryContainer,
+                                                shape = RoundedCornerShape(999.dp),
+                                                onClick = { compareCandidatesJobId = job.id },
+                                                modifier = Modifier
+                                                    .minimumInteractiveComponentSize()
+                                                    .testTag("image_compare_candidates_pill")
+                                            ) {
+                                                Text(
+                                                    text = "${jobCandidates.size} engines fused • Compare",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                                )
+                                            }
+                                        }
+                                    }
                                     carbonController?.let { ctrl ->
                                         CarbonImageQaAndHandoffStrip(
                                             qa = carbonState.latestQaByJobId[job.id],
@@ -671,23 +913,6 @@ fun ImageStudioScreen(
         }
 
         carbonController?.let { ctrl ->
-            CarbonImageRoutingBar(
-                selectedMode = carbonState.routingMode,
-                providersSnapshot = carbonState.providersSnapshot,
-                onSelectMode = ctrl::selectRoutingMode
-            )
-            CarbonImageDirectorOptionsCard(
-                resolutionTier = carbonState.resolutionTier,
-                outputFormat = carbonState.outputFormat,
-                transparentBg = carbonState.transparentBg,
-                numberOfImages = carbonState.numberOfImages,
-                exactText = carbonState.exactText,
-                onResolutionChange = ctrl::setResolutionTier,
-                onFormatChange = ctrl::setOutputFormat,
-                onTransparentChange = ctrl::setTransparentBg,
-                onCountChange = ctrl::setNumberOfImages,
-                onExactTextChange = ctrl::setExactText
-            )
             CarbonImageReferenceTray(
                 references = carbonState.references,
                 onCycleRole = ctrl::cycleReferenceRole,
@@ -695,69 +920,7 @@ fun ImageStudioScreen(
             )
         }
 
-        // Image Model Selector (Distinct Real Backends + Parallel 4x Comparison)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 12.dp, vertical = 2.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            ImageProviderRouter.SELECTABLE_OPTIONS.forEach { option ->
-                FilterChip(
-                    selected = selectedModelId == option.id,
-                    onClick = {
-                        selectedModelId = option.id
-                        studioPrefs.edit().putString("last_selected_model_id", option.id).apply()
-                    },
-                    label = { Text(option.displayLabel, style = MaterialTheme.typography.labelSmall) },
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .testTag("image_model_${option.tagSuffix}")
-                )
-            }
-        }
-
-        // Aspect Ratio & Style Preset chips
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 12.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            ImageAspectRatio.entries.forEach { ratio ->
-                FilterChip(
-                    selected = aspectRatio == ratio,
-                    onClick = {
-                        aspectRatio = ratio
-                        studioPrefs.edit().putString("last_aspect_ratio", ratio.label).apply()
-                    },
-                    label = { Text(ratio.label, style = MaterialTheme.typography.labelSmall) },
-                    modifier = Modifier.minimumInteractiveComponentSize()
-                )
-            }
-            ImageStylePreset.entries.forEach { preset ->
-                FilterChip(
-                    selected = stylePreset == preset,
-                    onClick = {
-                        val next = if (stylePreset == preset && preset != ImageStylePreset.AUTO) {
-                            ImageStylePreset.AUTO
-                        } else {
-                            preset
-                        }
-                        stylePreset = next
-                        studioPrefs.edit().putString("last_style_preset", next.name).apply()
-                    },
-                    label = { Text(preset.label, style = MaterialTheme.typography.labelSmall) },
-                    modifier = Modifier.minimumInteractiveComponentSize()
-                )
-            }
-        }
-
-        if (referencePath != null) {
+        if (referencePath != null && carbonState.references.isEmpty()) {
             Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -771,11 +934,14 @@ fun ImageStudioScreen(
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                     )
                 }
-                TextButton(onClick = { referencePath = null }) { Text("Remove") }
+                TextButton(
+                    onClick = { referencePath = null },
+                    modifier = Modifier.minimumInteractiveComponentSize()
+                ) { Text("Remove") }
             }
         }
 
-        // Pill Composer
+        // Pill Prompt Composer (Image Settings live in the clean top header tune button)
         Box(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp)) {
             Surface(
                 color = MaterialTheme.colorScheme.surfaceVariant,
@@ -790,7 +956,7 @@ fun ImageStudioScreen(
                 ) {
                     IconButton(
                         onClick = { refPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
-                        modifier = Modifier.minimumInteractiveComponentSize()
+                        modifier = Modifier.minimumInteractiveComponentSize().testTag("image_attach_ref_button")
                     ) {
                         Icon(Icons.Outlined.Add, contentDescription = "Attach reference image")
                     }
@@ -861,7 +1027,7 @@ fun ImageStudioScreen(
         CarbonImageCostApprovalDialog(
             pending = pending,
             onConfirm = { cap ->
-                carbonController?.approvePaidAndExecute(aspectRatio.label, cap)
+                carbonController?.approvePaidAndExecute(resolveActiveAspect(pending.prompt).label, cap)
             },
             onCancel = { carbonController?.dismissPaidApproval() }
         )
@@ -875,6 +1041,412 @@ fun ImageStudioScreen(
             onDeleteProject = { id -> carbonController?.repository?.projectStore?.deleteProject(id) },
             onDismiss = { showCarbonProjectsSheet = false }
         )
+    }
+
+    if (showImageSettingsSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showImageSettingsSheet = false },
+            sheetState = sheetState,
+            containerColor = MaterialTheme.colorScheme.background,
+            modifier = Modifier.testTag("image_settings_sheet")
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Text(
+                    text = "Image Settings",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onBackground
+                )
+                Text(
+                    text = "Parallel dual-depth Visual Brain (L1–L2 || L5–L7) + multi-engine $0.00 FLUX fusion run automatically.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+
+                Text("Aspect Ratio", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilterChip(
+                        selected = aspectSelection == ASPECT_AUTO,
+                        onClick = {
+                            aspectSelection = ASPECT_AUTO
+                            studioPrefs.edit().putString("last_aspect_ratio", ASPECT_AUTO).apply()
+                        },
+                        label = { Text("Auto") },
+                        modifier = Modifier.minimumInteractiveComponentSize().testTag("image_aspect_auto")
+                    )
+                    ImageAspectRatio.entries.forEach { ratio ->
+                        FilterChip(
+                            selected = aspectSelection == ratio.label,
+                            onClick = {
+                                aspectSelection = ratio.label
+                                studioPrefs.edit().putString("last_aspect_ratio", ratio.label).apply()
+                            },
+                            label = { Text(ratio.label) },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("image_aspect_${ratio.label.replace(":", "_")}")
+                        )
+                    }
+                }
+
+                Text("Resolution Tier", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    IMAGE_RESOLUTION_TIERS.forEach { res ->
+                        FilterChip(
+                            selected = carbonState.resolutionTier.equals(res, ignoreCase = true),
+                            onClick = { carbonController?.setResolutionTier(res) },
+                            label = { Text(res) },
+                            modifier = Modifier.minimumInteractiveComponentSize().testTag("image_res_${res.lowercase()}")
+                        )
+                    }
+                }
+
+                Text("Output Format", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    IMAGE_OUTPUT_FORMATS.forEach { fmt ->
+                        FilterChip(
+                            selected = carbonState.outputFormat.equals(fmt, ignoreCase = true),
+                            onClick = { carbonController?.setOutputFormat(fmt) },
+                            label = { Text(fmt.uppercase()) },
+                            modifier = Modifier.minimumInteractiveComponentSize().testTag("image_fmt_$fmt")
+                        )
+                    }
+                }
+
+                Text("Visual Style", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    ImageStylePreset.entries.forEach { preset ->
+                        FilterChip(
+                            selected = stylePreset == preset,
+                            onClick = {
+                                stylePreset = preset
+                                studioPrefs.edit().putString("last_style_preset", preset.name).apply()
+                            },
+                            label = { Text(preset.label) },
+                            modifier = Modifier.minimumInteractiveComponentSize().testTag("image_style_${preset.name.lowercase()}")
+                        )
+                    }
+                }
+
+                Text("Visual Thinking Mode", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    VisualThinkingMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = carbonState.visualThinkingMode == mode,
+                            onClick = { carbonController?.selectVisualThinkingMode(mode) },
+                            label = { Text(mode.shortBadge) },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("image_visual_mode_${mode.wireName.lowercase()}")
+                        )
+                    }
+                }
+
+                Text("Power Tier (L1–L7)", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilterChip(
+                        selected = selectedPowerTierWire == "AUTO",
+                        onClick = {
+                            selectedPowerTierWire = "AUTO"
+                            studioPrefs.edit().putString("selected_power_tier", "AUTO").apply()
+                        },
+                        label = { Text("Auto") },
+                        modifier = Modifier.minimumInteractiveComponentSize().testTag("image_tier_auto")
+                    )
+                    CarbonThinkingTier.entries.forEach { tier ->
+                        FilterChip(
+                            selected = selectedPowerTierWire == tier.wireId,
+                            onClick = {
+                                selectedPowerTierWire = tier.wireId
+                                studioPrefs.edit().putString("selected_power_tier", tier.wireId).apply()
+                                carbonController?.selectCarbonThinkingTier(tier)
+                            },
+                            label = { Text(tier.code) },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("image_tier_${tier.code.lowercase()}")
+                        )
+                    }
+                }
+
+                Text("Engine Mode", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    ImageProviderRouter.SELECTABLE_OPTIONS.forEach { option ->
+                        if (option.id == ImageProviderRouter.GEMINI_BYOK_MODEL_SELECTION && !resolvedByokReady) {
+                            return@forEach
+                        }
+                        FilterChip(
+                            selected = selectedModelId == option.id,
+                            onClick = {
+                                selectedModelId = option.id
+                                studioPrefs.edit().putString("last_selected_model_id", option.id).apply()
+                            },
+                            label = { Text(option.displayLabel) },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("image_engine_${option.tagSuffix}")
+                        )
+                    }
+                }
+
+                Text("Images per Prompt", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    IMAGE_BATCH_COUNTS.forEach { count ->
+                        FilterChip(
+                            selected = carbonState.numberOfImages == count,
+                            onClick = { carbonController?.setNumberOfImages(count) },
+                            label = { Text("x$count") },
+                            modifier = Modifier.minimumInteractiveComponentSize().testTag("image_batch_$count")
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                    value = carbonState.exactText,
+                    onValueChange = { carbonController?.setExactText(it) },
+                    label = { Text("Exact Text in Image (optional)") },
+                    placeholder = { Text("e.g., GRAND OPENING 2026") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth().testTag("image_exact_text_input")
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text(
+                            text = "Transparent Background (RGBA)",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Clean isolated cutout subject with alpha output when supported.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = carbonState.transparentBg,
+                        onCheckedChange = { carbonController?.setTransparentBg(it) },
+                        modifier = Modifier.testTag("image_transparent_switch")
+                    )
+                }
+
+                Spacer(Modifier.height(4.dp))
+                Button(
+                    onClick = { showImageSettingsSheet = false },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .testTag("image_settings_done")
+                ) {
+                    Text("Done", fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    }
+
+    compareCandidatesJobId?.let { cmpJobId ->
+        val candidates = carbonState.candidatesByJobId[cmpJobId].orEmpty()
+        if (candidates.isNotEmpty()) {
+            val compareSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+            ModalBottomSheet(
+                onDismissRequest = { compareCandidatesJobId = null },
+                sheetState = compareSheetState,
+                containerColor = MaterialTheme.colorScheme.background,
+                modifier = Modifier.testTag("image_compare_candidates_sheet")
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 20.dp)
+                        .padding(bottom = 28.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        text = "Compare Fused Engines",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onBackground
+                    )
+                    Text(
+                        text = "Generated in parallel — pick any render to promote it as the primary image.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    candidates.forEachIndexed { idx, candidate ->
+                        val candFile = File(candidate.localFilePath)
+                        Surface(
+                            color = if (candidate.isWinner) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(
+                                    width = if (candidate.isWinner) 2.dp else 1.dp,
+                                    color = if (candidate.isWinner) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                                    shape = RoundedCornerShape(14.dp)
+                                )
+                                .testTag("image_candidate_card_$idx")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                SubcomposeAsyncImage(
+                                    model = candFile,
+                                    contentDescription = candidate.backendLabel,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .size(72.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(MaterialTheme.colorScheme.surface)
+                                )
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = candidate.backendLabel.ifBlank { candidate.modelId },
+                                        style = MaterialTheme.typography.labelLarge,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "Score ${candidate.qualityScore} • ${candidate.latencyMs}ms",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    if (candidate.isWinner) {
+                                        Text(
+                                            text = "Active Winner",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                }
+                                if (!candidate.isWinner) {
+                                    Button(
+                                        onClick = {
+                                            carbonController?.promoteCandidate(cmpJobId, candidate)
+                                            compareCandidatesJobId = null
+                                        },
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("image_candidate_use_$idx")
+                                    ) {
+                                        Text("Use This", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ImageSignInCtaCard(
+    isFirebaseReady: Boolean,
+    isAuthBusy: Boolean,
+    onSignInWithGoogle: () -> Unit,
+    onOpenSettings: (() -> Unit)?
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.primaryContainer,
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f), RoundedCornerShape(14.dp))
+            .testTag("image_signin_cta_card")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                Text(
+                    text = "Unlock $0.00 Cloudflare FLUX HD",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                )
+                Text(
+                    text = if (isFirebaseReady) {
+                        "Sign in with Google for fast watermark-free HD images."
+                    } else {
+                        "Sign in or add a Gateway Token in Settings."
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                )
+            }
+            OutlinedButton(
+                enabled = !isAuthBusy,
+                onClick = onSignInWithGoogle,
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .testTag("image_signin_cta_button")
+            ) {
+                Text(
+                    text = when {
+                        isAuthBusy -> "Signing in..."
+                        isFirebaseReady -> "Sign in with Google"
+                        onOpenSettings != null -> "Connect"
+                        else -> "Sign in with Google"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
     }
 }
 

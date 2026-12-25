@@ -13,7 +13,12 @@
 
 import { collectAllConfiguredSecrets, type GatewayEnv } from "../../providers.js";
 import { redactSecrets } from "../../security.js";
-import type { AdapterPollResult, AdapterSubmitParams, AdapterSubmitResult } from "./adapterTypes.js";
+import {
+  buildUpstreamVideoHttpError,
+  type AdapterPollResult,
+  type AdapterSubmitParams,
+  type AdapterSubmitResult
+} from "./adapterTypes.js";
 
 const DEFAULT_KLING_BASE = "https://api.klingai.com/v1";
 
@@ -37,14 +42,20 @@ export async function submitKlingJob(
       imageRefs.length > 2 ||
       videoRefs.length > 0);
 
-  const modelId = useKling3Omni ? "kling-3.0-omni" : useKling40 ? "kling-4.0" : "kling-4.5-preview";
-  const path = useKling3Omni
-    ? "/omni-video/kling-3.0-omni"
-    : useKling40
-      ? "/omni-video/kling-4.0"
-      : imageRefs.length > 0
-        ? "/image-to-video/kling-4.5-preview"
-        : "/text-to-video/kling-4.5-preview";
+  const envOverride = env.KLING_MODEL_ID?.trim();
+  const modelId =
+    envOverride || (useKling3Omni ? "kling-3.0-omni" : useKling40 ? "kling-4.0" : "kling-4.5-preview");
+  const path = envOverride
+    ? imageRefs.length > 0
+      ? `/image-to-video/${encodeURIComponent(envOverride)}`
+      : `/text-to-video/${encodeURIComponent(envOverride)}`
+    : useKling3Omni
+      ? "/omni-video/kling-3.0-omni"
+      : useKling40
+        ? "/omni-video/kling-4.0"
+        : imageRefs.length > 0
+          ? "/image-to-video/kling-4.5-preview"
+          : "/text-to-video/kling-4.5-preview";
 
   const clampedDur = Math.max(3, Math.min(45, Math.round(params.durationSec)));
   const resolvedRes = params.isDraft ? "480p" : params.resolution === "360p" ? "480p" : params.resolution;
@@ -77,8 +88,12 @@ export async function submitKlingJob(
 
   const rawText = await resp.text();
   if (!resp.ok) {
-    throw new Error(
-      redactSecrets(`Kling HTTP ${resp.status}: ${rawText.slice(0, 260)}`, collectAllConfiguredSecrets(env))
+    throw buildUpstreamVideoHttpError(
+      redactSecrets(`Kling HTTP ${resp.status}: ${rawText.slice(0, 260)}`, collectAllConfiguredSecrets(env)),
+      "kling",
+      modelId,
+      resp.status,
+      rawText
     );
   }
 

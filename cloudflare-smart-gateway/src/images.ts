@@ -145,6 +145,24 @@ function collectReferenceImages(body: ImageGenerationRequestBody): string[] {
   return list.slice(0, 4);
 }
 
+const FLUX_SCHNELL_MAX_PROMPT_CHARS = 2000;
+
+/**
+ * Normalizes prompt whitespace and enforces provider-specific hard prompt limits
+ * (e.g., @cf/black-forest-labs/flux-1-schnell <= 2000 chars on a word boundary).
+ */
+export function sanitizePromptForModel(prompt: string, modelId: string): string {
+  const normalized = prompt.replace(/\s+/g, " ").trim();
+  if (!normalized) return "";
+  if (modelId.toLowerCase().includes("flux-1-schnell") && normalized.length > FLUX_SCHNELL_MAX_PROMPT_CHARS) {
+    const sliced = normalized.slice(0, FLUX_SCHNELL_MAX_PROMPT_CHARS);
+    const lastSpace = sliced.lastIndexOf(" ");
+    const safeCut = lastSpace >= Math.floor(FLUX_SCHNELL_MAX_PROMPT_CHARS * 0.6) ? lastSpace : FLUX_SCHNELL_MAX_PROMPT_CHARS;
+    return sliced.slice(0, safeCut).trim();
+  }
+  return normalized;
+}
+
 function align16(val: number): number {
   const clamped = Math.max(256, Math.min(Math.floor(val), 1280));
   const rounded = Math.round(clamped / 16) * 16;
@@ -274,15 +292,16 @@ export async function handleImageGeneration(
         .filter((m, idx, arr) => arr.indexOf(m) === idx);
 
   const buildInputsForModel = (model: string, modelSeed: number): Record<string, unknown> => {
+    const modelPrompt = sanitizePromptForModel(prompt, model);
     if (model.includes("flux-1-schnell")) {
       return {
-        prompt,
+        prompt: modelPrompt,
         steps: schnellSteps
       };
     }
     if (model.includes("flux-2-dev")) {
       return buildFlux2MultipartInput({
-        prompt,
+        prompt: modelPrompt,
         width: alignedWidth,
         height: alignedHeight,
         seed: modelSeed,
@@ -294,7 +313,7 @@ export async function handleImageGeneration(
     }
     if (model.includes("flux-2-klein")) {
       return buildFlux2MultipartInput({
-        prompt,
+        prompt: modelPrompt,
         width: alignedWidth,
         height: alignedHeight,
         seed: modelSeed,
@@ -305,7 +324,7 @@ export async function handleImageGeneration(
       });
     }
     return {
-      prompt,
+      prompt: modelPrompt,
       width: alignedWidth,
       height: alignedHeight,
       guidance,
@@ -443,12 +462,13 @@ export async function handleMultiModelImageGeneration(
     uniqueModels.map(async (model, idx) => {
       const mStart = nowFn();
       const modelSeed = ((baseSeed + idx * 977) & 0x7fffffff) || 1;
+      const modelPrompt = sanitizePromptForModel(prompt, model);
       let inputs: Record<string, unknown>;
       if (model.includes("flux-1-schnell")) {
-        inputs = { prompt, steps: schnellSteps };
+        inputs = { prompt: modelPrompt, steps: schnellSteps };
       } else if (model.includes("flux-2-dev")) {
         inputs = buildFlux2MultipartInput({
-          prompt,
+          prompt: modelPrompt,
           width: alignedWidth,
           height: alignedHeight,
           seed: modelSeed,
@@ -459,7 +479,7 @@ export async function handleMultiModelImageGeneration(
         });
       } else if (model.includes("flux-2-klein")) {
         inputs = buildFlux2MultipartInput({
-          prompt,
+          prompt: modelPrompt,
           width: alignedWidth,
           height: alignedHeight,
           seed: modelSeed,
@@ -470,7 +490,7 @@ export async function handleMultiModelImageGeneration(
         });
       } else {
         inputs = {
-          prompt,
+          prompt: modelPrompt,
           width: alignedWidth,
           height: alignedHeight,
           guidance,
@@ -501,6 +521,8 @@ export async function handleMultiModelImageGeneration(
         ok: true as const,
         seed: modelSeed,
         mime_type: mimeType,
+        width: alignedWidth,
+        height: alignedHeight,
         latency_ms: Math.max(0, nowFn() - mStart),
         b64_json: parsed.b64
       };
@@ -518,7 +540,28 @@ export async function handleMultiModelImageGeneration(
     };
   });
 
-  const succeededCount = results.filter((r) => r.ok).length;
+  const okResults = results.filter((r): r is Extract<typeof r, { ok: true }> => r.ok);
+  const rankModel = (modelId: string): number => {
+    if (modelId.includes("flux-2-dev")) return 0;
+    if (modelId.includes("lucid-origin")) return 1;
+    if (modelId.includes("flux-2-klein-9b")) return 2;
+    if (modelId.includes("flux-2-klein-4b")) return 3;
+    if (modelId.includes("phoenix-1.0")) return 4;
+    if (modelId.includes("flux-1-schnell")) return 5;
+    return 6;
+  };
+  const sortedOk = [...okResults].sort((a, b) => rankModel(a.model) - rankModel(b.model));
+  const primaryWinner = sortedOk[0] ?? null;
+  const variants = sortedOk.map((r) => ({
+    model_id: r.model,
+    latency_ms: r.latency_ms,
+    width: r.width,
+    height: r.height,
+    mime_type: r.mime_type,
+    b64_json: r.b64_json
+  }));
+
+  const succeededCount = okResults.length;
   const status = succeededCount > 0 ? 200 : 502;
   return jsonResponse(
     {
@@ -530,6 +573,18 @@ export async function handleMultiModelImageGeneration(
       models_succeeded: succeededCount,
       latency_ms: Math.max(0, nowFn() - startMs),
       free_tier: true,
+      primary_model: primaryWinner?.model ?? null,
+      primary_artifact: primaryWinner
+        ? {
+            index: 0,
+            model_id: primaryWinner.model,
+            mime_type: primaryWinner.mime_type,
+            width: primaryWinner.width,
+            height: primaryWinner.height,
+            b64_json: primaryWinner.b64_json
+          }
+        : null,
+      variants,
       results
     },
     status

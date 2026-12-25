@@ -58,13 +58,21 @@ class ImageGenerationWorker(
             val thinkingLevel = com.example.data.models.ThinkingLevelOption.fromStorageKey(
                 inputData.getString(KEY_THINKING_LEVEL)
             )
-            val tierTag = inputData.getString(KEY_CARBON_THINKING_TIER)
-                ?.let { com.example.fusion.CarbonThinkingTier.fromWire(it).code }
-                ?: "L3"
+            val tierTag = (inputData.getString(KEY_CARBON_THINKING_TIER)
+                ?.let { com.example.fusion.CarbonThinkingTier.fromWire(it) }
+                ?: com.example.fusion.CarbonThinkingTier.resolveAutoTier(
+                    prompt = job.prompt,
+                    hasReferences = !job.referenceImagePath.isNullOrBlank(),
+                    exactText = inputData.getString(KEY_EXACT_TEXT)
+                )).code
             val selectedModelId = inputData.getString(KEY_SELECTED_MODEL)
                 ?.trim()
                 ?.takeIf { it.isNotEmpty() }
                 ?: com.example.multimodal.image.ImageProviderRouter.LUMINA_MODEL_AUTO
+            val resolutionTier = inputData.getString(KEY_RESOLUTION_TIER)?.takeIf { it.isNotBlank() } ?: "1K"
+            val outputFormat = inputData.getString(KEY_OUTPUT_FORMAT)?.takeIf { it.isNotBlank() } ?: "png"
+            val transparentBg = inputData.getBoolean(KEY_TRANSPARENT_BG, false)
+            val exactText = inputData.getString(KEY_EXACT_TEXT)?.takeIf { it.isNotBlank() }
             val result = engine.generate(
                 rawPrompt = job.prompt,
                 aspectRatioLabel = job.aspectRatio,
@@ -72,6 +80,11 @@ class ImageGenerationWorker(
                 referenceImagePath = job.referenceImagePath,
                 thinkingLevel = thinkingLevel,
                 selectedModelId = selectedModelId,
+                resolutionTier = resolutionTier,
+                outputFormat = outputFormat,
+                transparentBg = transparentBg,
+                exactText = exactText,
+                autoAdaptiveThinking = true,
                 onStage = { pct, label, brief ->
                     val stageStatus = if (pct < 24) "DEEP_THINKING" else "GENERATING_FRAMES"
                     val taggedLabel = "[$tierTag] $label"
@@ -85,11 +98,24 @@ class ImageGenerationWorker(
 
             if (result.isSuccess) {
                 val out = result.getOrThrow()
+                if (out.parallelCandidates.isNotEmpty()) {
+                    com.example.multimodal.image.LuminaCandidateStore.save(
+                        context = applicationContext,
+                        jobId = jobId,
+                        summary = out.fusedSummary,
+                        candidates = out.parallelCandidates
+                    )
+                }
+                val fusedBadgeSuffix = if (out.parallelCandidates.size > 1) {
+                    " • ${out.parallelCandidates.size} fused"
+                } else {
+                    ""
+                }
                 dao.markCompleted(
                     id = jobId,
                     outputPath = out.file.absolutePath,
                     thumbnailPath = out.file.absolutePath,
-                    modelUsed = out.provenanceChip,
+                    modelUsed = "${out.provenanceChip}$fusedBadgeSuffix",
                     message = out.blueprint.thinkingSummary
                 )
                 Result.success(Data.Builder().putString(KEY_JOB_ID, jobId).build())
@@ -143,6 +169,10 @@ class ImageGenerationWorker(
         const val KEY_THINKING_LEVEL = "thinking_level"
         const val KEY_CARBON_THINKING_TIER = "carbon_thinking_tier"
         const val KEY_SELECTED_MODEL = "selected_model"
+        const val KEY_RESOLUTION_TIER = "resolution_tier"
+        const val KEY_OUTPUT_FORMAT = "output_format"
+        const val KEY_TRANSPARENT_BG = "transparent_bg"
+        const val KEY_EXACT_TEXT = "exact_text"
         const val KEY_ERROR = "error"
         private const val CHANNEL_ID = "super_mixed_media_jobs"
 
@@ -162,18 +192,26 @@ class ImageGenerationWorker(
             jobId: String,
             thinkingLevel: com.example.data.models.ThinkingLevelOption = com.example.data.models.ThinkingLevelOption.AUTO_3_GEAR,
             selectedModelId: String = com.example.multimodal.image.ImageProviderRouter.LUMINA_MODEL_AUTO,
-            carbonThinkingTier: com.example.fusion.CarbonThinkingTier? = null
+            carbonThinkingTier: com.example.fusion.CarbonThinkingTier? = null,
+            resolutionTier: String = "1K",
+            outputFormat: String = "png",
+            transparentBg: Boolean = false,
+            exactText: String? = null
         ): UUID {
             val resolvedTier = carbonThinkingTier ?: com.example.fusion.CarbonThinkingTier.fromThinkingLevelOption(thinkingLevel)
+            val dataBuilder = Data.Builder()
+                .putString(KEY_JOB_ID, jobId)
+                .putString(KEY_THINKING_LEVEL, thinkingLevel.storageKey)
+                .putString(KEY_CARBON_THINKING_TIER, resolvedTier.wireId)
+                .putString(KEY_SELECTED_MODEL, selectedModelId)
+                .putString(KEY_RESOLUTION_TIER, resolutionTier)
+                .putString(KEY_OUTPUT_FORMAT, outputFormat)
+                .putBoolean(KEY_TRANSPARENT_BG, transparentBg)
+            if (!exactText.isNullOrBlank()) {
+                dataBuilder.putString(KEY_EXACT_TEXT, exactText.trim())
+            }
             val req = OneTimeWorkRequestBuilder<ImageGenerationWorker>()
-                .setInputData(
-                    Data.Builder()
-                        .putString(KEY_JOB_ID, jobId)
-                        .putString(KEY_THINKING_LEVEL, thinkingLevel.storageKey)
-                        .putString(KEY_CARBON_THINKING_TIER, resolvedTier.wireId)
-                        .putString(KEY_SELECTED_MODEL, selectedModelId)
-                        .build()
-                )
+                .setInputData(dataBuilder.build())
                 .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
                 .build()
             WorkManager.getInstance(context).enqueueUniqueWork(

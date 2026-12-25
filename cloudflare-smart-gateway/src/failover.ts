@@ -132,16 +132,54 @@ export async function handleChatCompletionsWithFailover(
     );
   }
 
+  const strictProvider = body.strict_provider === true;
+  const resolveRequestedProvider = (): ProviderKey | null => {
+    if (typeof body.preferred_provider === "string" && body.preferred_provider.trim().length > 0) {
+      return normalizeProviderKey(body.preferred_provider);
+    }
+    const rawModel = (body.model ?? "").trim();
+    const slashIdx = rawModel.indexOf("/");
+    if (slashIdx > 0 && !["auto", "coding", "fast", "vision"].includes(rawModel.toLowerCase())) {
+      const byPrefix = normalizeProviderKey(rawModel.slice(0, slashIdx));
+      if (byPrefix) return byPrefix;
+    }
+    if (rawModel.length > 0 && !["auto", "coding", "fast", "vision"].includes(rawModel.toLowerCase())) {
+      const match = FREE_MODEL_REGISTRY.find(
+        (m) => m.id === rawModel || m.aliases?.includes(rawModel)
+      );
+      if (match) return match.provider;
+    }
+    return null;
+  };
+  const requestedProvider = resolveRequestedProvider();
+
   const requiresVision = hasMultimodalImageContent(body.messages);
   const plan = buildFailoverPlan({
     requestedModel: body.model,
     preferredProvider: body.preferred_provider,
     excludeProviders: body.exclude_providers,
     requiresVision,
-    configuredProviders
+    configuredProviders,
+    strictProvider
   });
 
   if (plan.length === 0) {
+    if (strictProvider && requestedProvider) {
+      return jsonResponse(
+        {
+          error: {
+            message: `Requested provider '${requestedProvider}' is unavailable on the Smart Gateway.`,
+            type: "provider_unavailable_on_gateway",
+            requested_provider: requestedProvider
+          }
+        },
+        424,
+        {
+          ...vHeaders,
+          "X-Requested-Provider": requestedProvider
+        }
+      );
+    }
     return jsonResponse(
       {
         error: {
@@ -250,8 +288,13 @@ export async function handleChatCompletionsWithFailover(
             responseHeaders.set("Cache-Control", body.stream ? "no-cache, no-transform" : "no-store");
             responseHeaders.set("X-Gateway-Provider", candidate.provider);
             responseHeaders.set("X-Upstream-Provider", candidate.provider);
+            responseHeaders.set("X-Actual-Provider", candidate.provider);
             responseHeaders.set("X-Gateway-Model", candidate.modelId);
             responseHeaders.set("X-Upstream-Model", candidate.modelId);
+            responseHeaders.set("X-Actual-Model", candidate.modelId);
+            if (requestedProvider) {
+              responseHeaders.set("X-Requested-Provider", requestedProvider);
+            }
             responseHeaders.set("X-Gateway-Reasoning-Applied", currentBuilt.reasoningApplied);
             responseHeaders.set("X-Reasoning-Passed", currentBuilt.hasReasoning ? "true" : "false");
             responseHeaders.set("X-Reasoning-Effort", currentBuilt.reasoningApplied);
@@ -301,7 +344,10 @@ export async function handleChatCompletionsWithFailover(
               {
                 ...vHeaders,
                 "X-Gateway-Provider": candidate.provider,
+                "X-Actual-Provider": candidate.provider,
                 "X-Gateway-Model": candidate.modelId,
+                "X-Actual-Model": candidate.modelId,
+                ...(requestedProvider ? { "X-Requested-Provider": requestedProvider } : {}),
                 "X-Gateway-Reasoning-Applied": currentBuilt.reasoningApplied,
                 "X-Gateway-Max-Tokens": String(currentBuilt.maxTokens),
                 "X-Gateway-Fallback-Count": String(fallbackCount),
@@ -336,7 +382,10 @@ export async function handleChatCompletionsWithFailover(
             {
               ...vHeaders,
               "X-Gateway-Provider": candidate.provider,
+              "X-Actual-Provider": candidate.provider,
               "X-Gateway-Model": candidate.modelId,
+              "X-Actual-Model": candidate.modelId,
+              ...(requestedProvider ? { "X-Requested-Provider": requestedProvider } : {}),
               "X-Gateway-Reasoning-Applied": currentBuilt.reasoningApplied,
               "X-Gateway-Max-Tokens": String(currentBuilt.maxTokens),
               "X-Gateway-Fallback-Count": String(fallbackCount),
@@ -354,6 +403,28 @@ export async function handleChatCompletionsWithFailover(
         }
       }
     }
+  }
+
+  if (strictProvider && requestedProvider) {
+    return jsonResponse(
+      {
+        error: {
+          message: redactSecrets(
+            `Requested provider '${requestedProvider}' failed on the Smart Gateway (${failureNotes.join("; ")}).`,
+            secrets
+          ),
+          type: "provider_unavailable_on_gateway",
+          requested_provider: requestedProvider
+        }
+      },
+      424,
+      {
+        ...vHeaders,
+        "X-Requested-Provider": requestedProvider,
+        "X-Gateway-Fallback-Count": String(fallbackCount),
+        "X-Gateway-Latency-Ms": String(Math.max(0, nowFn() - startMs))
+      }
+    );
   }
 
   return jsonResponse(

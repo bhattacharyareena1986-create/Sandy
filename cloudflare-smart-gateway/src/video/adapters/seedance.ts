@@ -7,7 +7,12 @@
 
 import { collectAllConfiguredSecrets, type GatewayEnv } from "../../providers.js";
 import { redactSecrets } from "../../security.js";
-import type { AdapterPollResult, AdapterSubmitParams, AdapterSubmitResult } from "./adapterTypes.js";
+import {
+  buildUpstreamVideoHttpError,
+  type AdapterPollResult,
+  type AdapterSubmitParams,
+  type AdapterSubmitResult
+} from "./adapterTypes.js";
 
 const DEFAULT_BYTEPLUS_BASE = "https://ark.ap-southeast.bytepluses.com/api/v3";
 export const SEEDANCE_PRIMARY_MODEL = "dreamina-seedance-2-6-261215";
@@ -32,12 +37,13 @@ export async function submitSeedanceJob(
     throw new Error("Seedance supports max 30 reference images, 10 videos, and 10 audio tracks.");
   }
 
+  const envOverride = env.SEEDANCE_MODEL_ID?.trim();
   const needs25Fallback =
     params.modelId === SEEDANCE_FALLBACK_MODEL ||
     imageRefs.length > 10 ||
     videoRefs.length > 3 ||
     audioRefs.length > 3;
-  const chosenModel = needs25Fallback ? SEEDANCE_FALLBACK_MODEL : SEEDANCE_PRIMARY_MODEL;
+  const chosenModel = envOverride || (needs25Fallback ? SEEDANCE_FALLBACK_MODEL : SEEDANCE_PRIMARY_MODEL);
 
   const durationSec = Math.max(3, Math.min(30, Math.round(params.durationSec)));
   const resolution = params.isDraft
@@ -84,8 +90,12 @@ export async function submitSeedanceJob(
 
   const rawText = await resp.text();
   if (!resp.ok) {
-    throw new Error(
-      redactSecrets(`Seedance HTTP ${resp.status}: ${rawText.slice(0, 260)}`, collectAllConfiguredSecrets(env))
+    throw buildUpstreamVideoHttpError(
+      redactSecrets(`Seedance HTTP ${resp.status}: ${rawText.slice(0, 260)}`, collectAllConfiguredSecrets(env)),
+      "seedance",
+      modelUsed,
+      resp.status,
+      rawText
     );
   }
   const json = JSON.parse(rawText) as Record<string, unknown>;

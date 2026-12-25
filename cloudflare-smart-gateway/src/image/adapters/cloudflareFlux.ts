@@ -1,15 +1,20 @@
 /**
  * Tier 0 ($0.00 Free) Cloudflare Workers AI Image Adapter.
  * Uses env.AI binding directly for:
- *  - @cf/black-forest-labs/flux-1-schnell (JSON in: { prompt, width, height, steps 4..8, seed }, divisible by 8)
+ *  - @cf/black-forest-labs/flux-1-schnell (JSON strictly: { prompt (<=2000 chars), steps 1..8 })
  *  - @cf/black-forest-labs/flux-2-klein-4b / 9b / flux-2-dev (multipart FormData wrapped in Response)
  *  - @cf/leonardo/lucid-origin / phoenix-1.0 (JSON with guidance, num_steps, seed)
+ *
+ * Partner models automatically fall back to @cf/black-forest-labs/flux-1-schnell on
+ * Neurons/429/upstream error/empty bytes and surface `fallback_model_used` in metadata.
  */
 
-import { buildFlux2MultipartInput, detectImageMimeFromBytes } from "../../images.js";
+import { buildFlux2MultipartInput, detectImageMimeFromBytes, sanitizePromptForModel } from "../../images.js";
 import type { GatewayEnv } from "../../providers.js";
 import type { GeneratedImageArtifact } from "../types.js";
 import { bytesToB64, resolveDimensionsForAspect, stripDataUri, type ImageAdapterGenerateParams, type ImageAdapterResult } from "./adapterTypes.js";
+
+const SCHNELL_FALLBACK_MODEL = "@cf/black-forest-labs/flux-1-schnell";
 
 function extractBytesAndB64(result: unknown): { b64: string; mime: string } | null {
   if (typeof result === "string" && result.trim().length > 0) {
@@ -37,6 +42,48 @@ function extractBytesAndB64(result: unknown): { b64: string; mime: string } | nu
   return null;
 }
 
+function buildPayloadForModel(
+  modelId: string,
+  params: ImageAdapterGenerateParams,
+  width: number,
+  height: number,
+  iterSeed: number,
+  refs: string[]
+): Record<string, unknown> {
+  const sanitizedPrompt = sanitizePromptForModel(params.prompt, modelId);
+
+  if (modelId.includes("flux-2")) {
+    const isKlein = modelId.includes("klein");
+    const steps = Math.max(4, Math.min(28, params.steps ?? (isKlein ? 4 : 20)));
+    return buildFlux2MultipartInput({
+      prompt: sanitizedPrompt,
+      width,
+      height,
+      seed: iterSeed,
+      guidance: params.guidance ?? 4.5,
+      includeSteps: !isKlein,
+      steps,
+      refImagesB64: refs
+    });
+  }
+  if (modelId.includes("flux-1-schnell")) {
+    const steps = Math.max(1, Math.min(8, params.steps ?? 4));
+    return {
+      prompt: sanitizedPrompt,
+      steps
+    };
+  }
+  // @cf/leonardo/lucid-origin or phoenix-1.0
+  return {
+    prompt: sanitizedPrompt,
+    width,
+    height,
+    guidance: params.guidance ?? 6.5,
+    num_steps: Math.max(8, Math.min(35, params.steps ?? 24)),
+    seed: iterSeed
+  };
+}
+
 export async function generateWithCloudflareFlux(
   env: GatewayEnv,
   params: ImageAdapterGenerateParams
@@ -45,7 +92,7 @@ export async function generateWithCloudflareFlux(
     throw new Error("Cloudflare Workers AI binding (env.AI) is not attached.");
   }
 
-  const requestedModel = params.modelId || "@cf/black-forest-labs/flux-1-schnell";
+  const requestedModel = params.modelId || SCHNELL_FALLBACK_MODEL;
   const count = Math.max(1, Math.min(4, params.numberOfImages || 1));
   const { width, height } = resolveDimensionsForAspect(params.aspectRatio, 1024, 16);
   const refs = params.references
@@ -54,61 +101,48 @@ export async function generateWithCloudflareFlux(
     .slice(0, 4);
 
   const artifacts: GeneratedImageArtifact[] = [];
+  let activeModel = requestedModel;
+  let fallbackModelUsed: string | undefined;
+  let fallbackReason: string | undefined;
 
   for (let i = 0; i < count; i++) {
     const iterSeed = ((params.seed ?? (Date.now() & 0x7fffffff)) + i * 7919) & 0x7fffffff || 1;
-    let payload: Record<string, unknown>;
+    let decoded: { b64: string; mime: string } | null = null;
 
-    if (requestedModel.includes("flux-2")) {
-      const steps = Math.max(4, Math.min(28, params.steps ?? (requestedModel.includes("klein") ? 4 : 20)));
-      payload = buildFlux2MultipartInput({
-        prompt: params.prompt,
-        width,
-        height,
-        seed: iterSeed,
-        guidance: params.guidance ?? 4.5,
-        includeSteps: true,
-        steps,
-        refImagesB64: refs
-      });
-    } else if (requestedModel.includes("flux-1-schnell")) {
-      const steps = Math.max(4, Math.min(8, params.steps ?? 6));
-      payload = {
-        prompt: params.prompt,
-        width,
-        height,
-        steps,
-        seed: iterSeed
-      };
-    } else {
-      // @cf/leonardo/lucid-origin or phoenix-1.0
-      payload = {
-        prompt: params.prompt,
-        width,
-        height,
-        guidance: params.guidance ?? 6.5,
-        num_steps: Math.max(8, Math.min(35, params.steps ?? 24)),
-        seed: iterSeed
-      };
+    try {
+      const payload = buildPayloadForModel(activeModel, params, width, height, iterSeed, refs);
+      const raw = await env.AI.run(activeModel, payload);
+      decoded = extractBytesAndB64(raw);
+      if (!decoded) {
+        throw new Error(`Workers AI (${activeModel}) returned empty image bytes.`);
+      }
+    } catch (primaryErr) {
+      if (activeModel.includes("flux-1-schnell")) {
+        throw primaryErr;
+      }
+      fallbackReason = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+      activeModel = SCHNELL_FALLBACK_MODEL;
+      fallbackModelUsed = SCHNELL_FALLBACK_MODEL;
+      const fallbackPayload = buildPayloadForModel(activeModel, params, width, height, iterSeed, refs);
+      const fallbackRaw = await env.AI.run(activeModel, fallbackPayload);
+      decoded = extractBytesAndB64(fallbackRaw);
+      if (!decoded) {
+        throw new Error(`Workers AI fallback (${activeModel}) returned empty image bytes after ${requestedModel} failed: ${fallbackReason}`);
+      }
     }
 
-    const raw = await env.AI.run(requestedModel, payload);
-    const decoded = extractBytesAndB64(raw);
-    if (!decoded) {
-      throw new Error(`Workers AI (${requestedModel}) returned empty image bytes.`);
-    }
     artifacts.push({
       index: i,
       mime_type: decoded.mime,
       b64_json: decoded.b64,
-      width,
-      height
+      width: activeModel.includes("flux-1-schnell") ? undefined : width,
+      height: activeModel.includes("flux-1-schnell") ? undefined : height
     });
   }
 
   return {
     provider: "cloudflare_flux",
-    model_id: requestedModel,
+    model_id: activeModel,
     artifacts,
     request_metadata: {
       tier: "tier_0_free",
@@ -116,7 +150,9 @@ export async function generateWithCloudflareFlux(
       width,
       height,
       divisible_by_8: width % 8 === 0 && height % 8 === 0,
-      used_multipart_formdata: requestedModel.includes("flux-2")
+      used_multipart_formdata: activeModel.includes("flux-2"),
+      original_requested_model: requestedModel,
+      ...(fallbackModelUsed ? { fallback_model_used: fallbackModelUsed, fallback_reason: fallbackReason } : {})
     }
   };
 }

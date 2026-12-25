@@ -82,7 +82,10 @@ data class ProviderUiItem(
     val isConfigured: Boolean,
     val maskedKeyPreview: String?,
     val isTesting: Boolean = false,
-    val lastTestResult: ConnectionTestResult? = null
+    val lastTestResult: ConnectionTestResult? = null,
+    val isByokActive: Boolean = false,
+    val isGatewayVerified: Boolean = false,
+    val connectionStatusLabel: String = "Unverified / Not Configured"
 )
 
 data class FormulaSubModelStatusUi(
@@ -207,7 +210,10 @@ class SettingsViewModel(
     private val workspaceBackupManager: WorkspaceBackupManager? = null,
     private val preferencesSyncUpdater: ((AppPreferences) -> AppPreferences) -> Unit = {},
     private val carbonVideoRepository: com.example.multimodal.video.CarbonVideoRepository? = null,
-    private val carbonImageRepository: com.example.multimodal.image.CarbonImageRepository? = null
+    private val carbonImageRepository: com.example.multimodal.image.CarbonImageRepository? = null,
+    private val onGoogleSignInActivated: (suspend () -> GatewayVerificationResult?)? = null,
+    private val activeModelHealthManager: com.example.orchestration.ActiveModelHealthManager? = null,
+    private val modelCooldownRegistry: com.example.quota.ModelCooldownRegistry? = null
 ) : ViewModel() {
 
     private val probeResultsByModel = mutableMapOf<String, ModelProbeResult>()
@@ -310,6 +316,9 @@ class SettingsViewModel(
             viewModelScope.launch {
                 gw.verificationFlow.collect { vRes ->
                     _uiState.update { it.copy(gatewayVerification = vRes) }
+                    if (vRes?.ok == true) {
+                        refreshAll()
+                    }
                 }
             }
             viewModelScope.launch {
@@ -338,6 +347,7 @@ class SettingsViewModel(
         providerManager.refreshConfigurationStates()
         val configured = providerManager.getConfiguredProviders()
         quotaRecoveryManager?.recomputeUnifiedAvailability(configured)
+        val gatewayActive = providerManager.isSmartGatewayActive()
         val providerItems = listOf(
             HostingProvider.FIREBASE_AI_LOGIC,
             HostingProvider.GROQ,
@@ -355,14 +365,25 @@ class SettingsViewModel(
             } else {
                 null
             }
-            val isConf = !rawKey.isNullOrBlank() || (provider in configured)
+            val hasLocalKey = !rawKey.isNullOrBlank() ||
+                (provider == HostingProvider.FIREBASE_AI_LOGIC && providerManager.isDirectGeminiFallbackAvailable())
+            val isGwVerified = gatewayActive && providerManager.isProviderConfirmedOnGateway(provider)
+            val isConf = hasLocalKey || isGwVerified || (provider in configured)
+            val statusLabel = when {
+                hasLocalKey -> "BYOK Active"
+                isGwVerified -> "Gateway Verified"
+                else -> "Unverified / Not Configured"
+            }
             val existing = _uiState.value.providers.find { it.provider == provider }
             ProviderUiItem(
                 provider = provider,
                 isConfigured = isConf,
                 maskedKeyPreview = rawKey?.let { maskSecret(it) },
                 isTesting = existing?.isTesting ?: false,
-                lastTestResult = existing?.lastTestResult
+                lastTestResult = existing?.lastTestResult,
+                isByokActive = hasLocalKey,
+                isGatewayVerified = isGwVerified,
+                connectionStatusLabel = statusLabel
             )
         }
         val ranked = performanceEvaluator?.getTopRankedIndividualModels(
@@ -394,12 +415,16 @@ class SettingsViewModel(
         ).map { provider ->
             val rawKey = credentialStore.getApiKey(provider)
             val existing = _uiState.value.officialFrontierProviders.find { it.provider == provider }
+            val hasKey = !rawKey.isNullOrBlank()
             ProviderUiItem(
                 provider = provider,
-                isConfigured = !rawKey.isNullOrBlank(),
+                isConfigured = hasKey,
                 maskedKeyPreview = rawKey?.let { maskSecret(it) },
                 isTesting = existing?.isTesting ?: false,
-                lastTestResult = existing?.lastTestResult
+                lastTestResult = existing?.lastTestResult,
+                isByokActive = hasKey,
+                isGatewayVerified = false,
+                connectionStatusLabel = if (hasKey) "BYOK Active" else "Unverified / Not Configured"
             )
         }
         val paidGeminiRaw = credentialStore.getPaidGeminiKey()
@@ -757,8 +782,32 @@ class SettingsViewModel(
         _uiState.update { it.copy(honestReportMarkdown = null) }
     }
 
+    private fun resetProviderHealthAndCooldowns(provider: HostingProvider) {
+        val affectedProviders = if (
+            provider == HostingProvider.GEMINI_PLATFORM_DIRECT ||
+            provider == HostingProvider.FIREBASE_AI_LOGIC
+        ) {
+            listOf(HostingProvider.FIREBASE_AI_LOGIC, HostingProvider.GEMINI_PLATFORM_DIRECT)
+        } else {
+            listOf(provider)
+        }
+        affectedProviders.forEach { target ->
+            activeModelHealthManager?.resetProviderHealth(target)
+            val modelIds = modelRegistry.getModelsByProvider(target).map { it.internalId }
+            modelCooldownRegistry?.clearModels(modelIds)
+            if (!target.isCommercialProvider) {
+                quotaRecoveryManager?.let { qrm ->
+                    viewModelScope.launch {
+                        qrm.markProviderRecovered(target, providerManager.getConfiguredProviders())
+                    }
+                }
+            }
+        }
+    }
+
     fun saveProviderKey(provider: HostingProvider, rawKey: String) {
         credentialStore.saveApiKey(provider, rawKey)
+        resetProviderHealthAndCooldowns(provider)
         refreshAll()
         _uiState.update {
             it.copy(feedbackBanner = "Saved ${provider.displayName} key to Android Keystore.")
@@ -783,6 +832,7 @@ class SettingsViewModel(
 
     fun savePaidGeminiKey(rawKey: String) {
         credentialStore.savePaidGeminiKey(rawKey)
+        resetProviderHealthAndCooldowns(HostingProvider.GEMINI_PLATFORM_DIRECT)
         refreshAll()
         _uiState.update {
             it.copy(feedbackBanner = "Saved official Google AI Studio billing key to Android Keystore.")
@@ -844,6 +894,7 @@ class SettingsViewModel(
         } else {
             credentialStore.saveApiKey(provider, clean)
         }
+        resetProviderHealthAndCooldowns(provider)
         refreshAll()
         val label = com.example.security.ApiKeyPrefixDetector.friendlyLabel(provider)
         val activeCount = _uiState.value.activeFusedModelsCount
@@ -1130,10 +1181,26 @@ class SettingsViewModel(
                     val email = user.email.orEmpty()
                     preferencesRepository.setUserProfileForUid(user.uid, name, email)
                     runCatching { firestoreSyncRepository?.syncWithCloudVault(user.uid) }
+                    val activationVerify = runCatching {
+                        onGoogleSignInActivated?.invoke()
+                    }.getOrNull()
+                    if (onGoogleSignInActivated == null && providerManager.smartGatewayAdapter != null) {
+                        testGatewayAndSyncModels()
+                    } else {
+                        refreshAll()
+                    }
+                    val gwNote = if (activationVerify?.ok == true) {
+                        " • Smart Gateway connected (${activationVerify.activeProviderCount} provider(s))"
+                    } else {
+                        ""
+                    }
                     _uiState.update {
                         it.copy(
                             isLinkingGoogle = false,
-                            feedbackBanner = "Linked Google Account ($email). All local chats and projects remain intact."
+                            gatewayVerification = activationVerify ?: it.gatewayVerification,
+                            gatewayActivationStatus = providerManager.smartGatewayAdapter?.activationStatusFlow?.value
+                                ?: it.gatewayActivationStatus,
+                            feedbackBanner = "Linked Google Account ($email)$gwNote. All local chats and projects remain intact."
                         )
                     }
                 }
@@ -1541,7 +1608,10 @@ class SettingsViewModel(
         private val workspaceBackupManager: WorkspaceBackupManager? = null,
         private val preferencesSyncUpdater: ((AppPreferences) -> AppPreferences) -> Unit = {},
         private val carbonVideoRepository: com.example.multimodal.video.CarbonVideoRepository? = null,
-        private val carbonImageRepository: com.example.multimodal.image.CarbonImageRepository? = null
+        private val carbonImageRepository: com.example.multimodal.image.CarbonImageRepository? = null,
+        private val onGoogleSignInActivated: (suspend () -> GatewayVerificationResult?)? = null,
+        private val activeModelHealthManager: com.example.orchestration.ActiveModelHealthManager? = null,
+        private val modelCooldownRegistry: com.example.quota.ModelCooldownRegistry? = null
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -1571,7 +1641,10 @@ class SettingsViewModel(
                 workspaceBackupManager = workspaceBackupManager,
                 preferencesSyncUpdater = preferencesSyncUpdater,
                 carbonVideoRepository = carbonVideoRepository,
-                carbonImageRepository = carbonImageRepository
+                carbonImageRepository = carbonImageRepository,
+                onGoogleSignInActivated = onGoogleSignInActivated,
+                activeModelHealthManager = activeModelHealthManager,
+                modelCooldownRegistry = modelCooldownRegistry
             ) as T
         }
     }
@@ -1616,6 +1689,8 @@ class SettingsViewModel(
 
     fun setConnectionMode(mode: ConnectionMode) {
         preferencesSyncUpdater { it.copy(connectionMode = mode) }
+        activeModelHealthManager?.resetAllHealth()
+        modelCooldownRegistry?.clearAll()
         refreshAll()
         viewModelScope.launch {
             preferencesRepository.setConnectionMode(mode)
@@ -1759,7 +1834,8 @@ class SettingsViewModel(
                         append(verify.message)
                         append(" • ")
                     } else if (verify != null && verify.message.isNotBlank()) {
-                        append("Stage ${verify.failedStage ?: "?"}/5 Failed: ${verify.message} • ")
+                        append(verify.formatFailureHeadline())
+                        append(" • ")
                     }
                     append(health.message)
                     append(" • $activeCount model(s) ready")
@@ -1819,7 +1895,7 @@ class SettingsViewModel(
                         feedbackBanner = if (verify?.ok == true) {
                             "${verify.message} • ${result.message}"
                         } else if (verify != null) {
-                            "Stage ${verify.failedStage ?: "?"}/5 Failed: ${verify.message}"
+                            verify.formatFailureHeadline()
                         } else {
                             result.message
                         }

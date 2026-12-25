@@ -198,6 +198,41 @@ enum class CarbonThinkingTier(
             ThinkingLevelOption.HIGH -> L4_SUPER_CRITICAL_THINK
             ThinkingLevelOption.EXTREME_SUPER_POWERFUL -> L6_ULTIMATE_MAXIMUM_THINK
         }
+
+        /**
+         * Zero-Friction Auto-Inbuilt Best Mode: automatically scales L1-L7 director depth
+         * based on prompt complexity, attached references, typography lock, and duration.
+         */
+        fun resolveAutoTier(
+            prompt: String,
+            hasReferences: Boolean = false,
+            exactText: String? = null,
+            durationSec: Int = 8,
+            isVideo: Boolean = false
+        ): CarbonThinkingTier {
+            val clean = prompt.trim()
+            if (clean.isEmpty()) return L3_CRITICAL_THINK
+            val lower = clean.lowercase()
+            val words = clean.split(Regex("\\s+")).count { it.isNotBlank() }
+            val hasTypography = !exactText.isNullOrBlank() ||
+                listOf("poster", "logo", "title", "typography", "banner", "sign", "text").any { it in lower }
+            val hasCinemaCues = listOf(
+                "storyboard", "multi-scene", "chapter", "sequence", "character",
+                "continuity", "cinematic", "photorealistic", "volumetric", "8k", "4k", "anamorphic"
+            ).any { it in lower }
+
+            return when {
+                (isVideo && durationSec >= 60 && (hasReferences || words >= 10 || hasCinemaCues)) ||
+                    (hasReferences && hasCinemaCues && words >= 12) -> L7_OMNI_FUSION
+                (hasReferences && words >= 8) || (isVideo && durationSec >= 120) ||
+                    (words >= 22 && hasCinemaCues) -> L6_ULTIMATE_MAXIMUM_THINK
+                hasTypography || hasReferences || (hasCinemaCues && words >= 8) || words >= 18 -> L5_MAXIMUM_THINK
+                words >= 12 || clean.length >= 65 -> L4_SUPER_CRITICAL_THINK
+                words >= 7 || clean.length >= 34 -> L3_CRITICAL_THINK
+                words >= 4 || clean.length >= 16 -> L2_HIGH_THINK
+                else -> L1_HIGH_BASELINE
+            }
+        }
     }
 }
 

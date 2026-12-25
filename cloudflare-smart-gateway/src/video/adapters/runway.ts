@@ -5,7 +5,12 @@
 
 import { collectAllConfiguredSecrets, type GatewayEnv } from "../../providers.js";
 import { redactSecrets } from "../../security.js";
-import type { AdapterPollResult, AdapterSubmitParams, AdapterSubmitResult } from "./adapterTypes.js";
+import {
+  buildUpstreamVideoHttpError,
+  type AdapterPollResult,
+  type AdapterSubmitParams,
+  type AdapterSubmitResult
+} from "./adapterTypes.js";
 
 const DEFAULT_RUNWAY_BASE = "https://api.dev.runwayml.com/v1";
 
@@ -19,7 +24,7 @@ export async function submitRunwayJob(
     throw new Error("RUNWAY_API_KEY is not configured on Cloudflare Worker.");
   }
   const baseUrl = (env.RUNWAY_BASE_URL?.trim() || DEFAULT_RUNWAY_BASE).replace(/\/+$/, "");
-  const modelId = params.modelId?.trim() || "gen-4.5";
+  const modelId = env.RUNWAY_MODEL_ID?.trim() || params.modelId?.trim() || "gen-4.5";
   const imageRef = params.references.find((r) => r.type === "image");
 
   const payload: Record<string, unknown> = {
@@ -45,8 +50,12 @@ export async function submitRunwayJob(
 
   const rawText = await resp.text();
   if (!resp.ok) {
-    throw new Error(
-      redactSecrets(`Runway HTTP ${resp.status}: ${rawText.slice(0, 260)}`, collectAllConfiguredSecrets(env))
+    throw buildUpstreamVideoHttpError(
+      redactSecrets(`Runway HTTP ${resp.status}: ${rawText.slice(0, 260)}`, collectAllConfiguredSecrets(env)),
+      "runway",
+      modelId,
+      resp.status,
+      rawText
     );
   }
   const json = JSON.parse(rawText) as Record<string, unknown>;

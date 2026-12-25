@@ -83,16 +83,16 @@ class V3AuditBenchmarkQuotaPreviewTest {
     fun `native thinking adapter enforces model-specific thinkingLevel reasoning_effort groq parsed and power compounding`() {
         val registry = ModelRegistry()
 
-        // Gemini 4 Hydrogen supports LOW/MEDIUM/HIGH (never MINIMAL even in NORMAL + DEFAULT)
-        val geminiHydrogen = registry.getModelById("firebase_gemini_4_hydrogen")!!
-        val proNormal = NativeThinkingAdapter.resolveForModel(geminiHydrogen, ThinkingMode.NORMAL, PowerStop.DEFAULT)
+        // Gemini 2.5 Pro supports LOW/MEDIUM/HIGH (never MINIMAL even in NORMAL + DEFAULT)
+        val geminiPro = registry.getModelById("firebase_gemini_2_5_pro")!!
+        val proNormal = NativeThinkingAdapter.resolveForModel(geminiPro, ThinkingMode.NORMAL, PowerStop.DEFAULT)
         assertEquals(ThinkingLevel.LOW, proNormal.firebaseThinkingLevel)
 
-        val proExtreme = NativeThinkingAdapter.resolveForModel(geminiHydrogen, ThinkingMode.SUPER_EXTREME, PowerStop.ULTIMATE_MAX_POWER)
+        val proExtreme = NativeThinkingAdapter.resolveForModel(geminiPro, ThinkingMode.SUPER_EXTREME, PowerStop.ULTIMATE_MAX_POWER)
         assertEquals(ThinkingLevel.HIGH, proExtreme.firebaseThinkingLevel)
 
-        // Gemini 3.5 Flash-Lite supports MINIMAL on NORMAL + DEFAULT
-        val flashLite = registry.getModelById("firebase_gemini_3_5_flash_lite")!!
+        // Gemini 2.5 Flash-Lite supports MINIMAL on NORMAL + DEFAULT
+        val flashLite = registry.getModelById("firebase_gemini_2_5_flash_lite")!!
         val liteNormal = NativeThinkingAdapter.resolveForModel(flashLite, ThinkingMode.NORMAL, PowerStop.DEFAULT)
         assertEquals(ThinkingLevel.MINIMAL, liteNormal.firebaseThinkingLevel)
 
@@ -114,11 +114,11 @@ class V3AuditBenchmarkQuotaPreviewTest {
         assertEquals("high", gptMaxPower.openAiReasoningEffort)
         assertEquals("low", NativeThinkingAdapter.resolveForModel(gptOss, ThinkingMode.NORMAL, PowerStop.DEFAULT).openAiReasoningEffort)
 
-        // Nemotron Nano uses OpenRouter reasoning={"enabled":true}
-        val nemotronNano = registry.getModelById("openrouter_nemotron_nano_reasoning_free")!!
-        val nanoHigh = NativeThinkingAdapter.resolveForModel(nemotronNano, ThinkingMode.HIGH)
-        assertTrue(nanoHigh.openRouterReasoningEnabled)
-        assertNull(nanoHigh.openAiReasoningEffort)
+        // DeepSeek R1 Free uses OpenRouter reasoning={"enabled":true}
+        val deepSeekR1 = registry.getModelById("openrouter_deepseek_r1_free")!!
+        val r1High = NativeThinkingAdapter.resolveForModel(deepSeekR1, ThinkingMode.HIGH)
+        assertTrue(r1High.openRouterReasoningEnabled)
+        assertNull(r1High.openAiReasoningEffort)
     }
 
     @Test
@@ -191,8 +191,8 @@ class V3AuditBenchmarkQuotaPreviewTest {
 
     @Test
     fun `controlled benchmark engine records honest measured score and tracks unconfigured models`() = runBlocking {
-        // Groq has 3 active stable models, each runs 3 benchmark tasks = 9 mock responses
-        repeat(3) {
+        // Groq has 4 active stable models, each runs 3 benchmark tasks = 12 mock responses
+        repeat(4) {
             server.enqueue(MockResponse().setResponseCode(200).setBody("""{"choices":[{"message":{"content":"x = 7"}}]}"""))
             server.enqueue(MockResponse().setResponseCode(200).setBody("""{"choices":[{"message":{"content":"{\"language\":\"Kotlin\",\"cost\":0}"}}]}"""))
             server.enqueue(MockResponse().setResponseCode(200).setBody("""{"choices":[{"message":{"content":"fun isEven(n: Int): Boolean = n % 2 == 0"}}]}"""))
@@ -219,7 +219,7 @@ class V3AuditBenchmarkQuotaPreviewTest {
         assertEquals(100, groqSummary.measuredAccuracyPct)
         assertNotNull(evaluator.getLiveBenchmark("groq_openai_gpt_oss_120b"))
 
-        val unconfiguredSummary = summaries.first { it.modelInternalId == "openrouter_nemotron_3_ultra_free" }
+        val unconfiguredSummary = summaries.first { it.modelInternalId == "openrouter_deepseek_r1_free" }
         assertFalse(unconfiguredSummary.isLiveTested)
     }
 

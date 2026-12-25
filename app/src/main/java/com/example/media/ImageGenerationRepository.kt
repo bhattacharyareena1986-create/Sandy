@@ -1,6 +1,7 @@
 package com.example.media
 
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.util.Base64
 import com.example.providers.GatewayAuthCredential
 import com.example.providers.SmartGatewayAdapter
@@ -61,13 +62,14 @@ class ImageGenerationRepository(
     private val credentialStore: SecureCredentialStore,
     private val gatewayBaseUrlProvider: () -> String,
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .writeTimeout(20, TimeUnit.SECONDS)
-        .callTimeout(30, TimeUnit.SECONDS)
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(120, TimeUnit.SECONDS)
+        .callTimeout(150, TimeUnit.SECONDS)
         .build(),
     private val authCredentialProvider: (suspend (forceRefresh: Boolean) -> GatewayAuthCredential?)? = null
 ) {
+    internal val configuredHttpClient: OkHttpClient get() = httpClient
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
     private class ProxyHttpException(
@@ -261,7 +263,9 @@ class ImageGenerationRepository(
             val b64 = json.optJSONArray("data")?.optJSONObject(0)?.optString("b64_json").orEmpty()
             if (b64.isBlank()) error("Proxy returned empty image data.")
             val usedModel = json.optString("model_used").ifBlank { modelId }
-            return Base64.decode(b64, Base64.DEFAULT) to usedModel
+            val decodedBytes = Base64.decode(b64, Base64.DEFAULT)
+            if (decodedBytes.isEmpty()) error("Proxy returned 0 decoded image bytes.")
+            return decodedBytes to usedModel
         }
     }
 
@@ -351,6 +355,12 @@ class ImageGenerationRepository(
     }
 
     private fun writeImageBytes(bytes: ByteArray): File {
+        require(bytes.isNotEmpty()) { "Generated image payload is empty (0 bytes)." }
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+        require(opts.outWidth > 0 && opts.outHeight > 0) {
+            "Corrupted or unreadable image payload (${opts.outWidth}x${opts.outHeight})."
+        }
         val ext = com.example.multimodal.image.ImageProviderRouter.detectImageExtension(bytes)
         val outFile = File(MediaExportHelper.imagesDir(context), "img_${UUID.randomUUID()}.$ext")
         FileOutputStream(outFile).use { it.write(bytes) }

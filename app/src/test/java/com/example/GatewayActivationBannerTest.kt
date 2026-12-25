@@ -291,6 +291,37 @@ class GatewayActivationBannerTest {
     }
 
     @Test
+    fun `formatFailureHeadline never prints Stage question-mark or Stage 7 over 5`() {
+        val preflightUnauthed = com.example.providers.GatewayVerificationResult(
+            ok = false,
+            failedStage = null,
+            message = "Sign in with Google or configure a Gateway Client Token first."
+        )
+        assertEquals(
+            "Sign in with Google or configure a Gateway Client Token first.",
+            preflightUnauthed.formatFailureHeadline()
+        )
+        assertFalse(preflightUnauthed.formatFailureHeadline().contains("/5"))
+
+        val outOfBoundsStage = com.example.providers.GatewayVerificationResult(
+            ok = false,
+            failedStage = 7,
+            message = "Sign in with Google or configure a Gateway Client Token first."
+        )
+        assertFalse(outOfBoundsStage.formatFailureHeadline().contains("7/5"))
+
+        val validStage4 = com.example.providers.GatewayVerificationResult(
+            ok = false,
+            failedStage = 4,
+            message = "Blocked by \$0.00 Free-Only policy"
+        )
+        assertEquals(
+            "Stage 4/5 Failed: Blocked by \$0.00 Free-Only policy",
+            validStage4.formatFailureHeadline()
+        )
+    }
+
+    @Test
     @Config(sdk = [36], qualifiers = "w411dp-h891dp")
     fun `SettingsScreen Re-verify Now triggers SettingsViewModel live probe and displays Your all API key was activated`() {
         val context = ApplicationProvider.getApplicationContext<Context>()

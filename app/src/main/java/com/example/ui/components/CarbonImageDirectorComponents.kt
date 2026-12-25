@@ -212,11 +212,11 @@ fun CarbonImageRoutingBar(
                 else -> "cloudflare_flux"
             }
             val isReady = configuredMap[providerId] ?: !mode.isPaidTier
-            val label = if (!isReady && mode.isPaidTier) "${mode.displayLabel} (Key Off)" else mode.displayLabel
+            if (!isReady && mode.isPaidTier) return@forEach
             FilterChip(
                 selected = selectedMode == mode,
                 onClick = { onSelectMode(mode) },
-                label = { Text(label, style = MaterialTheme.typography.labelSmall) },
+                label = { Text(mode.displayLabel, style = MaterialTheme.typography.labelSmall) },
                 modifier = Modifier
                     .minimumInteractiveComponentSize()
                     .testTag("carbon_img_route_${mode.wireName}")

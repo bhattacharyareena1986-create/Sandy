@@ -2,6 +2,10 @@ package com.example.multimodal.image
 
 import android.content.Context
 import com.example.security.SecureCredentialStore
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 
 data class LuminaGenerationResult(
@@ -10,7 +14,9 @@ data class LuminaGenerationResult(
     val backendModel: String,
     val tierLabel: String,
     val provenanceChip: String,
-    val usedSilentQuotaFallback: Boolean
+    val usedSilentQuotaFallback: Boolean,
+    val parallelCandidates: List<SuperMixRenderCandidate> = emptyList(),
+    val fusedSummary: String = ""
 )
 
 /**
@@ -49,38 +55,130 @@ class LuminaApexXEngine(
         referenceImagePath: String? = null,
         thinkingLevel: com.example.data.models.ThinkingLevelOption = com.example.data.models.ThinkingLevelOption.AUTO_3_GEAR,
         selectedModelId: String = ImageProviderRouter.LUMINA_MODEL_AUTO,
+        resolutionTier: String = "1K",
+        outputFormat: String = "png",
+        transparentBg: Boolean = false,
+        exactText: String? = null,
+        autoAdaptiveThinking: Boolean = true,
         onStage: suspend (progress: Int, statusLabel: String, thinkingBrief: String?) -> Unit = { _, _, _ -> }
     ): Result<LuminaGenerationResult> {
         val aspect = LuminaAspectSpec.fromLabel(aspectRatioLabel)
+        val effectiveLevel = if (autoAdaptiveThinking || thinkingLevel == com.example.data.models.ThinkingLevelOption.AUTO_3_GEAR) {
+            com.example.fusion.CarbonThinkingTier.resolveAutoTier(
+                prompt = rawPrompt,
+                hasReferences = !referenceImagePath.isNullOrBlank(),
+                exactText = exactText
+            ).toThinkingLevelOption()
+        } else {
+            thinkingLevel
+        }
 
-        // Stage 1: Fused Super-Mixed + LUMINA Visual Thinking Director
-        onStage(10, "Lumina ${thinkingLevel.shortLabel} Fusion Thinking...", null)
-        val fused = director.directFused(
-            rawPrompt = rawPrompt,
-            styleHint = styleHint,
-            aspectRatioLabel = aspect.label,
-            hasReferenceImage = !referenceImagePath.isNullOrBlank(),
-            thinkingLevel = thinkingLevel
-        )
+        val enrichedPrompt = buildString {
+            append(rawPrompt.trim())
+            if (!exactText.isNullOrBlank()) {
+                append(", include exact crisp legible text \"")
+                append(exactText.trim())
+                append("\"")
+            }
+            if (transparentBg) {
+                append(", isolated centered subject on clean solid neutral background for easy cutout")
+            }
+            if (outputFormat.equals("svg", ignoreCase = true)) {
+                append(", clean minimalist flat vector illustration with crisp geometric edges")
+            }
+        }
+
+        val scaledAspect = when (resolutionTier.uppercase()) {
+            "4K" -> aspect.copy(
+                width = ImageProviderRouter.alignMultipleOf16((aspect.width * 1.5f).toInt(), maxDim = 1536),
+                height = ImageProviderRouter.alignMultipleOf16((aspect.height * 1.5f).toInt(), maxDim = 1536)
+            )
+            "2K" -> aspect.copy(
+                width = ImageProviderRouter.alignMultipleOf16((aspect.width * 1.25f).toInt(), maxDim = 1408),
+                height = ImageProviderRouter.alignMultipleOf16((aspect.height * 1.25f).toInt(), maxDim = 1408)
+            )
+            else -> aspect
+        }
+
+        // Stage 1: Parallel Dual-Depth Visual Brain (Fast L1-L2 || Deep L5-L7 Omni-Fusion)
+        onStage(10, "Dual-Depth Visual Fusion (L1–L2 || ${effectiveLevel.shortLabel})...", null)
+        val fused = supervisorScope {
+            val fastDeferred = async {
+                director.directFused(
+                    rawPrompt = enrichedPrompt,
+                    styleHint = styleHint,
+                    aspectRatioLabel = aspect.label,
+                    hasReferenceImage = !referenceImagePath.isNullOrBlank(),
+                    thinkingLevel = com.example.data.models.ThinkingLevelOption.NORMAL
+                )
+            }
+            val deepDeferred = async {
+                try {
+                    withTimeoutOrNull(14_000L) {
+                        director.directFused(
+                            rawPrompt = enrichedPrompt,
+                            styleHint = styleHint,
+                            aspectRatioLabel = aspect.label,
+                            hasReferenceImage = !referenceImagePath.isNullOrBlank(),
+                            thinkingLevel = effectiveLevel
+                        )
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    null
+                }
+            }
+            val fastDir = fastDeferred.await()
+            val deepDir = deepDeferred.await()
+            if (deepDir != null) {
+                deepDir.copy(
+                    blueprint = deepDir.blueprint.copy(
+                        thinkingSummary = "${deepDir.blueprint.thinkingSummary} • Dual-Brain fused".take(200)
+                    ),
+                    modelRoutingOrder = (deepDir.modelRoutingOrder + fastDir.modelRoutingOrder).distinct()
+                )
+            } else {
+                fastDir
+            }
+        }
         val blueprint = fused.blueprint
         onStage(24, "Sketching ${fused.detectedGenre.displayLabel}...", blueprint.thinkingSummary)
 
-        // Stage 2: Multi-Engine Routing (Nano Banana :generateContent -> Cloudflare 2026 Roster -> Pollinations Flux)
-        var routed = router.routeAndGenerate(
-            blueprint = blueprint,
-            aspect = aspect,
-            referenceImagePath = referenceImagePath,
-            preferredModelOrder = fused.modelRoutingOrder,
-            thinkingLevel = thinkingLevel,
-            selectedModelId = selectedModelId,
-            onStage = { pct, label -> onStage(pct, label, blueprint.thinkingSummary) }
-        )
+        // Stage 2: Parallel Multi-Engine Render Pool (Fast FLUX.1-Schnell || High-Fidelity FLUX.2-Dev/Lucid + optional BYOK)
+        var capturedCandidates: List<SuperMixRenderCandidate> = emptyList()
+        var capturedSummary = ""
+        var routed: Result<RoutedImageOutput> = if (selectedModelId == ImageProviderRouter.LUMINA_MODEL_AUTO) {
+            val superMix = router.routeAndGenerateSuperMix(
+                blueprint = blueprint,
+                aspect = scaledAspect,
+                referenceImagePath = referenceImagePath,
+                preferredModelOrder = fused.modelRoutingOrder,
+                thinkingLevel = effectiveLevel,
+                onStage = { pct, label -> onStage(pct, label, blueprint.thinkingSummary) }
+            )
+            superMix.map { sm ->
+                capturedCandidates = sm.candidates
+                capturedSummary = sm.fusedSummary
+                sm.winner
+            }
+        } else {
+            router.routeAndGenerate(
+                blueprint = blueprint,
+                aspect = scaledAspect,
+                referenceImagePath = referenceImagePath,
+                preferredModelOrder = fused.modelRoutingOrder,
+                thinkingLevel = effectiveLevel,
+                selectedModelId = selectedModelId,
+                onStage = { pct, label -> onStage(pct, label, blueprint.thinkingSummary) }
+            )
+        }
 
         // Stage 3: Vision self-audit + strict max 1 auto-retry on HIGH / EXTREME_SUPER_POWERFUL
         var activeBlueprint = blueprint
         val shouldSelfAudit = routed.isSuccess &&
-            (thinkingLevel == com.example.data.models.ThinkingLevelOption.HIGH ||
-                thinkingLevel == com.example.data.models.ThinkingLevelOption.EXTREME_SUPER_POWERFUL) &&
+            (effectiveLevel == com.example.data.models.ThinkingLevelOption.HIGH ||
+                effectiveLevel == com.example.data.models.ThinkingLevelOption.EXTREME_SUPER_POWERFUL) &&
             fused.qualityRubric.isNotBlank()
         if (shouldSelfAudit) {
             val firstOut = routed.getOrThrow()
@@ -101,10 +199,10 @@ class LuminaApexXEngine(
                     )
                     val retryOut = router.routeAndGenerate(
                         blueprint = upgradedBlueprint,
-                        aspect = aspect,
+                        aspect = scaledAspect,
                         referenceImagePath = referenceImagePath,
                         preferredModelOrder = fused.modelRoutingOrder,
-                        thinkingLevel = thinkingLevel,
+                        thinkingLevel = effectiveLevel,
                         selectedModelId = selectedModelId,
                         onStage = { pct, label -> onStage(maxOf(88, pct), label, upgradedBlueprint.thinkingSummary) }
                     )
@@ -117,16 +215,92 @@ class LuminaApexXEngine(
         }
 
         return routed.map { out ->
+            val convertedFile = convertOutputFormatIfNeeded(
+                sourceFile = out.file,
+                outputFormat = outputFormat,
+                resolutionTier = resolutionTier
+            )
             val tierSuffix = if (out.tierLabel.isNotBlank()) " • ${out.tierLabel}" else ""
             LuminaGenerationResult(
-                file = out.file,
+                file = convertedFile,
                 blueprint = activeBlueprint,
                 backendModel = out.backendModel,
                 tierLabel = out.tierLabel,
                 provenanceChip = "${out.backendModel}$tierSuffix",
-                usedSilentQuotaFallback = out.usedSilentQuotaFallback
+                usedSilentQuotaFallback = out.usedSilentQuotaFallback,
+                parallelCandidates = capturedCandidates,
+                fusedSummary = capturedSummary
             )
         }
+    }
+
+    private fun convertOutputFormatIfNeeded(
+        sourceFile: File,
+        outputFormat: String,
+        resolutionTier: String
+    ): File {
+        val normFmt = outputFormat.trim().lowercase()
+        val needsScale = resolutionTier.equals("2K", ignoreCase = true) || resolutionTier.equals("4K", ignoreCase = true)
+        if (!sourceFile.exists() || (!needsScale && normFmt == "png" && sourceFile.extension.equals("png", ignoreCase = true))) {
+            return sourceFile
+        }
+        return runCatching {
+            val decoded = android.graphics.BitmapFactory.decodeFile(sourceFile.absolutePath) ?: return@runCatching sourceFile
+            var targetBmp = decoded
+            val targetMaxDim = when (resolutionTier.uppercase()) {
+                "4K" -> 2560
+                "2K" -> 1600
+                else -> 0
+            }
+            if (targetMaxDim > 0 && maxOf(decoded.width, decoded.height) < targetMaxDim) {
+                val scale = targetMaxDim.toFloat() / maxOf(decoded.width, decoded.height).toFloat()
+                val newW = (decoded.width * scale).toInt().coerceAtLeast(1)
+                val newH = (decoded.height * scale).toInt().coerceAtLeast(1)
+                val scaled = android.graphics.Bitmap.createScaledBitmap(decoded, newW, newH, true)
+                if (scaled !== decoded) {
+                    decoded.recycle()
+                    targetBmp = scaled
+                }
+            }
+            if (normFmt == "svg") {
+                val pngBaos = java.io.ByteArrayOutputStream()
+                targetBmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, pngBaos)
+                val pngBytes = pngBaos.toByteArray()
+                val b64 = android.util.Base64.encodeToString(pngBytes, android.util.Base64.NO_WRAP)
+                val svgOut = File(sourceFile.parentFile, "${sourceFile.nameWithoutExtension}.svg")
+                svgOut.writeText(
+                    """<svg xmlns="http://www.w3.org/2000/svg" width="${targetBmp.width}" height="${targetBmp.height}" viewBox="0 0 ${targetBmp.width} ${targetBmp.height}"><image width="100%" height="100%" href="data:image/png;base64,$b64"/></svg>"""
+                )
+                if (needsScale) {
+                    runCatching { sourceFile.writeBytes(pngBytes) }
+                }
+                targetBmp.recycle()
+                return@runCatching sourceFile
+            }
+            val (ext, compressFmt, quality) = when (normFmt) {
+                "jpeg", "jpg" -> Triple("jpg", android.graphics.Bitmap.CompressFormat.JPEG, 94)
+                "webp" -> Triple(
+                    "webp",
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                        android.graphics.Bitmap.CompressFormat.WEBP_LOSSY
+                    } else {
+                        @Suppress("DEPRECATION")
+                        android.graphics.Bitmap.CompressFormat.WEBP
+                    },
+                    92
+                )
+                else -> Triple("png", android.graphics.Bitmap.CompressFormat.PNG, 100)
+            }
+            val outFile = File(sourceFile.parentFile, "${sourceFile.nameWithoutExtension}.$ext")
+            java.io.FileOutputStream(outFile).use { fos ->
+                targetBmp.compress(compressFmt, quality, fos)
+            }
+            targetBmp.recycle()
+            if (outFile.absolutePath != sourceFile.absolutePath) {
+                runCatching { sourceFile.delete() }
+            }
+            outFile
+        }.getOrDefault(sourceFile)
     }
 
     suspend fun auditAndUpgradePrompt(

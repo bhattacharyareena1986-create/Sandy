@@ -144,6 +144,8 @@ export interface ProviderScoreBreakdown {
     health_circuit_breaker: number;
   };
   rationale: string;
+  availability_status?: "CONFIGURED_READY" | "UNVERIFIED_PREVIEW_SLUG" | "UNAVAILABLE_UNCONFIGURED";
+  model_slug_verified?: boolean;
 }
 
 export interface VideoProviderCatalogEntry {
@@ -166,6 +168,8 @@ export interface VideoProviderCatalogEntry {
   first_last_frame_max_sec: number | null;
   retention_hours: number;
   notes: string;
+  availability_status?: "CONFIGURED_READY" | "UNVERIFIED_PREVIEW_SLUG" | "UNAVAILABLE_UNCONFIGURED";
+  model_slug_verified?: boolean;
 }
 
 export interface CarbonVideoJob {

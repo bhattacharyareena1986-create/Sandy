@@ -96,32 +96,30 @@ class SuperMixPriorityFusionTest {
     fun `dec 2026 free models and openrouter headers are accurately configured at zero cost`() = runBlocking {
         val registry = ModelRegistry()
 
-        val muse = registry.getModelById("openrouter_muse_ember_1_1_free")
-        assertNotNull(muse)
-        assertEquals("meta/muse-ember-1.1:free", muse!!.officialModelId)
-        assertEquals(1_048_576, muse.contextWindow)
-        assertTrue(ModelModality.VISION in muse.supportedModalities)
-        assertTrue(muse.isStrictlyZeroCost)
-        assertEquals("high", NativeThinkingAdapter.resolveForModel(muse, ThinkingMode.CRITICAL).openAiReasoningEffort)
+        val r1 = registry.getModelById("openrouter_deepseek_r1_free")
+        assertNotNull(r1)
+        assertEquals("deepseek/deepseek-r1:free", r1!!.officialModelId)
+        assertEquals(64_000, r1.contextWindow)
+        assertTrue(r1.isStrictlyZeroCost)
+        assertTrue(NativeThinkingAdapter.resolveForModel(r1, ThinkingMode.CRITICAL).openRouterReasoningEnabled)
 
-        val glm = registry.getModelById("openrouter_glm_5_3_free")
-        assertNotNull(glm)
-        assertEquals("z-ai/glm-5.3:free", glm!!.officialModelId)
-        assertEquals(1_048_576, glm.contextWindow)
-        assertTrue(glm.isStrictlyZeroCost)
-        assertEquals("high", NativeThinkingAdapter.resolveForModel(glm, ThinkingMode.CRITICAL).openAiReasoningEffort)
+        val llamaOr = registry.getModelById("openrouter_llama_3_3_70b_free")
+        assertNotNull(llamaOr)
+        assertEquals("meta-llama/llama-3.3-70b-instruct:free", llamaOr!!.officialModelId)
+        assertEquals(131_072, llamaOr.contextWindow)
+        assertTrue(llamaOr.isStrictlyZeroCost)
 
-        val kimi = registry.getModelById("nvidia_nim_kimi_k3_1_pro")
-        assertNotNull(kimi)
-        assertEquals(1_048_576, kimi!!.contextWindow)
+        val nemotronNim = registry.getModelById("nvidia_nim_llama_3_1_nemotron_70b")
+        assertNotNull(nemotronNim)
+        assertEquals(131_072, nemotronNim!!.contextWindow)
 
-        val qwenNim = registry.getModelById("nvidia_nim_qwen4_35b_a3b")
-        assertNotNull(qwenNim)
-        assertTrue(ModelModality.VISION in qwenNim!!.supportedModalities)
+        val llamaNim = registry.getModelById("nvidia_nim_llama_3_3_70b_instruct")
+        assertNotNull(llamaNim)
+        assertEquals("meta/llama-3.3-70b-instruct", llamaNim!!.officialModelId)
 
-        val gemmaOr = registry.getModelById("openrouter_gemma_4_31b_free")
+        val gemmaOr = registry.getModelById("openrouter_gemma_3_27b_free")
         assertNotNull(gemmaOr)
-        assertEquals(262_144, gemmaOr!!.contextWindow)
+        assertEquals(96_000, gemmaOr!!.contextWindow)
         assertTrue(ModelModality.VISION in gemmaOr.supportedModalities)
 
         // Verify OpenRouter X-Title exact value and HTTP-Referer header on outbound request
@@ -167,8 +165,8 @@ class SuperMixPriorityFusionTest {
             selectedModelId = FrontierEngineId.CARBON_4
         )
         assertEquals("MULTI_PROVIDER_MOA", carbonPlan.ensembleMode)
-        assertEquals("nvidia_nim_kimi_k3_1_pro", carbonPlan.primaryModel?.internalId)
-        assertTrue(carbonPlan.collaborators.any { it.internalId == "openrouter_nemotron_3_ultra_free" })
+        assertEquals("nvidia_nim_llama_3_1_nemotron_70b", carbonPlan.primaryModel?.internalId)
+        assertTrue(carbonPlan.collaborators.any { it.internalId == "openrouter_deepseek_r1_free" })
         assertTrue(carbonPlan.collaborators.any { it.internalId == "groq_openai_gpt_oss_120b" })
 
         val opusPlan = router.buildRoutingPlan(
@@ -179,7 +177,7 @@ class SuperMixPriorityFusionTest {
             thinkingMode = ThinkingMode.CRITICAL,
             selectedModelId = FrontierEngineId.OPUS_5_5
         )
-        assertEquals("openrouter_glm_5_3_free", opusPlan.primaryModel?.internalId)
+        assertEquals("openrouter_deepseek_r1_free", opusPlan.primaryModel?.internalId)
 
         val neonPlan = router.buildRoutingPlan(
             classification = task,
@@ -190,7 +188,7 @@ class SuperMixPriorityFusionTest {
             selectedModelId = FrontierEngineId.NEON_4
         )
         assertEquals("groq_openai_gpt_oss_120b", neonPlan.primaryModel?.internalId)
-        assertTrue(neonPlan.collaborators.any { it.internalId == "openrouter_glm_5_3_free" })
+        assertTrue(neonPlan.collaborators.any { it.internalId == "openrouter_llama_3_3_70b_free" })
 
         val superMixedPlan = router.buildRoutingPlan(
             classification = task,
@@ -209,7 +207,7 @@ class SuperMixPriorityFusionTest {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val body = request.body.readUtf8()
                 return when {
-                    body.contains("gpt-oss-120b") || body.contains("qwen3.8-27b") -> {
+                    body.contains("gpt-oss-120b") || body.contains("llama-3.3-70b-versatile") -> {
                         MockResponse().setResponseCode(429).setBody("{\"error\":{\"message\":\"Groq rate limited\"}}")
                     }
                     else -> {
@@ -347,7 +345,7 @@ class SuperMixPriorityFusionTest {
             .performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag(
-            "formula_${FrontierEngineId.ASTRA_6_3}_sub_openrouter_muse_ember_1_1_free",
+            "formula_${FrontierEngineId.ASTRA_6_3}_sub_openrouter_deepseek_r1_free",
             useUnmergedTree = true
         )
             .performScrollTo()
@@ -357,9 +355,9 @@ class SuperMixPriorityFusionTest {
             .performScrollTo()
             .assertIsDisplayed()
 
-        // Verify Complete Individual Free Models Directory includes Dec 2026 OpenRouter additions
-        composeRule.onNodeWithTag("directory_model_openrouter_muse_ember_1_1_free").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithTag("directory_model_openrouter_glm_5_3_free").performScrollTo().assertIsDisplayed()
+        // Verify Complete Individual Free Models Directory includes verified OpenRouter additions
+        composeRule.onNodeWithTag("directory_model_openrouter_deepseek_r1_free").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("directory_model_openrouter_llama_3_3_70b_free").performScrollTo().assertIsDisplayed()
 
         // Confirm FormulaFusionRegistry stays 100% synced with all 5 profiles
         assertEquals(5, FormulaFusionRegistry.profiles.size)

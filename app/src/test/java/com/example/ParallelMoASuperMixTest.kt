@@ -212,7 +212,7 @@ class ParallelMoASuperMixTest {
             HostingProvider.GROQ to ParallelFakeAdapter(
                 HostingProvider.GROQ,
                 delayMs = 200L,
-                failModelIds = setOf("groq_qwen3_8_27b"),
+                failModelIds = setOf("groq_llama_3_3_70b_versatile"),
                 onCallStarted = ::trackStart,
                 onCallFinished = ::trackEnd,
                 capturedJudgePrompts = judgePrompts
@@ -294,7 +294,7 @@ class ParallelMoASuperMixTest {
                 override suspend fun testConnection() = ConnectionTestResult(true, "OK", 5L)
                 override suspend fun fetchModelCatalog() = Result.success(emptyList<RemoteModelDescriptor>())
                 override suspend fun generateChat(request: ProviderRequest): ProviderCompletionResult {
-                    if (request.model.internalId == "firebase_gemini_4_hydrogen") {
+                    if (request.model.internalId == "firebase_gemini_2_5_pro") {
                         return ProviderCompletionResult("Survivor Gemini answer", 20, 20, latencyMs = 20L)
                     }
                     throw ProviderException(429, isRateLimit = true, isTransient = true, message = "429")
@@ -389,7 +389,7 @@ class ParallelMoASuperMixTest {
         composeRule.onNodeWithTag("streaming_elapsed_timer").assertIsDisplayed()
         composeRule.onNodeWithTag("streaming_progress_percent").assertIsDisplayed()
         assertTrue(
-            composeRule.onAllNodesWithText("gemini-4-hydrogen", substring = true).fetchSemanticsNodes().isEmpty()
+            composeRule.onAllNodesWithText("gemini-2.5-pro", substring = true).fetchSemanticsNodes().isEmpty()
         )
         composeRule.onNodeWithTag("fused_models_chip").assertIsDisplayed()
         composeRule.onNodeWithTag("fused_models_chip").performClick()

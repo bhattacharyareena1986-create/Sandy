@@ -59,7 +59,9 @@ data class CloudRestoreSummary(
 
 /**
  * Bidirectional offline-first Firestore Vault synchronized with Room SQLite and DataStore.
- * Strictly uses the named database ID from R.string.firestore_database_id.
+ * Uses the (default) Firestore database on Firebase project `sandeep-8cde3` unless a custom
+ * non-applet named database ID is configured, and automatically falls back to `(default)`
+ * if a named database returns `NOT_FOUND`.
  */
 class FirestoreSyncRepository(
     private val db: FirebaseFirestore?,
@@ -75,16 +77,66 @@ class FirestoreSyncRepository(
         projectVersionDao: ProjectVersionDao,
         preferencesRepository: AppPreferencesRepository
     ) : this(
-        db = runCatching {
-            FirebaseFirestore.getInstance(
-                context.applicationContext.getString(R.string.firestore_database_id)
-            )
-        }.getOrNull(),
+        db = resolveFirestoreInstance(context.applicationContext),
         conversationDao = conversationDao,
         projectVersionDao = projectVersionDao,
         preferencesRepository = preferencesRepository,
         appContext = context.applicationContext
     )
+
+    companion object {
+        private const val TAG = "FirestoreSyncRepository"
+        private const val CANONICAL_USER_PROJECT_ID = "sandeep-8cde3"
+
+        /**
+         * Resolves the Firestore instance cleanly:
+         * - On `sandeep-8cde3`, defaults to `(default)` unless a non-applet custom DB ID is set.
+         * - Otherwise uses `R.string.firestore_database_id` when non-blank, with fallback to `(default)`.
+         */
+        fun resolveFirestoreInstance(context: Context): FirebaseFirestore? {
+            val appCtx = context.applicationContext
+            return runCatching {
+                val app = if (FirebaseApp.getApps(appCtx).isNotEmpty()) {
+                    FirebaseApp.getInstance()
+                } else {
+                    return@runCatching null
+                }
+                val projectId = app.options.projectId?.trim().orEmpty()
+                val configuredDbId = runCatching {
+                    appCtx.getString(R.string.firestore_database_id).trim()
+                }.getOrDefault("")
+                val useDefault = configuredDbId.isBlank() ||
+                    (projectId == CANONICAL_USER_PROJECT_ID && configuredDbId.startsWith("ai-studio-"))
+                if (useDefault) {
+                    runCatching { android.util.Log.i(TAG, "Using (default) Firestore DB for project=$projectId") }
+                    FirebaseFirestore.getInstance()
+                } else {
+                    runCatching {
+                        FirebaseFirestore.getInstance(configuredDbId)
+                    }.getOrElse { namedErr ->
+                        runCatching {
+                            android.util.Log.w(
+                                TAG,
+                                "Named Firestore DB '$configuredDbId' unavailable; falling back to (default)",
+                                namedErr
+                            )
+                        }
+                        FirebaseFirestore.getInstance()
+                    }
+                }
+            }.onFailure { err ->
+                runCatching {
+                    android.util.Log.w(TAG, "Firestore unavailable on this device; continuing local-only", err)
+                }
+            }.getOrNull()
+        }
+    }
+
+    @Volatile
+    private var activeDb: FirebaseFirestore? = db
+
+    @Volatile
+    private var fellBackToDefaultDb: Boolean = false
 
     private val _syncStatus = MutableStateFlow<CloudSyncStatus>(CloudSyncStatus.Idle)
     val syncStatus: StateFlow<CloudSyncStatus> = _syncStatus.asStateFlow()
@@ -99,7 +151,51 @@ class FirestoreSyncRepository(
     }
 
     private fun requireDb(): FirebaseFirestore {
-        return db ?: throw IllegalStateException("Cloud Vault Firestore is unavailable on this device (running local-only).")
+        return activeDb ?: throw IllegalStateException("Cloud Vault Firestore is unavailable on this device (running local-only).")
+    }
+
+    private fun isNamedDbNotFound(error: Throwable): Boolean {
+        val fsErr = generateSequence(error) { it.cause }
+            .filterIsInstance<FirebaseFirestoreException>()
+            .firstOrNull() ?: return false
+        return fsErr.code == FirebaseFirestoreException.Code.NOT_FOUND ||
+            fsErr.code == FirebaseFirestoreException.Code.PERMISSION_DENIED
+    }
+
+    private fun tryFallbackToDefaultDb(cause: Throwable): FirebaseFirestore? {
+        if (fellBackToDefaultDb) return null
+        val defaultDb = runCatching { FirebaseFirestore.getInstance() }.getOrNull() ?: return null
+        if (defaultDb === activeDb) return null
+        fellBackToDefaultDb = true
+        activeDb = defaultDb
+        val code = generateSequence(cause) { it.cause }
+            .filterIsInstance<FirebaseFirestoreException>()
+            .firstOrNull()?.code?.name ?: "UNAVAILABLE"
+        runCatching {
+            android.util.Log.w(
+                TAG,
+                "Named Firestore DB returned $code; automatically falling back to (default) database",
+                cause
+            )
+        }
+        return defaultDb
+    }
+
+    private suspend fun <T> withDbFallback(block: suspend (FirebaseFirestore) -> T): T {
+        val current = requireDb()
+        return try {
+            block(current)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (isNamedDbNotFound(e)) {
+                val fallback = tryFallbackToDefaultDb(e)
+                if (fallback != null) {
+                    return block(fallback)
+                }
+            }
+            throw e
+        }
     }
 
     private fun requireUserId(): String {
@@ -112,13 +208,23 @@ class FirestoreSyncRepository(
         val uid = requireUserId()
         check(uid == userId) { "Signed-in user mismatch for profile stream." }
         val path = "users/$uid"
-        emitAll(
-            requireDb().collection("users").document(uid)
+        fun profileFlow(targetDb: FirebaseFirestore): Flow<UserProfileDoc?> =
+            targetDb.collection("users").document(uid)
                 .snapshots()
                 .map { snapshot ->
                     snapshot.toObject(UserProfileDoc::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                 }
+
+        emitAll(
+            profileFlow(requireDb())
                 .catch { error ->
+                    if (isNamedDbNotFound(error)) {
+                        val fallbackDb = tryFallbackToDefaultDb(error)
+                        if (fallbackDb != null) {
+                            emitAll(profileFlow(fallbackDb))
+                            return@catch
+                        }
+                    }
                     val firestoreError = generateSequence(error) { it.cause }
                         .filterIsInstance<FirebaseFirestoreException>()
                         .firstOrNull()
@@ -137,7 +243,9 @@ class FirestoreSyncRepository(
         return try {
             val uid = requireUserId()
             check(uid == userId) { "Signed-in user mismatch." }
-            val snapshot = requireDb().collection("users").document(uid).get().await()
+            val snapshot = withDbFallback { firestore ->
+                firestore.collection("users").document(uid).get().await()
+            }
             val doc = snapshot.toObject(
                 UserProfileDoc::class.java,
                 DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
@@ -164,36 +272,38 @@ class FirestoreSyncRepository(
         val docPath = "users/$uidPreview"
         return try {
             val uid = requireUserId()
-            val docRef = requireDb().collection("users").document(uid)
-            val existing = docRef.get().await()
-            if (existing.exists()) {
-                val updatePayload = mapOf<String, Any>(
-                    "displayName" to cleanName,
-                    "email" to email.trim().take(160),
-                    "themeMode" to prefs.themeMode.name.take(32),
-                    "preferredLanguage" to prefs.preferredLanguage.take(64),
-                    "selectedEngineId" to prefs.selectedEngineId.take(128),
-                    "defaultThinkingMode" to prefs.defaultThinkingMode.name.take(32),
-                    "defaultPowerStop" to prefs.defaultPowerStop.name.take(32),
-                    "targetFramework" to prefs.targetFramework.name.take(32),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-                docRef.update(updatePayload).await()
-            } else {
-                val createPayload = mapOf<String, Any>(
-                    "userId" to uid,
-                    "displayName" to cleanName,
-                    "email" to email.trim().take(160),
-                    "themeMode" to prefs.themeMode.name.take(32),
-                    "preferredLanguage" to prefs.preferredLanguage.take(64),
-                    "selectedEngineId" to prefs.selectedEngineId.take(128),
-                    "defaultThinkingMode" to prefs.defaultThinkingMode.name.take(32),
-                    "defaultPowerStop" to prefs.defaultPowerStop.name.take(32),
-                    "targetFramework" to prefs.targetFramework.name.take(32),
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-                docRef.set(createPayload).await()
+            withDbFallback { firestore ->
+                val docRef = firestore.collection("users").document(uid)
+                val existing = docRef.get().await()
+                if (existing.exists()) {
+                    val updatePayload = mapOf<String, Any>(
+                        "displayName" to cleanName,
+                        "email" to email.trim().take(160),
+                        "themeMode" to prefs.themeMode.name.take(32),
+                        "preferredLanguage" to prefs.preferredLanguage.take(64),
+                        "selectedEngineId" to prefs.selectedEngineId.take(128),
+                        "defaultThinkingMode" to prefs.defaultThinkingMode.name.take(32),
+                        "defaultPowerStop" to prefs.defaultPowerStop.name.take(32),
+                        "targetFramework" to prefs.targetFramework.name.take(32),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                    docRef.update(updatePayload).await()
+                } else {
+                    val createPayload = mapOf<String, Any>(
+                        "userId" to uid,
+                        "displayName" to cleanName,
+                        "email" to email.trim().take(160),
+                        "themeMode" to prefs.themeMode.name.take(32),
+                        "preferredLanguage" to prefs.preferredLanguage.take(64),
+                        "selectedEngineId" to prefs.selectedEngineId.take(128),
+                        "defaultThinkingMode" to prefs.defaultThinkingMode.name.take(32),
+                        "defaultPowerStop" to prefs.defaultPowerStop.name.take(32),
+                        "targetFramework" to prefs.targetFramework.name.take(32),
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                    docRef.set(createPayload).await()
+                }
             }
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -214,32 +324,34 @@ class FirestoreSyncRepository(
             val preview = conversation.lastMessagePreview.take(300)
             val count = conversation.messageCount.coerceIn(0, 100_000)
 
-            val docRef = requireDb().collection("users").document(uid)
-                .collection("conversations").document(conversation.id)
-            val existing = docRef.get().await()
-            if (existing.exists()) {
-                docRef.update(
-                    mapOf(
-                        "title" to title,
-                        "lastMessagePreview" to preview,
-                        "messageCount" to count,
-                        "updatedAtEpochMs" to conversation.updatedAt.coerceAtLeast(0L),
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
-            } else {
-                docRef.set(
-                    mapOf(
-                        "userId" to uid,
-                        "title" to title,
-                        "lastMessagePreview" to preview,
-                        "messageCount" to count,
-                        "createdAtEpochMs" to conversation.createdAt.coerceAtLeast(0L),
-                        "updatedAtEpochMs" to conversation.updatedAt.coerceAtLeast(0L),
-                        "createdAt" to FieldValue.serverTimestamp(),
-                        "updatedAt" to FieldValue.serverTimestamp()
-                    )
-                ).await()
+            withDbFallback { firestore ->
+                val docRef = firestore.collection("users").document(uid)
+                    .collection("conversations").document(conversation.id)
+                val existing = docRef.get().await()
+                if (existing.exists()) {
+                    docRef.update(
+                        mapOf(
+                            "title" to title,
+                            "lastMessagePreview" to preview,
+                            "messageCount" to count,
+                            "updatedAtEpochMs" to conversation.updatedAt.coerceAtLeast(0L),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    ).await()
+                } else {
+                    docRef.set(
+                        mapOf(
+                            "userId" to uid,
+                            "title" to title,
+                            "lastMessagePreview" to preview,
+                            "messageCount" to count,
+                            "createdAtEpochMs" to conversation.createdAt.coerceAtLeast(0L),
+                            "updatedAtEpochMs" to conversation.updatedAt.coerceAtLeast(0L),
+                            "createdAt" to FieldValue.serverTimestamp(),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    ).await()
+                }
             }
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -261,11 +373,6 @@ class FirestoreSyncRepository(
             val safeRole = if (message.role == "user") "user" else "assistant"
             val safeContent = message.content.take(350_000)
 
-            val docRef = requireDb().collection("users").document(uid)
-                .collection("conversations").document(message.conversationId)
-                .collection("messages").document(message.id)
-
-            val existing = docRef.get().await()
             val optionalFields = buildMap<String, Any> {
                 message.taskCategory?.take(128)?.let { put("taskCategory", it) }
                 message.routingSummary?.take(500)?.let { put("routingSummary", it) }
@@ -277,27 +384,33 @@ class FirestoreSyncRepository(
                 message.previewHtml?.take(350_000)?.let { put("previewHtml", it) }
             }
 
-            if (existing.exists()) {
-                val updatePayload = mutableMapOf<String, Any>(
-                    "content" to safeContent,
-                    "errorFlag" to message.isError,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-                updatePayload.putAll(optionalFields)
-                docRef.update(updatePayload).await()
-            } else {
-                val createPayload = mutableMapOf<String, Any>(
-                    "userId" to uid,
-                    "conversationId" to message.conversationId,
-                    "role" to safeRole,
-                    "content" to safeContent,
-                    "timestampEpochMs" to message.timestamp.coerceAtLeast(0L),
-                    "errorFlag" to message.isError,
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-                createPayload.putAll(optionalFields)
-                docRef.set(createPayload).await()
+            withDbFallback { firestore ->
+                val docRef = firestore.collection("users").document(uid)
+                    .collection("conversations").document(message.conversationId)
+                    .collection("messages").document(message.id)
+                val existing = docRef.get().await()
+                if (existing.exists()) {
+                    val updatePayload = mutableMapOf<String, Any>(
+                        "content" to safeContent,
+                        "errorFlag" to message.isError,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                    updatePayload.putAll(optionalFields)
+                    docRef.update(updatePayload).await()
+                } else {
+                    val createPayload = mutableMapOf<String, Any>(
+                        "userId" to uid,
+                        "conversationId" to message.conversationId,
+                        "role" to safeRole,
+                        "content" to safeContent,
+                        "timestampEpochMs" to message.timestamp.coerceAtLeast(0L),
+                        "errorFlag" to message.isError,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                    createPayload.putAll(optionalFields)
+                    docRef.set(createPayload).await()
+                }
             }
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -316,33 +429,34 @@ class FirestoreSyncRepository(
             require(version.id.isNotBlank() && version.conversationId.isNotBlank()) {
                 "Version and conversation IDs must not be blank."
             }
-            val docRef = requireDb().collection("users").document(uid)
-                .collection("versions").document(version.id)
-            val existing = docRef.get().await()
-
             val optionalPreview = version.previewHtml?.take(400_000)
-            if (existing.exists()) {
-                val updatePayload = mutableMapOf<String, Any>(
-                    "versionNumber" to version.versionNumber.coerceIn(1, 100_000),
-                    "summary" to version.summary.take(200),
-                    "filesJson" to version.filesJson.take(400_000),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-                if (optionalPreview != null) updatePayload["previewHtml"] = optionalPreview
-                docRef.update(updatePayload).await()
-            } else {
-                val createPayload = mutableMapOf<String, Any>(
-                    "userId" to uid,
-                    "conversationId" to version.conversationId,
-                    "versionNumber" to version.versionNumber.coerceIn(1, 100_000),
-                    "summary" to version.summary.take(200),
-                    "filesJson" to version.filesJson.take(400_000),
-                    "createdAtEpochMs" to version.createdAtEpochMs.coerceAtLeast(0L),
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-                if (optionalPreview != null) createPayload["previewHtml"] = optionalPreview
-                docRef.set(createPayload).await()
+            withDbFallback { firestore ->
+                val docRef = firestore.collection("users").document(uid)
+                    .collection("versions").document(version.id)
+                val existing = docRef.get().await()
+                if (existing.exists()) {
+                    val updatePayload = mutableMapOf<String, Any>(
+                        "versionNumber" to version.versionNumber.coerceIn(1, 100_000),
+                        "summary" to version.summary.take(200),
+                        "filesJson" to version.filesJson.take(400_000),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                    if (optionalPreview != null) updatePayload["previewHtml"] = optionalPreview
+                    docRef.update(updatePayload).await()
+                } else {
+                    val createPayload = mutableMapOf<String, Any>(
+                        "userId" to uid,
+                        "conversationId" to version.conversationId,
+                        "versionNumber" to version.versionNumber.coerceIn(1, 100_000),
+                        "summary" to version.summary.take(200),
+                        "filesJson" to version.filesJson.take(400_000),
+                        "createdAtEpochMs" to version.createdAtEpochMs.coerceAtLeast(0L),
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                    if (optionalPreview != null) createPayload["previewHtml"] = optionalPreview
+                    docRef.set(createPayload).await()
+                }
             }
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -358,11 +472,13 @@ class FirestoreSyncRepository(
         val docPath = "users/$uidPreview/conversations/$conversationId"
         return try {
             val uid = requireUserId()
-            val convRef = requireDb().collection("users").document(uid)
-                .collection("conversations").document(conversationId)
-            val msgSnapshots = convRef.collection("messages").get().await()
-            msgSnapshots.documents.forEach { it.reference.delete().await() }
-            convRef.delete().await()
+            withDbFallback { firestore ->
+                val convRef = firestore.collection("users").document(uid)
+                    .collection("conversations").document(conversationId)
+                val msgSnapshots = convRef.collection("messages").get().await()
+                msgSnapshots.documents.forEach { it.reference.delete().await() }
+                convRef.delete().await()
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -377,14 +493,16 @@ class FirestoreSyncRepository(
         val basePath = "users/$uidPreview/conversations"
         return try {
             val uid = requireUserId()
-            val convs = requireDb().collection("users").document(uid).collection("conversations").get().await()
-            convs.documents.forEach { convDoc ->
-                val msgs = convDoc.reference.collection("messages").get().await()
-                msgs.documents.forEach { it.reference.delete().await() }
-                convDoc.reference.delete().await()
+            withDbFallback { firestore ->
+                val convs = firestore.collection("users").document(uid).collection("conversations").get().await()
+                convs.documents.forEach { convDoc ->
+                    val msgs = convDoc.reference.collection("messages").get().await()
+                    msgs.documents.forEach { it.reference.delete().await() }
+                    convDoc.reference.delete().await()
+                }
+                val vers = firestore.collection("users").document(uid).collection("versions").get().await()
+                vers.documents.forEach { it.reference.delete().await() }
             }
-            val vers = requireDb().collection("users").document(uid).collection("versions").get().await()
-            vers.documents.forEach { it.reference.delete().await() }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -407,9 +525,11 @@ class FirestoreSyncRepository(
             val uid = requireUserId()
             check(uid == userId) { "Signed-in user mismatch during Cloud Vault sync." }
 
-            // 1. Pull user profile & preferences
+            // 1. Pull user profile & preferences (triggers automatic NOT_FOUND fallback to (default) DB if needed)
             var restoredProfileName: String? = null
-            val profileSnap = requireDb().collection("users").document(uid).get().await()
+            val profileSnap = withDbFallback { firestore ->
+                firestore.collection("users").document(uid).get().await()
+            }
             if (profileSnap.exists()) {
                 val profile = profileSnap.toObject(
                     UserProfileDoc::class.java,

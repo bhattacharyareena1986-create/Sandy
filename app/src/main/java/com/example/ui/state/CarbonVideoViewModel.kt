@@ -253,6 +253,20 @@ class CarbonVideoController(
         _uiState.update { it.copy(references = emptyList()) }
     }
 
+    fun resetDraftSession() {
+        _uiState.update {
+            it.copy(
+                references = emptyList(),
+                activePlan = null,
+                latestThinkingTrace = null,
+                pendingApprovalRequest = null,
+                statusNotice = null,
+                errorBanner = null,
+                isPlanning = false
+            )
+        }
+    }
+
     fun planOnly(
         prompt: String,
         durationSec: Int,
@@ -265,11 +279,16 @@ class CarbonVideoController(
         val mode = _uiState.value.selectedProviderMode
         val freeForced = mode == CarbonVideoUiState.PROVIDER_FREE_STORYBOARD || durationSec > 45
         val preferred = if (mode != CarbonVideoUiState.PROVIDER_AUTO && mode != CarbonVideoUiState.PROVIDER_FREE_STORYBOARD) mode else null
+        val autoTier = CarbonThinkingTier.resolveAutoTier(
+            prompt = clean,
+            hasReferences = _uiState.value.references.isNotEmpty(),
+            durationSec = durationSec,
+            isVideo = true
+        )
 
         scope.launch {
-            _uiState.update { it.copy(isPlanning = true, errorBanner = null) }
-            val tier = _uiState.value.carbonThinkingTier
-            val res = repository.planVideo(
+            _uiState.update { it.copy(isPlanning = true, carbonThinkingTier = autoTier, errorBanner = null) }
+            val dualPlan = repository.planVideoDualFusion(
                 prompt = clean,
                 preferredProvider = preferred,
                 durationSec = durationSec,
@@ -278,30 +297,22 @@ class CarbonVideoController(
                 includeAudio = includeAudio,
                 freePlanMode = freeForced,
                 references = _uiState.value.references,
-                thinkingTier = tier
+                deepTier = autoTier
             )
-            res.onSuccess { planRes ->
-                val resolvedTrace = planRes.blueprint.thinkingTrace ?: CarbonThinkingTrace.buildLocalDeterministic(
-                    tier = tier,
-                    domain = "video",
-                    promptSummary = clean,
-                    hasReferences = _uiState.value.references.isNotEmpty()
+            val planRes = dualPlan.mergedPlan
+            val resolvedTrace = planRes.blueprint.thinkingTrace ?: CarbonThinkingTrace.buildLocalDeterministic(
+                tier = autoTier,
+                domain = "video",
+                promptSummary = clean,
+                hasReferences = _uiState.value.references.isNotEmpty()
+            )
+            _uiState.update {
+                it.copy(
+                    isPlanning = false,
+                    activePlan = planRes,
+                    latestThinkingTrace = resolvedTrace,
+                    statusNotice = "${dualPlan.fusedDirectorLabel} • ${planRes.zeroSpendNotice}"
                 )
-                _uiState.update {
-                    it.copy(
-                        isPlanning = false,
-                        activePlan = planRes,
-                        latestThinkingTrace = resolvedTrace,
-                        statusNotice = planRes.zeroSpendNotice
-                    )
-                }
-            }.onFailure { err ->
-                _uiState.update {
-                    it.copy(
-                        isPlanning = false,
-                        errorBanner = err.localizedMessage ?: "4D Director planning failed."
-                    )
-                }
             }
         }
     }
@@ -319,6 +330,15 @@ class CarbonVideoController(
     ) {
         val clean = prompt.trim()
         if (clean.isEmpty()) return
+        val autoTier = CarbonThinkingTier.resolveAutoTier(
+            prompt = clean,
+            hasReferences = _uiState.value.references.isNotEmpty(),
+            durationSec = durationSec,
+            isVideo = true
+        )
+        val effectiveThinkingLevel = autoTier.toThinkingLevelOption()
+        _uiState.update { it.copy(carbonThinkingTier = autoTier) }
+
         val mode = _uiState.value.selectedProviderMode
         val snap = _uiState.value.providersSnapshot
         val forceFreeMode =
@@ -333,7 +353,7 @@ class CarbonVideoController(
                 aspectRatio = aspectRatio,
                 resolution = resolution,
                 includeAudio = includeAudio,
-                thinkingLevel = thinkingLevel,
+                thinkingLevel = effectiveThinkingLevel,
                 genre = genre,
                 voiceoverMuted = voiceoverMuted,
                 refs = _uiState.value.references
@@ -345,8 +365,7 @@ class CarbonVideoController(
         val preferred = if (mode != CarbonVideoUiState.PROVIDER_AUTO) mode else null
         scope.launch {
             _uiState.update { it.copy(isPlanning = true, errorBanner = null) }
-            val tier = _uiState.value.carbonThinkingTier
-            val planRes = repository.planVideo(
+            val dualPlan = repository.planVideoDualFusion(
                 prompt = clean,
                 preferredProvider = preferred,
                 durationSec = durationSec.coerceIn(3, 45),
@@ -355,81 +374,65 @@ class CarbonVideoController(
                 includeAudio = includeAudio,
                 freePlanMode = false,
                 references = _uiState.value.references,
-                thinkingTier = tier
+                deepTier = autoTier
             )
-            planRes.onSuccess { plan ->
-                val resolvedTrace = plan.blueprint.thinkingTrace ?: CarbonThinkingTrace.buildLocalDeterministic(
-                    tier = tier,
-                    domain = "video",
-                    promptSummary = clean,
-                    hasReferences = _uiState.value.references.isNotEmpty()
-                )
-                if (!plan.hasPaidVideoProvider || plan.mode == CarbonExecutionMode.FREE_DIRECTOR_STORYBOARD_MODE || plan.recommendedProvider == null) {
-                    _uiState.update {
-                        it.copy(
-                            isPlanning = false,
-                            activePlan = plan,
-                            latestThinkingTrace = resolvedTrace,
-                            statusNotice = plan.zeroSpendNotice
-                        )
-                    }
-                    dispatchLocalStoryboardAndPlan(
-                        prompt = clean,
-                        durationSec = durationSec,
-                        aspectRatio = aspectRatio,
-                        resolution = resolution,
-                        includeAudio = includeAudio,
-                        thinkingLevel = thinkingLevel,
-                        genre = genre,
-                        voiceoverMuted = voiceoverMuted,
-                        refs = _uiState.value.references,
-                        precomputedPlan = plan
+            val plan = dualPlan.mergedPlan
+            val resolvedTrace = plan.blueprint.thinkingTrace ?: CarbonThinkingTrace.buildLocalDeterministic(
+                tier = autoTier,
+                domain = "video",
+                promptSummary = clean,
+                hasReferences = _uiState.value.references.isNotEmpty()
+            )
+            if (!plan.hasPaidVideoProvider || plan.mode == CarbonExecutionMode.FREE_DIRECTOR_STORYBOARD_MODE || plan.recommendedProvider == null) {
+                _uiState.update {
+                    it.copy(
+                        isPlanning = false,
+                        activePlan = plan,
+                        latestThinkingTrace = resolvedTrace,
+                        statusNotice = "${dualPlan.fusedDirectorLabel} • ${plan.zeroSpendNotice}"
                     )
-                    onSubmittedToFreeWorker()
-                } else {
-                    val chosen = preferred ?: plan.recommendedProvider
-                    val cost = plan.costFor(chosen)
-                    if (cost == null) {
-                        _uiState.update {
-                            it.copy(isPlanning = false, activePlan = plan, errorBanner = "No cost estimate returned for $chosen.")
-                        }
-                    } else {
-                        // CRITICAL ZERO-SPEND GUARD: Show itemized cost approval sheet BEFORE any paid API dispatch!
-                        _uiState.update {
-                            it.copy(
-                                isPlanning = false,
-                                activePlan = plan,
-                                pendingApprovalRequest = PendingPaidApprovalRequest(
-                                    actionKind = ApprovalActionKind.NEW_RENDER,
-                                    prompt = clean,
-                                    plan = plan,
-                                    chosenProvider = chosen,
-                                    costEstimate = cost,
-                                    targetDurationSec = plan.blueprint.targetDurationSec,
-                                    aspectRatio = plan.blueprint.aspectRatio,
-                                    resolution = resolution,
-                                    includeAudio = includeAudio,
-                                    references = _uiState.value.references
-                                )
-                            )
-                        }
-                    }
                 }
-            }.onFailure {
-                // Safe zero-spend fallback if Gateway cannot be reached
-                _uiState.update { it.copy(isPlanning = false) }
                 dispatchLocalStoryboardAndPlan(
                     prompt = clean,
                     durationSec = durationSec,
                     aspectRatio = aspectRatio,
                     resolution = resolution,
                     includeAudio = includeAudio,
-                    thinkingLevel = thinkingLevel,
+                    thinkingLevel = effectiveThinkingLevel,
                     genre = genre,
                     voiceoverMuted = voiceoverMuted,
-                    refs = _uiState.value.references
+                    refs = _uiState.value.references,
+                    precomputedPlan = plan
                 )
                 onSubmittedToFreeWorker()
+            } else {
+                val chosen = preferred ?: plan.recommendedProvider
+                val cost = plan.costFor(chosen)
+                if (cost == null) {
+                    _uiState.update {
+                        it.copy(isPlanning = false, activePlan = plan, errorBanner = "No cost estimate returned for $chosen.")
+                    }
+                } else {
+                    // CRITICAL ZERO-SPEND GUARD: Show itemized cost approval sheet BEFORE any paid API dispatch!
+                    _uiState.update {
+                        it.copy(
+                            isPlanning = false,
+                            activePlan = plan,
+                            pendingApprovalRequest = PendingPaidApprovalRequest(
+                                actionKind = ApprovalActionKind.NEW_RENDER,
+                                prompt = clean,
+                                plan = plan,
+                                chosenProvider = chosen,
+                                costEstimate = cost,
+                                targetDurationSec = plan.blueprint.targetDurationSec,
+                                aspectRatio = plan.blueprint.aspectRatio,
+                                resolution = resolution,
+                                includeAudio = includeAudio,
+                                references = _uiState.value.references
+                            )
+                        )
+                    }
+                }
             }
         }
     }
@@ -720,7 +723,7 @@ class CarbonVideoController(
         scope.launch(Dispatchers.IO) {
             mediaJobDao.upsertJob(entity)
             val activeTier = _uiState.value.carbonThinkingTier
-            val planResult = precomputedPlan ?: repository.planVideo(
+            val planResult = precomputedPlan ?: repository.planVideoDualFusion(
                 prompt = prompt,
                 durationSec = durationSec.coerceIn(3, 45),
                 aspectRatio = aspectRatio,
@@ -728,41 +731,39 @@ class CarbonVideoController(
                 includeAudio = includeAudio,
                 freePlanMode = true,
                 references = refs,
-                thinkingTier = activeTier
-            ).getOrNull()
+                deepTier = activeTier
+            ).mergedPlan
 
-            val fallbackTrace = planResult?.blueprint?.thinkingTrace ?: CarbonThinkingTrace.buildLocalDeterministic(
+            val fallbackTrace = planResult.blueprint.thinkingTrace ?: CarbonThinkingTrace.buildLocalDeterministic(
                 tier = activeTier,
                 domain = "video",
                 promptSummary = prompt,
                 hasReferences = refs.isNotEmpty()
             )
-            if (planResult != null) {
-                repository.jobStore.upsert(
-                    CarbonVideoJob(
-                        jobId = jobId,
-                        localJobId = jobId,
-                        prompt = prompt,
-                        provider = "carbon_storyboard",
-                        modelId = "4d-director-blueprint-v1",
-                        mode = CarbonExecutionMode.FREE_DIRECTOR_STORYBOARD_MODE,
-                        status = CarbonJobStatus.PLANNING,
-                        estimatedCostUsd = 0.0,
-                        resolution = resolution,
-                        durationSec = durationSec,
-                        aspectRatio = aspectRatio,
-                        blueprint = planResult.blueprint,
-                        thinkingTier = activeTier
-                    )
+            repository.jobStore.upsert(
+                CarbonVideoJob(
+                    jobId = jobId,
+                    localJobId = jobId,
+                    prompt = prompt,
+                    provider = "carbon_storyboard",
+                    modelId = "4d-director-blueprint-v1",
+                    mode = CarbonExecutionMode.FREE_DIRECTOR_STORYBOARD_MODE,
+                    status = CarbonJobStatus.PLANNING,
+                    estimatedCostUsd = 0.0,
+                    resolution = resolution,
+                    durationSec = durationSec,
+                    aspectRatio = aspectRatio,
+                    blueprint = planResult.blueprint,
+                    thinkingTier = activeTier
                 )
-                withContext(Dispatchers.Main) {
-                    _uiState.update {
-                        it.copy(
-                            activePlan = planResult,
-                            latestThinkingTrace = fallbackTrace,
-                            statusNotice = planResult.zeroSpendNotice
-                        )
-                    }
+            )
+            withContext(Dispatchers.Main) {
+                _uiState.update {
+                    it.copy(
+                        activePlan = planResult,
+                        latestThinkingTrace = fallbackTrace,
+                        statusNotice = planResult.zeroSpendNotice
+                    )
                 }
             }
             ChronosVideoWorker.enqueue(

@@ -30,13 +30,13 @@ data class ProviderReasoningConfiguration(
 object ReasoningCapabilityRegistry {
 
     private val FIREBASE_LOW_ONLY_MINIMAL_BANNED = setOf(
-        "gemini-4-hydrogen",
-        "gemini-3.8-flash",
-        "gemini-3.6-flash"
+        "gemini-2.5-pro",
+        "gemini-2.5-flash"
     )
 
     private val FIREBASE_MINIMAL_CAPABLE = setOf(
-        "gemini-3.5-flash-lite"
+        "gemini-2.5-flash-lite",
+        "gemma-3-27b-it"
     )
 
     private val GROQ_REASONING_MODELS = setOf(
@@ -45,15 +45,11 @@ object ReasoningCapabilityRegistry {
     )
 
     private val OPENAI_REASONING_EFFORT_MODELS = setOf(
-        "gemini-4-hydrogen",
-        "gemini-3.8-flash",
-        "gemini-3.6-flash",
-        "gemini-3.5-flash-lite",
+        "gemini-2.5-pro",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
         "openai/gpt-oss-120b",
-        "openai/gpt-oss-20b",
-        "nvidia/nemotron-3-ultra-550b-a55b:free",
-        "meta/muse-ember-1.1:free",
-        "z-ai/glm-5.3:free"
+        "openai/gpt-oss-20b"
     )
 
     fun supportsFirebaseThinkingLevel(officialModelId: String, level: ThinkingLevel): Boolean {
@@ -79,7 +75,7 @@ object ReasoningCapabilityRegistry {
 
     fun supportsReasoningObject(model: ModelMetadata): Boolean {
         return model.supportsReasoningObject ||
-            model.officialModelId == "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
+            model.officialModelId == "deepseek/deepseek-r1:free"
     }
 }
 

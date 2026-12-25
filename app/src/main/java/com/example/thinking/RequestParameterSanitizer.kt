@@ -102,7 +102,7 @@ object RequestParameterSanitizer {
                     "high", "xhigh", "max", "extreme" -> "high"
                     else -> "default"
                 }
-                val safeFormat = if (safeEffort == "none") null else "parsed"
+                val safeFormat = if (provider == HostingProvider.GROQ && safeEffort != "none") "parsed" else null
                 SanitizedRequestParams(
                     spec = spec,
                     reasoningEffort = safeEffort,

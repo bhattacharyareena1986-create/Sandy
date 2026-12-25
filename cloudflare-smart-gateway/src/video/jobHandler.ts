@@ -8,7 +8,12 @@ import type { FailoverRuntimeOptions } from "../failover.js";
 import { collectAllConfiguredSecrets, type GatewayEnv } from "../providers.js";
 import { jsonResponse, redactSecrets } from "../security.js";
 import { sha256Hex } from "../verificationPipeline.js";
-import type { AdapterPollResult, AdapterSubmitParams } from "./adapters/adapterTypes.js";
+import {
+  UPSTREAM_MODEL_UNAVAILABLE_CODE,
+  UpstreamVideoModelError,
+  type AdapterPollResult,
+  type AdapterSubmitParams
+} from "./adapters/adapterTypes.js";
 import { pollGeminiOmniJob, submitGeminiOmniJob } from "./adapters/geminiOmni.js";
 import { pollKlingJob, promoteKlingDraftToFinal, submitKlingJob } from "./adapters/kling.js";
 import { META_MUSE_BASE, pollMetaMuseJob, submitMetaMuseJob, validateMetaMuseReferences } from "./adapters/metaMuse.js";
@@ -217,7 +222,12 @@ export async function handlePostVideoPlan(
     nowMs: nowFn()
   });
 
-  const configuredEligible = ranked.filter((r) => r.configured && r.eligible);
+  const configuredEligible = ranked.filter(
+    (r) => r.configured && r.eligible && r.model_slug_verified !== false
+  );
+  const hasOnlyUnverifiedPreview =
+    configuredEligible.length === 0 &&
+    ranked.some((r) => r.configured && r.eligible && r.model_slug_verified === false);
   const hasPaidProvider = configuredEligible.length > 0;
   const mode =
     body.free_plan_mode === true || !hasPaidProvider
@@ -246,7 +256,9 @@ export async function handlePostVideoPlan(
       cost_matrix: costMatrix,
       zero_spend_notice:
         mode === "FREE_DIRECTOR_STORYBOARD_MODE"
-          ? "No paid video API key configured or Free Plan Mode selected. Zero video-API spend ($0.00): use the 4D Director Blueprint, Storyboard Panels, and compiled prompts."
+          ? hasOnlyUnverifiedPreview
+            ? "Configured video provider uses an unverified preview model slug. Set its *_MODEL_ID env override to enable auto-routing, or use Free 4D Director & Storyboard Mode ($0.00)."
+            : "No paid video API key configured or Free Plan Mode selected. Zero video-API spend ($0.00): use the 4D Director Blueprint, Storyboard Panels, and compiled prompts."
           : "Draft-First billing guard active. No paid video job is dispatched until confirmPaidRender=true."
     },
     200,
@@ -454,6 +466,25 @@ export async function handlePostVideoJob(
     inIsolateJobStore.set(jobId, job);
     return jsonResponse(job, 202, authHeaders);
   } catch (err) {
+    if (err instanceof UpstreamVideoModelError) {
+      sharedVideoCircuitBreaker.recordFailure(provider, nowFn());
+      const safeMsg = redactSecrets(err.message, collectAllConfiguredSecrets(env));
+      return jsonResponse(
+        {
+          error: {
+            code: UPSTREAM_MODEL_UNAVAILABLE_CODE,
+            message: safeMsg,
+            type: "upstream_model_unavailable",
+            provider: err.provider,
+            model_id: err.modelId,
+            upstream_status: err.httpStatus,
+            fallback_recommended: "free_storyboard"
+          }
+        },
+        502,
+        authHeaders
+      );
+    }
     const rawMsg = err instanceof Error ? err.message : String(err);
     const isClientValidation =
       /requires duration <= 10s|invalid_request|forbids combining|deprecated model|must be|allows max/i.test(rawMsg);

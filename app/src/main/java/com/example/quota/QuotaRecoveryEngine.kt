@@ -489,6 +489,10 @@ class ModelCooldownRegistry {
         entries.remove(internalModelId)
     }
 
+    fun clearModels(internalModelIds: Collection<String>) {
+        internalModelIds.forEach { entries.remove(it) }
+    }
+
     fun clearAll() {
         entries.clear()
     }

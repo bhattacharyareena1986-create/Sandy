@@ -35,6 +35,15 @@ export interface GatewayEnv {
   VEO_BASE_URL?: string;
   RUNWAY_API_KEY?: string;
   RUNWAY_BASE_URL?: string;
+  // Optional Video Model-ID Overrides (prevent hard-404 breakages when upstream IDs rotate)
+  VEO_MODEL_ID?: string;
+  KLING_MODEL_ID?: string;
+  SORA_MODEL_ID?: string;
+  RUNWAY_MODEL_ID?: string;
+  META_MUSE_MODEL_ID?: string;
+  GEMINI_OMNI_MODEL_ID?: string;
+  WAN_MODEL_ID?: string;
+  SEEDANCE_MODEL_ID?: string;
   // Optional Carbon Fusion Image Provider Secrets (Tier 1+ Paid APIs — Tier 0 Workers AI needs none)
   OPENAI_API_KEY?: string;
   OPENAI_BASE_URL?: string;
@@ -71,6 +80,7 @@ export interface ChatCompletionRequestBody {
   include_reasoning?: boolean;
   parallel?: boolean;
   providers?: string[];
+  strict_provider?: boolean;
 }
 
 interface ProviderDefinition {

@@ -380,7 +380,12 @@ fun SuperMixedAppRoot(
                 workspaceBackupManager = appContainer.workspaceBackupManager,
                 preferencesSyncUpdater = { transform -> appContainer.applyPreferencesSynchronously(transform) },
                 carbonVideoRepository = appContainer.carbonVideoRepository,
-                carbonImageRepository = appContainer.carbonImageRepository
+                carbonImageRepository = appContainer.carbonImageRepository,
+                onGoogleSignInActivated = {
+                    appContainer.activateSmartGatewayAfterSignIn(forceLiveProbe = true)
+                },
+                activeModelHealthManager = appContainer.activeModelHealthManager,
+                modelCooldownRegistry = appContainer.modelCooldownRegistry
             )
         }
     )

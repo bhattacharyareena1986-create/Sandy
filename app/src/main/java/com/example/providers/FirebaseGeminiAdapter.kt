@@ -46,8 +46,7 @@ class FirebaseGeminiAdapter(
 
     private fun defaultThinkingLevelFor(modelId: String): ThinkingLevel = when {
         modelId.contains("gemma", ignoreCase = true) -> ThinkingLevel.MINIMAL
-        modelId == "gemini-3.5-flash-lite" -> ThinkingLevel.MINIMAL
-        // gemini-4-hydrogen and gemini-3.8-flash reject MINIMAL with HTTP 400; use LOW.
+        modelId == "gemini-2.5-flash-lite" -> ThinkingLevel.MINIMAL
         else -> ThinkingLevel.LOW
     }
 
@@ -95,7 +94,7 @@ class FirebaseGeminiAdapter(
     override suspend fun testConnection(): ConnectionTestResult {
         val start = System.currentTimeMillis()
         return try {
-            val testModel = getOrCreateModel("gemini-3.5-flash-lite", null, ThinkingLevel.MINIMAL)
+            val testModel = getOrCreateModel("gemini-2.5-flash-lite", null, ThinkingLevel.MINIMAL)
             val response = withTimeout(15_000L) {
                 testModel.generateContent("Respond with OK.")
             }
@@ -236,9 +235,10 @@ class FirebaseGeminiAdapter(
         // models are maintained via official Firebase AI Logic documentation & registry checks.
         return Result.success(
             listOf(
-                RemoteModelDescriptor("gemini-4-hydrogen", 0.0, 0.0, 1_048_576),
-                RemoteModelDescriptor("gemini-3.5-flash-lite", 0.0, 0.0, 1_048_576),
-                RemoteModelDescriptor("gemini-3.8-flash", 0.0, 0.0, 1_048_576)
+                RemoteModelDescriptor("gemini-2.5-pro", 0.0, 0.0, 1_048_576),
+                RemoteModelDescriptor("gemini-2.5-flash", 0.0, 0.0, 1_048_576),
+                RemoteModelDescriptor("gemini-2.5-flash-lite", 0.0, 0.0, 1_048_576),
+                RemoteModelDescriptor("gemma-3-27b-it", 0.0, 0.0, 131_072)
             )
         )
     }

@@ -322,7 +322,9 @@ fun SettingsScreen(
                             onSignOut = onSignOutRequested,
                             gatewayVerificationBadge = verifiedBadge
                         )
-                        FirebaseAuthDiagnosticCard()
+                        FirebaseAuthDiagnosticCard(
+                            refreshTrigger = Pair(authMode, userInfo)
+                        )
                     }
                 }
 
@@ -1336,7 +1338,7 @@ fun SettingsScreen(
                                             text = if (vRes.ok) {
                                                 vRes.message
                                             } else {
-                                                "Stage ${vRes.failedStage ?: "?"}/5 Failed: ${vRes.message}"
+                                                vRes.formatFailureHeadline()
                                             },
                                             style = MaterialTheme.typography.labelSmall,
                                             fontWeight = FontWeight.SemiBold,
@@ -3094,9 +3096,19 @@ private fun ProviderConnectionCard(
 ) {
     val tokens = SuperMixedDesign.tokens
     var expanded by remember(item.provider) { mutableStateOf(!collapsible) }
-    val statusBg = if (item.isConfigured) Color(0xFFE6F4EA) else Color(0xFFFEF7E0)
-    val statusFg = if (item.isConfigured) Color(0xFF137333) else Color(0xFFB06000)
-    val statusText = if (item.isConfigured) "Connected" else "Setup needed"
+    val statusBg = when {
+        item.isByokActive -> Color(0xFFE6F4EA)
+        item.isGatewayVerified -> Color(0xFFE8F0FE)
+        item.isConfigured -> Color(0xFFE6F4EA)
+        else -> Color(0xFFFEF7E0)
+    }
+    val statusFg = when {
+        item.isByokActive -> Color(0xFF137333)
+        item.isGatewayVerified -> Color(0xFF1A73E8)
+        item.isConfigured -> Color(0xFF137333)
+        else -> Color(0xFFB06000)
+    }
+    val statusText = item.connectionStatusLabel
 
     Surface(
         color = tokens.colors.elevatedBackground,

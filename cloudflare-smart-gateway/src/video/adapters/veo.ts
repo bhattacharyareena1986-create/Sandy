@@ -7,7 +7,12 @@
 
 import { collectAllConfiguredSecrets, type GatewayEnv } from "../../providers.js";
 import { redactSecrets } from "../../security.js";
-import type { AdapterPollResult, AdapterSubmitParams, AdapterSubmitResult } from "./adapterTypes.js";
+import {
+  buildUpstreamVideoHttpError,
+  type AdapterPollResult,
+  type AdapterSubmitParams,
+  type AdapterSubmitResult
+} from "./adapterTypes.js";
 
 const DEFAULT_VEO_BASE = "https://generativelanguage.googleapis.com/v1beta";
 
@@ -27,13 +32,15 @@ export async function submitVeoJob(
     throw new Error("GEMINI_VEO_API_KEY (or VEO_API_KEY) is not configured on Cloudflare Worker.");
   }
   const baseUrl = (env.VEO_BASE_URL?.trim() || DEFAULT_VEO_BASE).replace(/\/+$/, "");
+  const envOverride = env.VEO_MODEL_ID?.trim();
   const modelId =
-    params.modelId === "veo-3.1-fast-generate-preview" ||
+    envOverride ||
+    (params.modelId === "veo-3.1-fast-generate-preview" ||
     params.modelId === "veo-3.1-fast-generate-001" ||
     params.modelId === "veo-3.1-lite-generate-001" ||
     params.modelId === "veo-3.1-generate-001"
       ? params.modelId
-      : "veo-3.1-generate-preview";
+      : "veo-3.1-generate-preview");
 
   const durationSeconds = normalizeVeoDuration(params.durationSec);
   const aspectRatio = params.aspectRatio === "9:16" || params.aspectRatio === "3:4" ? "9:16" : "16:9";
@@ -76,8 +83,12 @@ export async function submitVeoJob(
 
   const rawText = await resp.text();
   if (!resp.ok) {
-    throw new Error(
-      redactSecrets(`Veo 3.1 HTTP ${resp.status}: ${rawText.slice(0, 260)}`, collectAllConfiguredSecrets(env))
+    throw buildUpstreamVideoHttpError(
+      redactSecrets(`Veo 3.1 HTTP ${resp.status}: ${rawText.slice(0, 260)}`, collectAllConfiguredSecrets(env)),
+      "veo",
+      modelId,
+      resp.status,
+      rawText
     );
   }
   const json = JSON.parse(rawText) as Record<string, unknown>;

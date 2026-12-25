@@ -86,11 +86,7 @@ class AppContainer(context: Context) {
         AppPreferencesRepository(appContext)
     }
     val firestore: FirebaseFirestore? by lazy {
-        runCatching {
-            FirebaseFirestore.getInstance(appContext.getString(R.string.firestore_database_id))
-        }.onFailure { err ->
-            android.util.Log.e("AppContainer", "Firestore unavailable on this device; continuing local-only", err)
-        }.getOrNull()
+        FirestoreSyncRepository.resolveFirestoreInstance(appContext)
     }
     val firestoreSyncRepository: FirestoreSyncRepository by lazy {
         FirestoreSyncRepository(

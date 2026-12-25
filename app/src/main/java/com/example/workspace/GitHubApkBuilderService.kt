@@ -137,6 +137,7 @@ class GitHubApkBuilderService(
                 branch = branch
             )
 
+            val dispatchStartedAtMs = System.currentTimeMillis() - 5_000L
             triggerWorkflowDispatch(cleanToken, cleanRepo, branch)
             _state.value = ApkBuildState(
                 phase = ApkBuildPhase.QUEUED,
@@ -149,7 +150,7 @@ class GitHubApkBuilderService(
 
             for (attempt in 1..maxPollAttempts) {
                 delay(pollIntervalMs)
-                val latest = fetchLatestWorkflowRun(cleanToken, cleanRepo)
+                val latest = fetchLatestWorkflowRun(cleanToken, cleanRepo, dispatchStartedAtMs)
                 if (latest != null) {
                     runId = latest.id
                     runUrl = latest.htmlUrl
@@ -287,17 +288,69 @@ class GitHubApkBuilderService(
         }
     }
 
-    private data class WorkflowRunSummary(
+    internal data class WorkflowRunSummary(
         val id: Long,
         val status: String,
         val conclusion: String?,
-        val htmlUrl: String?
+        val htmlUrl: String?,
+        val event: String = "",
+        val createdAtMs: Long = 0L
     )
 
-    private fun fetchLatestWorkflowRun(token: String, repo: String): WorkflowRunSummary? {
+    internal fun parseIsoTimestampMs(rawIso: String): Long {
+        val clean = rawIso.trim()
+        if (clean.isEmpty()) return 0L
+        val patterns = listOf(
+            "yyyy-MM-dd'T'HH:mm:ss'Z'",
+            "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+            "yyyy-MM-dd'T'HH:mm:ssXXX",
+            "yyyy-MM-dd'T'HH:mm:ss.SSSXXX"
+        )
+        for (pattern in patterns) {
+            runCatching {
+                val fmt = java.text.SimpleDateFormat(pattern, java.util.Locale.US).apply {
+                    timeZone = java.util.TimeZone.getTimeZone("UTC")
+                }
+                val parsed = fmt.parse(clean)
+                if (parsed != null) return parsed.time
+            }
+        }
+        return 0L
+    }
+
+    internal fun selectMatchingWorkflowRun(
+        responseBody: String,
+        minCreatedAtMs: Long
+    ): WorkflowRunSummary? {
+        val runs = runCatching {
+            JSONObject(responseBody).optJSONArray("workflow_runs")
+        }.getOrNull() ?: return null
+        for (i in 0 until runs.length()) {
+            val item = runs.optJSONObject(i) ?: continue
+            val event = item.optString("event")
+            val createdAtMs = parseIsoTimestampMs(item.optString("created_at"))
+            if (event == "workflow_dispatch" && createdAtMs >= minCreatedAtMs) {
+                return WorkflowRunSummary(
+                    id = item.optLong("id", 0L),
+                    status = item.optString("status"),
+                    conclusion = item.optString("conclusion").takeIf { it.isNotBlank() && it != "null" },
+                    htmlUrl = item.optString("html_url").takeIf { it.startsWith("https://") },
+                    event = event,
+                    createdAtMs = createdAtMs
+                )
+            }
+        }
+        return null
+    }
+
+    private fun fetchLatestWorkflowRun(
+        token: String,
+        repo: String,
+        minCreatedAtMs: Long
+    ): WorkflowRunSummary? {
         val base = apiBaseUrl.trimEnd('/')
         val req = Request.Builder()
-            .url("$base/repos/$repo/actions/workflows/$WORKFLOW_FILE/runs?per_page=1")
+            .url("$base/repos/$repo/actions/workflows/$WORKFLOW_FILE/runs?event=workflow_dispatch&per_page=10")
             .header("Accept", "application/vnd.github+json")
             .header("Authorization", "Bearer $token")
             .header("X-GitHub-Api-Version", "2022-11-28")
@@ -305,15 +358,7 @@ class GitHubApkBuilderService(
             .build()
         client.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) return null
-            val runs = JSONObject(resp.body?.string().orEmpty()).optJSONArray("workflow_runs") ?: return null
-            if (runs.length() == 0) return null
-            val first = runs.getJSONObject(0)
-            return WorkflowRunSummary(
-                id = first.optLong("id", 0L),
-                status = first.optString("status"),
-                conclusion = first.optString("conclusion").takeIf { it.isNotBlank() && it != "null" },
-                htmlUrl = first.optString("html_url").takeIf { it.startsWith("https://") }
-            )
+            return selectMatchingWorkflowRun(resp.body?.string().orEmpty(), minCreatedAtMs)
         }
     }
 

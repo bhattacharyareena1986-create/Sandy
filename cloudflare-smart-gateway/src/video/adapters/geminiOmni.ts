@@ -16,7 +16,12 @@ import { collectAllConfiguredSecrets, type GatewayEnv } from "../../providers.js
 import { redactSecrets } from "../../security.js";
 import { sanitizeNaturalLanguagePrompt } from "../directorBrain.js";
 import type { ReferenceMediaInput, VideoAspectRatio, VideoResolutionTier } from "../types.js";
-import type { AdapterPollResult, AdapterSubmitParams, AdapterSubmitResult } from "./adapterTypes.js";
+import {
+  buildUpstreamVideoHttpError,
+  type AdapterPollResult,
+  type AdapterSubmitParams,
+  type AdapterSubmitResult
+} from "./adapterTypes.js";
 
 export const GEMINI_OMNI_MODEL_ID = "gemini-omni-1.2-flash";
 export const GEMINI_V1BETA_INTERACTIONS_BASE = "https://generativelanguage.googleapis.com/v1beta";
@@ -115,8 +120,9 @@ export function buildGeminiOmniPayload(params: AdapterSubmitParams): Record<stri
     input = items;
   }
 
+  const resolvedModelId = params.modelId?.trim() || GEMINI_OMNI_MODEL_ID;
   const payload: Record<string, unknown> = {
-    model: GEMINI_OMNI_MODEL_ID,
+    model: resolvedModelId,
     input,
     background: true,
     response_format: {
@@ -145,7 +151,8 @@ export async function submitGeminiOmniJob(
     throw new Error("GEMINI_OMNI_API_KEY is not configured on Cloudflare Worker.");
   }
 
-  const payload = buildGeminiOmniPayload(params);
+  const resolvedModelId = env.GEMINI_OMNI_MODEL_ID?.trim() || GEMINI_OMNI_MODEL_ID;
+  const payload = buildGeminiOmniPayload({ ...params, modelId: env.GEMINI_OMNI_MODEL_ID?.trim() || params.modelId });
   const resp = await fetchImpl(`${GEMINI_V1BETA_INTERACTIONS_BASE}/interactions`, {
     method: "POST",
     headers: {
@@ -157,8 +164,12 @@ export async function submitGeminiOmniJob(
 
   const rawText = await resp.text();
   if (!resp.ok) {
-    throw new Error(
-      redactSecrets(`Gemini Omni HTTP ${resp.status}: ${rawText.slice(0, 260)}`, collectAllConfiguredSecrets(env))
+    throw buildUpstreamVideoHttpError(
+      redactSecrets(`Gemini Omni HTTP ${resp.status}: ${rawText.slice(0, 260)}`, collectAllConfiguredSecrets(env)),
+      "gemini_omni",
+      resolvedModelId,
+      resp.status,
+      rawText
     );
   }
 
@@ -179,7 +190,7 @@ export async function submitGeminiOmniJob(
 
   return {
     upstream_id: interactionId,
-    model_id: GEMINI_OMNI_MODEL_ID,
+    model_id: resolvedModelId,
     status,
     interaction_id: interactionId,
     video_url: extracted.videoUrl,

@@ -5,9 +5,11 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.util.Log
 import com.example.BuildConfig
+import com.example.diagnostics.ForensicErrorStore
 import com.google.android.gms.common.ConnectionResult
 import com.google.android.gms.common.GoogleApiAvailability
 import com.google.firebase.FirebaseApp
+import com.google.firebase.FirebaseOptions
 import java.security.MessageDigest
 
 /**
@@ -47,7 +49,16 @@ data class FirebaseAuthDiagnostics(
     val playServicesAvailable: Boolean,
     val playServicesStatusLabel: String,
     val remediationHint: String,
-    val readiness: FirebaseReadiness
+    val readiness: FirebaseReadiness,
+    val missingResources: List<String> = emptyList(),
+    val resourceProbeSummary: String = "",
+    val firebaseStatusBadge: String = if (isFirebaseAppInitialized) {
+        "Firebase: Connected"
+    } else if (missingResources.isNotEmpty()) {
+        "Firebase: Missing ${missingResources.joinToString(", ")}"
+    } else {
+        "Firebase: Init failed (check diagnostics)"
+    }
 )
 
 /**
@@ -59,6 +70,13 @@ object FirebaseAuthPreflight {
 
     private const val TAG = "FirebaseAuthPreflight"
     const val GOOGLE_CLIENT_ID_SUFFIX = ".apps.googleusercontent.com"
+
+    private val CORE_FIREBASE_RESOURCE_KEYS = listOf(
+        "google_app_id",
+        "google_api_key",
+        "project_id",
+        "gcm_defaultSenderId"
+    )
 
     private val PLACEHOLDER_MARKERS = listOf(
         "remixed-project-id",
@@ -104,6 +122,15 @@ object FirebaseAuthPreflight {
             applicationId = options?.applicationId,
             webClientId = webClientId
         )
+        val (missingResources, resourceProbeSummary) = inspectFirebaseResourcesWithLookup { name ->
+            readStringResource(appContext, name)
+        }
+        val initialized = firebaseApp != null && options != null
+        val firebaseBadge = when {
+            initialized -> "Firebase: Connected"
+            missingResources.isNotEmpty() -> "Firebase: Missing ${missingResources.joinToString(", ")}"
+            else -> "Firebase: Init failed (resources present)"
+        }
         val certs = getSigningCertificatesSummary(appContext)
         val gmsCode = runCatching {
             GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(appContext)
@@ -118,8 +145,10 @@ object FirebaseAuthPreflight {
         }
 
         val remediation = when {
+            !initialized && missingResources.isNotEmpty() ->
+                "Missing APK Firebase resource(s): ${missingResources.joinToString(", ")}. Ensure app/google-services.json matches ${appContext.packageName} and rebuild with google-services enabled."
             readiness is FirebaseReadiness.MissingConfig ->
-                "Download google-services.json for ${appContext.packageName} into app/google-services.json and add the SHA-1/SHA-256 fingerprints below in Firebase Console."
+                "Firebase initialization failed despite APK resources ($resourceProbeSummary). Verify google-services.json and rebuild cleanly."
             readiness is FirebaseReadiness.MissingWebClientId ->
                 "Enable Google Sign-In in Firebase Console → Authentication → Sign-in method, regenerate app/google-services.json (for default_web_client_id), or provide MANUAL_GOOGLE_WEB_CLIENT_ID."
             !gmsOk ->
@@ -129,7 +158,7 @@ object FirebaseAuthPreflight {
         }
 
         return FirebaseAuthDiagnostics(
-            isFirebaseAppInitialized = firebaseApp != null && options != null,
+            isFirebaseAppInitialized = initialized,
             hasDefaultWebClientId = !webClientId.isNullOrBlank(),
             resolvedWebClientIdSource = sourceLabel,
             packageName = appContext.packageName,
@@ -138,8 +167,34 @@ object FirebaseAuthPreflight {
             playServicesAvailable = gmsOk,
             playServicesStatusLabel = gmsLabel,
             remediationHint = remediation,
-            readiness = readiness
+            readiness = readiness,
+            missingResources = missingResources,
+            resourceProbeSummary = resourceProbeSummary,
+            firebaseStatusBadge = firebaseBadge
         )
+    }
+
+    internal fun inspectFirebaseResourcesWithLookup(
+        resourceReader: (String) -> String?
+    ): Pair<List<String>, String> {
+        val missingRequired = mutableListOf<String>()
+        val summaryParts = mutableListOf<String>()
+        CORE_FIREBASE_RESOURCE_KEYS.forEach { key ->
+            val raw = resourceReader(key)
+            val status = when {
+                raw == null || raw.isBlank() -> {
+                    if (key != "gcm_defaultSenderId") missingRequired.add(key)
+                    "MISSING"
+                }
+                isBlankOrPlaceholder(raw) -> {
+                    if (key != "gcm_defaultSenderId") missingRequired.add(key)
+                    "PLACEHOLDER"
+                }
+                else -> "OK"
+            }
+            summaryParts.add("$key=$status")
+        }
+        return missingRequired to summaryParts.joinToString(", ")
     }
 
     /**
@@ -182,18 +237,126 @@ object FirebaseAuthPreflight {
         return digest.joinToString(":") { b -> "%02X".format(b) }
     }
 
-    private fun getOrInitFirebaseApp(appContext: Context): FirebaseApp? {
-        return runCatching {
-            val apps = FirebaseApp.getApps(appContext)
-            if (apps.isNotEmpty()) {
-                FirebaseApp.getInstance()
-            } else {
-                FirebaseApp.initializeApp(appContext)
-            }
-        }.onFailure { err ->
-            Log.w(TAG, "FirebaseApp initialization check failed: ${err.message}")
-        }.getOrNull()
+    /**
+     * Ensures [FirebaseApp] `[DEFAULT]` is initialized, falling back to constructing [FirebaseOptions]
+     * explicitly from generated `google-services` string resources if [FirebaseApp.initializeApp]
+     * returns null. Records exact missing resources or exceptions into [ForensicErrorStore] (redacted).
+     */
+    fun ensureFirebaseInitialized(context: Context): FirebaseApp? {
+        val appContext = context.applicationContext ?: context
+        return ensureFirebaseInitializedWithLookup(
+            appContext = appContext,
+            getAppsFn = { FirebaseApp.getApps(it) },
+            defaultInitFn = { FirebaseApp.initializeApp(it) },
+            optionsInitFn = { ctx, options -> FirebaseApp.initializeApp(ctx, options) },
+            resourceReader = { ctx, name -> readStringResource(ctx, name) }
+        )
     }
+
+    internal fun ensureFirebaseInitializedWithLookup(
+        appContext: Context,
+        getAppsFn: (Context) -> List<FirebaseApp>,
+        defaultInitFn: (Context) -> FirebaseApp?,
+        optionsInitFn: (Context, FirebaseOptions) -> FirebaseApp?,
+        resourceReader: (Context, String) -> String?
+    ): FirebaseApp? {
+        return try {
+            val existingApps = runCatching { getAppsFn(appContext) }.getOrDefault(emptyList())
+            val existingDefault = existingApps.firstOrNull { it.name == FirebaseApp.DEFAULT_APP_NAME }
+                ?: existingApps.firstOrNull()
+            if (existingDefault != null) {
+                return existingDefault
+            }
+
+            val autoInit = runCatching { defaultInitFn(appContext) }
+                .onFailure { err ->
+                    Log.w(TAG, "FirebaseApp.initializeApp(context) failed: ${err.message}")
+                    ForensicErrorStore.record(
+                        screenTag = "FirebaseAuth",
+                        module = "FirebaseAuthPreflight:AutoInit",
+                        summary = "FirebaseApp.initializeApp(context) threw ${err.javaClass.simpleName}: ${err.message}",
+                        throwable = err,
+                        providerOrModel = "FirebaseApp"
+                    )
+                }
+                .getOrNull()
+            if (autoInit != null) {
+                return autoInit
+            }
+
+            val appId = resourceReader(appContext, "google_app_id")
+            val apiKey = resourceReader(appContext, "google_api_key")
+            val projectId = resourceReader(appContext, "project_id")
+            val missing = buildList {
+                if (isBlankOrPlaceholder(appId)) add("google_app_id")
+                if (isBlankOrPlaceholder(apiKey)) add("google_api_key")
+                if (isBlankOrPlaceholder(projectId)) add("project_id")
+            }
+            if (missing.isNotEmpty()) {
+                val msg = "Firebase resources missing or placeholder in APK (${missing.joinToString(", ")})."
+                Log.w(TAG, msg)
+                ForensicErrorStore.record(
+                    screenTag = "FirebaseAuth",
+                    module = "FirebaseAuthPreflight:Resources",
+                    summary = msg,
+                    providerOrModel = "FirebaseApp"
+                )
+                return null
+            }
+
+            val builder = FirebaseOptions.Builder()
+                .setApplicationId(appId!!.trim())
+                .setApiKey(apiKey!!.trim())
+                .setProjectId(projectId!!.trim())
+            resourceReader(appContext, "gcm_defaultSenderId")
+                ?.takeIf { !isBlankOrPlaceholder(it) }
+                ?.let { builder.setGcmSenderId(it.trim()) }
+            resourceReader(appContext, "google_storage_bucket")
+                ?.takeIf { !isBlankOrPlaceholder(it) }
+                ?.let { builder.setStorageBucket(it.trim()) }
+
+            val explicitApp = optionsInitFn(appContext, builder.build())
+            if (explicitApp == null) {
+                ForensicErrorStore.record(
+                    screenTag = "FirebaseAuth",
+                    module = "FirebaseAuthPreflight:OptionsInit",
+                    summary = "FirebaseApp.initializeApp(context, explicitOptions) returned null.",
+                    providerOrModel = "FirebaseApp"
+                )
+            }
+            explicitApp
+        } catch (err: Throwable) {
+            Log.w(TAG, "FirebaseApp explicit initialization failed: ${err.message}")
+            ForensicErrorStore.record(
+                screenTag = "FirebaseAuth",
+                module = "FirebaseAuthPreflight:ExplicitInit",
+                summary = "FirebaseApp explicit initialization threw ${err.javaClass.simpleName}: ${err.message}",
+                throwable = err,
+                providerOrModel = "FirebaseApp"
+            )
+            null
+        }
+    }
+
+    private fun readStringResource(context: Context, name: String): String? = runCatching {
+        val candidatePackages = linkedSetOf(
+            context.packageName,
+            BuildConfig.APPLICATION_ID,
+            "com.example"
+        )
+        for (pkg in candidatePackages) {
+            if (pkg.isBlank()) continue
+            val resId = context.resources.getIdentifier(name, "string", pkg)
+            if (resId != 0) {
+                val value = context.getString(resId).trim()
+                if (value.isNotEmpty()) return@runCatching value
+            }
+        }
+        null
+    }.getOrNull()
+
+    private fun getOrInitFirebaseApp(appContext: Context): FirebaseApp? =
+        ensureFirebaseInitialized(appContext)
 
     /**
      * Pure deterministic evaluator used by both runtime preflight checks and JVM unit tests.

@@ -10,6 +10,7 @@ import com.example.models.HostingProvider
 import com.example.providers.GatewayAuthCredential
 import com.example.providers.SmartGatewayAdapter
 import com.example.security.SecureCredentialStore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -66,6 +67,25 @@ data class ParallelImageComparisonResult(
     val latencyMs: Long = 0L
 )
 
+data class SuperMixRenderCandidate(
+    val modelId: String,
+    val backendLabel: String,
+    val localFilePath: String,
+    val tierLabel: String,
+    val latencyMs: Long,
+    val qualityScore: Int,
+    val width: Int = 0,
+    val height: Int = 0,
+    val isWinner: Boolean = false
+)
+
+data class SuperMixFusionResult(
+    val winner: RoutedImageOutput,
+    val candidates: List<SuperMixRenderCandidate>,
+    val branchErrors: List<String> = emptyList(),
+    val fusedSummary: String = ""
+)
+
 data class LuminaBackendOption(
     val id: String,
     val displayLabel: String,
@@ -91,14 +111,15 @@ class ImageProviderRouter(
     private val gatewayBaseUrlProvider: () -> String,
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .writeTimeout(20, TimeUnit.SECONDS)
-        .callTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
+        .callTimeout(95, TimeUnit.SECONDS)
         .build(),
     private val authCredentialProvider: (suspend (forceRefresh: Boolean) -> GatewayAuthCredential?)? = null,
     private val allowInsecureLoopbackForTest: Boolean = false,
     private val directCloudflareBaseUrlOverride: String? = null
 ) {
+    internal val configuredHttpClient: OkHttpClient get() = httpClient
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
     private class ProxyHttpException(
@@ -538,6 +559,272 @@ class ImageProviderRouter(
         }
     }
 
+    /**
+     * Stage 2 Unified Parallel Multi-Engine Render Pool for LUMINA APEX-X:
+     * Launches a bounded pool (Fast FLUX.1-Schnell || High-Fidelity FLUX.2-Dev/Lucid + optional BYOK Gemini)
+     * inside `supervisorScope`, scores every valid candidate bitmap, promotes the winner, and preserves
+     * secondary renders for optional "N engines fused • Compare" inspection.
+     * Enforces Zero-Spend $0.00 default unless user explicitly saved a BYOK key.
+     */
+    suspend fun routeAndGenerateSuperMix(
+        blueprint: VisualBlueprint,
+        aspect: LuminaAspectSpec,
+        referenceImagePath: String? = null,
+        preferredModelOrder: List<String>? = null,
+        thinkingLevel: ThinkingLevelOption = ThinkingLevelOption.AUTO_3_GEAR,
+        seed: Int? = null,
+        referenceImagePaths: List<String> = emptyList(),
+        branchTimeoutMs: Long = 90_000L,
+        includeByokBranch: Boolean = true,
+        skipBoundsCheckForUnitTest: Boolean = false,
+        onFastPreviewReady: (suspend (RoutedImageOutput) -> Unit)? = null,
+        onStage: suspend (Int, String) -> Unit = { _, _ -> }
+    ): Result<SuperMixFusionResult> = withContext(Dispatchers.IO) {
+        val refPaths = buildList {
+            if (!referenceImagePath.isNullOrBlank()) add(referenceImagePath)
+            referenceImagePaths.forEach { if (it.isNotBlank() && it !in this) add(it) }
+        }
+        val effectiveSeed = seed ?: (((blueprint.masterPromptEn.hashCode() xor System.nanoTime().toInt()) and 0x7FFFFFFF).let { if (it <= 0) 1 else it })
+
+        val highFidelityModel = preferredModelOrder?.firstOrNull {
+            it == CF_FLUX_2_DEV || it == CF_LUCID_ORIGIN || it == CF_FLUX_KLEIN_9B || it == CF_FLUX_KLEIN
+        } ?: if (thinkingLevel == ThinkingLevelOption.HIGH || thinkingLevel == ThinkingLevelOption.EXTREME_SUPER_POWERFUL) {
+            CF_FLUX_2_DEV
+        } else {
+            CF_FLUX_KLEIN
+        }
+
+        val paidGeminiKey = credentialStore.getPaidGeminiKey()?.trim().orEmpty()
+            .ifEmpty { credentialStore.getApiKey(HostingProvider.GEMINI_PLATFORM_DIRECT)?.trim().orEmpty() }
+
+        val poolModels = buildList {
+            add(CF_FLUX_SCHNELL) // Fast branch for rapid preview & resilient fallback
+            if (highFidelityModel != CF_FLUX_SCHNELL) add(highFidelityModel) // High-fidelity branch
+            if (includeByokBranch && paidGeminiKey.isNotEmpty()) add(GEMINI_BYOK_MODEL_SELECTION) // Optional BYOK branch
+        }.distinct().take(3)
+
+        val gatewayUrl = gatewayBaseUrlProvider().trim().trimEnd('/')
+        val hasGatewayCred = isReachableGatewayUrl(gatewayUrl) && resolveGatewayCredential(forceRefresh = false) != null
+        val hasDirectCf = !credentialStore.getCloudflareAccountId().isNullOrBlank() &&
+            !credentialStore.getCloudflareAiToken().isNullOrBlank()
+
+        if (!hasGatewayCred && !hasDirectCf && paidGeminiKey.isEmpty()) {
+            val singleFallback = routeAndGenerate(
+                blueprint = blueprint,
+                aspect = aspect,
+                referenceImagePath = refPaths.firstOrNull(),
+                referenceImagePaths = refPaths,
+                preferredModelOrder = preferredModelOrder,
+                thinkingLevel = thinkingLevel,
+                seed = effectiveSeed,
+                onStage = onStage
+            )
+            return@withContext singleFallback.map { out ->
+                val scored = scoreImageCandidate(out.file, aspect, latencyMs = 1L, modelId = out.rawModelId, skipBoundsCheckForUnitTest = skipBoundsCheckForUnitTest)
+                SuperMixFusionResult(
+                    winner = out,
+                    candidates = listOf(
+                        SuperMixRenderCandidate(
+                            modelId = out.rawModelId,
+                            backendLabel = out.backendModel,
+                            localFilePath = out.file.absolutePath,
+                            tierLabel = out.tierLabel,
+                            latencyMs = 1L,
+                            qualityScore = scored.score,
+                            width = scored.width,
+                            height = scored.height,
+                            isWinner = true
+                        )
+                    ),
+                    fusedSummary = "1 engine rendered (${out.backendModel})"
+                )
+            }
+        }
+
+        onStage(38, "Fusing ${poolModels.size} engines in parallel (${poolModels.joinToString(" + ") { friendlyBackendName(it) }})...")
+
+        val branchResults = supervisorScope {
+            poolModels.map { modelId ->
+                async {
+                    val startMs = System.currentTimeMillis()
+                    try {
+                        val timed = withTimeoutOrNull(branchTimeoutMs) {
+                            routeAndGenerate(
+                                blueprint = blueprint,
+                                aspect = aspect,
+                                referenceImagePath = refPaths.firstOrNull(),
+                                referenceImagePaths = refPaths,
+                                preferredModelOrder = listOf(modelId),
+                                thinkingLevel = thinkingLevel,
+                                seed = effectiveSeed,
+                                selectedModelId = modelId,
+                                strictSelectedModel = true
+                            )
+                        } ?: Result.failure(IllegalStateException("Timed out after ${branchTimeoutMs / 1000}s for $modelId"))
+                        val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                        if (timed.isSuccess && modelId == CF_FLUX_SCHNELL && onFastPreviewReady != null) {
+                            runCatching { onFastPreviewReady(timed.getOrThrow()) }
+                        }
+                        Triple(modelId, timed, latency)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        val latency = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                        Triple(modelId, Result.failure(t), latency)
+                    }
+                }
+            }.awaitAll()
+        }
+
+        val scoredCandidates = mutableListOf<Pair<RoutedImageOutput, SuperMixRenderCandidate>>()
+        val errors = mutableListOf<String>()
+
+        for ((modelId, res, latency) in branchResults) {
+            if (res.isSuccess) {
+                val out = res.getOrThrow()
+                val scored = scoreImageCandidate(
+                    file = out.file,
+                    requestedAspect = aspect,
+                    latencyMs = latency,
+                    modelId = modelId,
+                    skipBoundsCheckForUnitTest = skipBoundsCheckForUnitTest
+                )
+                if (scored.isValid) {
+                    scoredCandidates.add(
+                        out to SuperMixRenderCandidate(
+                            modelId = out.rawModelId,
+                            backendLabel = out.backendModel,
+                            localFilePath = out.file.absolutePath,
+                            tierLabel = out.tierLabel,
+                            latencyMs = latency,
+                            qualityScore = scored.score,
+                            width = scored.width,
+                            height = scored.height,
+                            isWinner = false
+                        )
+                    )
+                } else {
+                    errors.add("$modelId: invalid bitmap (${scored.width}x${scored.height})")
+                }
+            } else {
+                errors.add("$modelId: ${res.exceptionOrNull()?.localizedMessage ?: "failed"}")
+            }
+        }
+
+        if (scoredCandidates.isEmpty()) {
+            // Final graceful recovery via standard multi-tier fallback (incl. Tier 3 Pollinations)
+            onStage(72, "Recovering via backup free engine...")
+            val fallbackRes = routeAndGenerate(
+                blueprint = blueprint,
+                aspect = aspect,
+                referenceImagePath = refPaths.firstOrNull(),
+                referenceImagePaths = refPaths,
+                preferredModelOrder = preferredModelOrder,
+                thinkingLevel = thinkingLevel,
+                seed = effectiveSeed,
+                selectedModelId = LUMINA_MODEL_AUTO,
+                strictSelectedModel = false,
+                onStage = onStage
+            )
+            return@withContext fallbackRes.map { out ->
+                val scored = scoreImageCandidate(out.file, aspect, latencyMs = 1L, modelId = out.rawModelId, skipBoundsCheckForUnitTest = skipBoundsCheckForUnitTest)
+                SuperMixFusionResult(
+                    winner = out,
+                    candidates = listOf(
+                        SuperMixRenderCandidate(
+                            modelId = out.rawModelId,
+                            backendLabel = out.backendModel,
+                            localFilePath = out.file.absolutePath,
+                            tierLabel = out.tierLabel,
+                            latencyMs = 1L,
+                            qualityScore = scored.score,
+                            width = scored.width,
+                            height = scored.height,
+                            isWinner = true
+                        )
+                    ),
+                    branchErrors = errors,
+                    fusedSummary = "Recovered via ${out.backendModel}"
+                )
+            }
+        }
+
+        val ranked = scoredCandidates.sortedByDescending { it.second.qualityScore }
+        val winningOutput = ranked.first().first
+        val finalCandidates = ranked.mapIndexed { idx, pair ->
+            pair.second.copy(isWinner = idx == 0)
+        }
+        val summary = if (finalCandidates.size > 1) {
+            "${finalCandidates.size} engines fused • Best: ${winningOutput.backendModel}"
+        } else {
+            "Engine: ${winningOutput.backendModel}"
+        }
+        onStage(94, summary)
+        Result.success(
+            SuperMixFusionResult(
+                winner = winningOutput,
+                candidates = finalCandidates,
+                branchErrors = errors,
+                fusedSummary = summary
+            )
+        )
+    }
+
+    internal data class CandidateScore(
+        val isValid: Boolean,
+        val score: Int,
+        val width: Int,
+        val height: Int
+    )
+
+    internal fun scoreImageCandidate(
+        file: File,
+        requestedAspect: LuminaAspectSpec,
+        latencyMs: Long,
+        modelId: String,
+        skipBoundsCheckForUnitTest: Boolean = false
+    ): CandidateScore {
+        if (!file.exists() || file.length() <= 0L) {
+            return CandidateScore(isValid = false, score = 0, width = 0, height = 0)
+        }
+        var w = requestedAspect.width
+        var h = requestedAspect.height
+        if (!skipBoundsCheckForUnitTest) {
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, opts)
+            if (opts.outWidth <= 0 || opts.outHeight <= 0) {
+                return CandidateScore(isValid = false, score = 0, width = opts.outWidth, height = opts.outHeight)
+            }
+            w = opts.outWidth
+            h = opts.outHeight
+        }
+        val actualRatio = w.toFloat() / h.coerceAtLeast(1).toFloat()
+        val ratioDrift = kotlin.math.abs(actualRatio - requestedAspect.ratioFloat)
+        val aspectScore = (30 - (ratioDrift * 25f).toInt()).coerceIn(5, 30)
+        val resScore = when {
+            w * h >= 1_000_000 -> 28
+            w * h >= 500_000 -> 22
+            else -> 14
+        }
+        val modelBonus = when {
+            modelId == GEMINI_BYOK_MODEL_SELECTION || modelId.startsWith("gemini-") -> 28
+            modelId == CF_FLUX_2_DEV -> 26
+            modelId == CF_LUCID_ORIGIN || modelId == CF_FLUX_KLEIN_9B -> 24
+            modelId == CF_FLUX_KLEIN -> 20
+            modelId == CF_PHOENIX -> 18
+            modelId == CF_FLUX_SCHNELL -> 15
+            else -> 14
+        }
+        val detailScore = ((file.length() / 16_384L).toInt()).coerceIn(2, 14)
+        val speedBonus = if (latencyMs in 1..4_000L) 2 else 0
+        return CandidateScore(
+            isValid = true,
+            score = (aspectScore + resScore + modelBonus + detailScore + speedBonus).coerceIn(1, 100),
+            width = w,
+            height = h
+        )
+    }
+
     private fun callPollinationsFallback(
         prompt: String,
         aspect: LuminaAspectSpec,
@@ -744,8 +1031,15 @@ class ImageProviderRouter(
             val usedModel = resp.header("X-Sandy-Image-Model")?.takeIf { it.isNotBlank() }
                 ?: json.optString("backend_model")
                 .ifBlank { json.optString("model_used") }
+                .ifBlank { json.optJSONObject("request_metadata")?.optString("fallback_model_used").orEmpty() }
                 .ifBlank { preferredModel }
-            return Base64.decode(b64, Base64.DEFAULT) to usedModel
+            val decodedBytes = Base64.decode(b64, Base64.DEFAULT)
+            val validatedBytes = decodeAndValidateImageResponse(
+                contentType = resp.header("X-Sandy-Image-Mime") ?: "image/png",
+                rawBytes = decodedBytes,
+                skipBoundsCheckForUnitTest = allowInsecureLoopbackForTest
+            )
+            return validatedBytes to usedModel
         }
     }
 
@@ -827,8 +1121,8 @@ class ImageProviderRouter(
             .build()
 
         val multiClient = httpClient.newBuilder()
-            .readTimeout(45, TimeUnit.SECONDS)
-            .callTimeout(45, TimeUnit.SECONDS)
+            .readTimeout(90, TimeUnit.SECONDS)
+            .callTimeout(95, TimeUnit.SECONDS)
             .build()
 
         multiClient.newCall(req).execute().use { resp ->

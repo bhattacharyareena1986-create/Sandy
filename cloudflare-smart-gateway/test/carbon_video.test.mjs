@@ -530,4 +530,129 @@ describe("Carbon Fusion Video Intelligence Engine (Worker Gateway Contract)", ()
     const auditJson = await auditResp.json();
     assert.ok(auditJson.overall_score >= 70);
   });
+
+  it("7. Video adapters honor *_MODEL_ID env overrides and surface UPSTREAM_MODEL_UNAVAILABLE on 404", async () => {
+    const calledUrls = [];
+    const env = {
+      ...baseEnv,
+      VEO_API_KEY: "veo_secret_override_test",
+      VEO_MODEL_ID: "veo-3.2-custom-override"
+    };
+    const notFoundFetch = async (url) => {
+      calledUrls.push(String(url));
+      return new Response(JSON.stringify({ error: { message: "Model not found" } }), {
+        status: 404,
+        headers: { "Content-Type": "application/json" }
+      });
+    };
+
+    const resp = await handleGatewayRequest(
+      new Request("https://sandy.workers.dev/v1/video/jobs", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer test-master-token",
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          prompt: "Aerial drone shot over glowing fjords",
+          provider: "veo",
+          duration_sec: 6,
+          confirmPaidRender: true,
+          maxApprovedCostUsd: 5
+        })
+      }),
+      env,
+      { fetchFn: notFoundFetch }
+    );
+    assert.equal(resp.status, 502);
+    assert.ok(calledUrls[0].includes("veo-3.2-custom-override"));
+    const json = await resp.json();
+    assert.equal(json.error.code, "UPSTREAM_MODEL_UNAVAILABLE");
+    assert.equal(json.error.fallback_recommended, "free_storyboard");
+    assert.equal(json.error.model_id, "veo-3.2-custom-override");
+  });
+
+  it("8. Unverified preview slugs stay out of auto /v1/video/plan selection until *_MODEL_ID override is set", async () => {
+    const fakePlanFetch = async () => {
+      throw new Error("Should not hit upstream video APIs during /plan");
+    };
+
+    // Case A: KLING_API_KEY present WITHOUT KLING_MODEL_ID -> UNVERIFIED_PREVIEW_SLUG & free storyboard fallback
+    const unverifiedEnv = { ...baseEnv, KLING_API_KEY: "kling_key_without_override" };
+    const provUnverifiedResp = await handleGatewayRequest(
+      new Request("https://sandy.workers.dev/v1/video/providers", {
+        method: "GET",
+        headers: { Authorization: "Bearer test-master-token" }
+      }),
+      unverifiedEnv
+    );
+    assert.equal(provUnverifiedResp.status, 200);
+    const provUnverifiedJson = await provUnverifiedResp.json();
+    const klingUnverified = provUnverifiedJson.providers.find((p) => p.provider === "kling");
+    assert.equal(klingUnverified.configured, true);
+    assert.equal(klingUnverified.model_slug_verified, false);
+    assert.equal(klingUnverified.availability_status, "UNVERIFIED_PREVIEW_SLUG");
+
+    const planUnverifiedResp = await handleGatewayRequest(
+      new Request("https://sandy.workers.dev/v1/video/plan", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer test-master-token",
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          prompt: "Slow aerial shot of misty bamboo forest at sunrise",
+          duration_sec: 8,
+          aspect_ratio: "16:9"
+        })
+      }),
+      unverifiedEnv,
+      { fetchFn: fakePlanFetch }
+    );
+    assert.equal(planUnverifiedResp.status, 200);
+    const planUnverifiedJson = await planUnverifiedResp.json();
+    assert.equal(planUnverifiedJson.mode, "FREE_DIRECTOR_STORYBOARD_MODE");
+    assert.match(planUnverifiedJson.zero_spend_notice, /unverified|KLING_MODEL_ID|\*_MODEL_ID/i);
+
+    // Case B: KLING_API_KEY + KLING_MODEL_ID override -> CONFIGURED_READY & LIVE_VIDEO_RENDER recommendation
+    const verifiedEnv = {
+      ...baseEnv,
+      KLING_API_KEY: "kling_key_with_override",
+      KLING_MODEL_ID: "kling-v2-master"
+    };
+    const provVerifiedResp = await handleGatewayRequest(
+      new Request("https://sandy.workers.dev/v1/video/providers", {
+        method: "GET",
+        headers: { Authorization: "Bearer test-master-token" }
+      }),
+      verifiedEnv
+    );
+    assert.equal(provVerifiedResp.status, 200);
+    const provVerifiedJson = await provVerifiedResp.json();
+    const klingVerified = provVerifiedJson.providers.find((p) => p.provider === "kling");
+    assert.equal(klingVerified.configured, true);
+    assert.equal(klingVerified.model_slug_verified, true);
+    assert.equal(klingVerified.availability_status, "CONFIGURED_READY");
+
+    const planVerifiedResp = await handleGatewayRequest(
+      new Request("https://sandy.workers.dev/v1/video/plan", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer test-master-token",
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          prompt: "Slow aerial shot of misty bamboo forest at sunrise",
+          duration_sec: 8,
+          aspect_ratio: "16:9"
+        })
+      }),
+      verifiedEnv,
+      { fetchFn: fakePlanFetch }
+    );
+    assert.equal(planVerifiedResp.status, 200);
+    const planVerifiedJson = await planVerifiedResp.json();
+    assert.equal(planVerifiedJson.mode, "LIVE_VIDEO_RENDER");
+    assert.equal(planVerifiedJson.recommended_provider, "kling");
+  });
 });

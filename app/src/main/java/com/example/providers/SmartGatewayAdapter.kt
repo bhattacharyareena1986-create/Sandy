@@ -89,7 +89,17 @@ data class GatewayVerificationResult(
     val message: String,
     val httpCode: Int? = null,
     val latencyMs: Long = 0L
-)
+) {
+    fun formatFailureHeadline(): String {
+        val stage = failedStage
+        val cleanMsg = message.ifBlank { "Smart Gateway verification failed." }
+        return if (stage != null && stage in 1..5) {
+            "Stage $stage/5 Failed: $cleanMsg"
+        } else {
+            cleanMsg
+        }
+    }
+}
 
 enum class GatewayActivationStatusKind {
     CHECKING,
@@ -1064,6 +1074,23 @@ open class SmartGatewayAdapter(
             .put("messages", messages)
             .put("stream", stream)
 
+        if (request.strictProvider) {
+            payload.put("strict_provider", true)
+            val prefSlug = when (request.model.hostingProvider) {
+                HostingProvider.GROQ -> "groq"
+                HostingProvider.FIREBASE_AI_LOGIC,
+                HostingProvider.GEMINI_PLATFORM_DIRECT -> "gemini"
+                HostingProvider.CEREBRAS -> "cerebras"
+                HostingProvider.OPENROUTER_FREE -> "openrouter"
+                HostingProvider.MISTRAL_DIRECT -> "mistral"
+                HostingProvider.NVIDIA_NIM -> "nvidia_nim"
+                else -> null
+            }
+            if (prefSlug != null) {
+                payload.put("preferred_provider", prefSlug)
+            }
+        }
+
         val safeTemp = (request.temperature ?: AppPreferences.DEFAULT_TEMPERATURE)
             .coerceIn(AppPreferences.MIN_TEMPERATURE, AppPreferences.MAX_TEMPERATURE)
         payload.put("temperature", safeTemp)
@@ -1409,9 +1436,11 @@ open class SmartGatewayAdapter(
             headerLookup: (String) -> String?,
             fallbackLatencyMs: Long = 0L
         ): GatewayTelemetryHeaders {
-            val provider = headerLookup("X-Upstream-Provider")?.trim()?.takeIf { it.isNotEmpty() }
+            val provider = headerLookup("X-Actual-Provider")?.trim()?.takeIf { it.isNotEmpty() }
+                ?: headerLookup("X-Upstream-Provider")?.trim()?.takeIf { it.isNotEmpty() }
                 ?: headerLookup("X-Gateway-Provider")?.trim()?.takeIf { it.isNotEmpty() }
-            val model = headerLookup("X-Upstream-Model")?.trim()?.takeIf { it.isNotEmpty() }
+            val model = headerLookup("X-Actual-Model")?.trim()?.takeIf { it.isNotEmpty() }
+                ?: headerLookup("X-Upstream-Model")?.trim()?.takeIf { it.isNotEmpty() }
                 ?: headerLookup("X-Gateway-Model")?.trim()?.takeIf { it.isNotEmpty() }
             val fallbackCount = headerLookup("X-Gateway-Fallback-Count")?.trim()?.toIntOrNull()?.coerceAtLeast(0) ?: 0
             val cacheStatus = headerLookup("X-Gateway-Cache-Status")?.trim()?.takeIf { it.isNotEmpty() }
@@ -1437,7 +1466,7 @@ open class SmartGatewayAdapter(
         }
 
         fun isFallbackEligibleStatus(httpCode: Int, rawBody: String): Boolean {
-            if (httpCode >= 500 || httpCode == 408 || httpCode == 429 || httpCode == 401 || httpCode == 403) return true
+            if (httpCode >= 500 || httpCode == 408 || httpCode == 424 || httpCode == 429 || httpCode == 401 || httpCode == 403) return true
             return rawBody.contains("1027") || rawBody.contains("exceeded", ignoreCase = true)
         }
 
@@ -1448,6 +1477,7 @@ open class SmartGatewayAdapter(
             return when (httpCode) {
                 401 -> "Gateway rejected credentials (HTTP 401)."
                 403 -> "Gateway blocked request (HTTP 403 — check \$0.00 free-tier policy or auth)."
+                424 -> "Requested provider is unavailable on Smart Gateway (HTTP 424)."
                 429 -> "Smart Gateway rate limited (HTTP 429)."
                 in 500..599 -> "Smart Gateway error (HTTP $httpCode)."
                 else -> "Smart Gateway returned HTTP $httpCode."

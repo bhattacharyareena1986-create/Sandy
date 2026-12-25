@@ -242,37 +242,44 @@ export async function handlePostImageGenerate(
   const background =
     body.background ?? (blueprint.intent === "transparent_rgba" ? "transparent" : "opaque");
 
-  // Parallel Compare mode (Tier 0 free multi-model fan-out across Workers AI models)
+  // Parallel Super-Mix / Compare mode (Tier 0 free multi-model fan-out across fast + heavyweight Workers AI models)
   if (body.routing_mode === "parallel_compare" || (Array.isArray(body.compare_models) && body.compare_models.length > 0)) {
     const models = (
       body.compare_models && body.compare_models.length > 0
         ? body.compare_models
-        : ["@cf/black-forest-labs/flux-1-schnell", "@cf/leonardo/lucid-origin"]
+        : [
+            "@cf/black-forest-labs/flux-1-schnell",
+            "@cf/black-forest-labs/flux-2-dev",
+            "@cf/leonardo/lucid-origin"
+          ]
     ).slice(0, 3);
 
-    const results = await Promise.all(
+    const settled = await Promise.allSettled(
       models.map(async (modelId) => {
-        try {
-          const out = await generateWithCloudflareFlux(env, {
-            prompt: blueprint.compiled_prompts.cloudflare_flux,
-            modelId,
-            aspectRatio: body.aspect_ratio ?? "1:1",
-            resolution: "1K",
-            outputFormat: "png",
-            background: "opaque",
-            numberOfImages: 1,
-            references: refs
-          });
-          return { model_id: modelId, ok: true, artifacts: out.artifacts };
-        } catch (err) {
-          return {
-            model_id: modelId,
-            ok: false,
-            error: redactSecrets(err instanceof Error ? err.message : String(err), collectAllConfiguredSecrets(env))
-          };
-        }
+        const out = await generateWithCloudflareFlux(env, {
+          prompt: blueprint.compiled_prompts.cloudflare_flux,
+          modelId,
+          aspectRatio: body.aspect_ratio ?? "1:1",
+          resolution: "1K",
+          outputFormat: "png",
+          background: "opaque",
+          numberOfImages: 1,
+          references: refs
+        });
+        return { model_id: modelId, ok: true as const, artifacts: out.artifacts };
       })
     );
+    const results = settled.map((entry, idx) => {
+      if (entry.status === "fulfilled") {
+        return entry.value;
+      }
+      const err = entry.reason;
+      return {
+        model_id: models[idx],
+        ok: false as const,
+        error: redactSecrets(err instanceof Error ? err.message : String(err), collectAllConfiguredSecrets(env))
+      };
+    });
     const anyOk = results.some((r) => r.ok);
     return jsonResponse(
       {
@@ -330,6 +337,146 @@ export async function handlePostImageGenerate(
   const compiled = resolveCompiledPrompt(provider, body.prompt, blueprint);
   const effectiveComplexity = body.complexity ?? compiled.complexity ?? "medium";
   const effectiveQuality = body.quality ?? compiled.quality ?? "high";
+
+  const isDualLaneSuperMix =
+    provider === "cloudflare_flux" &&
+    !body.model_id?.trim() &&
+    (body.routing_mode === "super_mix_parallel" || body.routing_mode === "auto" || !body.routing_mode);
+
+  if (isDualLaneSuperMix) {
+    const styleSignals = `${body.prompt} ${blueprint.intent}`.toLowerCase();
+    const useLucidMaster =
+      /(anime|manga|illustration|cartoon|vector|typography|poster|logo|vfx|cyberpunk|neon|comic|fantasy art|sticker)/.test(
+        styleSignals
+      ) || blueprint.intent === "poster_thumbnail" || blueprint.intent === "logo_icon" || blueprint.intent === "infographic";
+    const fastModel = "@cf/black-forest-labs/flux-2-klein-4b";
+    const masterModel = useLucidMaster
+      ? "@cf/leonardo/lucid-origin"
+      : "@cf/black-forest-labs/flux-2-dev";
+    const lanes = [
+      { lane: "fast", modelId: fastModel },
+      { lane: "master", modelId: masterModel }
+    ];
+
+    const settledLanes = await Promise.allSettled(
+      lanes.map(async ({ lane, modelId: laneModel }) => {
+        const laneStart = nowFn();
+        const out = await generateWithCloudflareFlux(env, {
+          prompt: compiled.prompt,
+          modelId: laneModel,
+          aspectRatio: body.aspect_ratio ?? "1:1",
+          resolution,
+          outputFormat,
+          background,
+          numberOfImages: 1,
+          references: refs,
+          steps: body.steps,
+          guidance: body.guidance,
+          seed: body.seed
+        });
+        return {
+          lane,
+          requested_model: laneModel,
+          ok: true as const,
+          latency_ms: Math.max(0, nowFn() - laneStart),
+          result: out
+        };
+      })
+    );
+
+    const successes: Array<{
+      lane: string;
+      requested_model: string;
+      latency_ms: number;
+      result: ImageAdapterResult;
+    }> = [];
+    const laneErrors: Array<{ lane: string; model_id: string; error: string }> = [];
+
+    settledLanes.forEach((entry, idx) => {
+      if (entry.status === "fulfilled") {
+        successes.push({
+          lane: entry.value.lane,
+          requested_model: entry.value.requested_model,
+          latency_ms: entry.value.latency_ms,
+          result: entry.value.result
+        });
+      } else {
+        laneErrors.push({
+          lane: lanes[idx].lane,
+          model_id: lanes[idx].modelId,
+          error: redactSecrets(
+            entry.reason instanceof Error ? entry.reason.message : String(entry.reason),
+            collectAllConfiguredSecrets(env)
+          )
+        });
+      }
+    });
+
+    if (successes.length > 0) {
+      // Master lane wins whenever it succeeded without falling back; otherwise highest-quality available.
+      const masterWin = successes.find(
+        (s) => s.lane === "master" && !s.result.request_metadata?.fallback_model_used
+      );
+      const anyMaster = successes.find((s) => s.lane === "master");
+      const winner = masterWin ?? anyMaster ?? successes[0];
+
+      const variants = successes.map((s) => {
+        const firstArt = s.result.artifacts[0];
+        return {
+          model_id: s.result.model_id,
+          lane: s.lane,
+          latency_ms: s.latency_ms,
+          width: firstArt?.width ?? s.result.request_metadata?.width,
+          height: firstArt?.height ?? s.result.request_metadata?.height,
+          mime_type: firstArt?.mime_type ?? "image/png",
+          b64_json: firstArt?.b64_json
+        };
+      });
+
+      const fallbackUsedModels = successes
+        .map((s) => s.result.request_metadata?.fallback_model_used)
+        .filter((m): m is string => typeof m === "string" && m.length > 0);
+
+      sharedImageCircuitBreaker.recordSuccess(provider);
+      return jsonResponse(
+        {
+          engine: "CARBON_FUSION_IMAGE_INTELLIGENCE",
+          mode: "SUPER_MIX_DUAL_LANE",
+          provider: winner.result.provider,
+          model_id: winner.result.model_id,
+          tier: "tier_0_free",
+          estimated_cost_usd: 0,
+          requirement_warnings: chosen.requirement_warnings,
+          blueprint,
+          artifacts: winner.result.artifacts,
+          variants,
+          request_metadata: {
+            ...winner.result.request_metadata,
+            super_mix_parallel: true,
+            lanes_attempted: lanes.map((l) => l.modelId),
+            lanes_succeeded: successes.length,
+            ...(fallbackUsedModels.length > 0 ? { fallback_model_used: fallbackUsedModels[0] } : {}),
+            ...(laneErrors.length > 0 ? { lane_errors: laneErrors } : {})
+          }
+        },
+        200,
+        authHeaders
+      );
+    }
+
+    sharedImageCircuitBreaker.recordFailure(provider, nowFn());
+    return jsonResponse(
+      {
+        error: {
+          message: laneErrors.map((e) => `${e.lane}(${e.model_id}): ${e.error}`).join(" | "),
+          type: "upstream_image_error",
+          provider
+        }
+      },
+      502,
+      authHeaders
+    );
+  }
 
   const cost = estimateImageCost({
     provider,

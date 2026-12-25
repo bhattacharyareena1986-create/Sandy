@@ -178,13 +178,13 @@ class SmartGatewayDualAuthVerificationTest {
         assertFalse(payload.has("include_reasoning"))
 
         val geminiReq = ProviderRequest(
-            model = testModel(provider = HostingProvider.FIREBASE_AI_LOGIC, officialId = "gemini-4-hydrogen"),
+            model = testModel(provider = HostingProvider.FIREBASE_AI_LOGIC, officialId = "gemini-4-neon"),
             prompt = "deep",
             thinkingMode = ThinkingMode.SUPER_EXTREME,
             maxOutputTokens = 24_000
         )
         val gemPayload = adapter.buildGatewayPayload(geminiReq, stream = true)
-        assertEquals("gemini/gemini-4-hydrogen", gemPayload.getString("model"))
+        assertEquals("gemini/gemini-4-neon", gemPayload.getString("model"))
         assertEquals("xhigh", gemPayload.getString("reasoning_effort"))
         assertEquals("xhigh", gemPayload.getString("thinking_level"))
         assertEquals(24_000, gemPayload.getInt("max_tokens"))
@@ -352,7 +352,11 @@ class SmartGatewayDualAuthVerificationTest {
             baseUrlProvider = { "https://gw.example.workers.dev" },
             clientTokenProvider = { null },
             hasFirebaseSessionProvider = { true }
-        )
+        ).apply {
+            val field = SmartGatewayAdapter::class.java.getDeclaredField("verifiedGatewayProviders")
+            field.isAccessible = true
+            field.set(this, mapOf("cerebras" to true))
+        }
         val pm = ProviderManager(
             adapters = mapOf(HostingProvider.CEREBRAS to unconfiguredCerebras),
             modelRegistry = registry,
@@ -363,6 +367,7 @@ class SmartGatewayDualAuthVerificationTest {
         )
         pm.refreshConfigurationStates()
         assertTrue(HostingProvider.CEREBRAS in pm.getConfiguredProviders())
+        assertFalse(pm.isProviderConfirmedOnGateway(HostingProvider.GROQ))
 
         val zeroCostGemini = testModel(
             id = "gemini_direct_free",

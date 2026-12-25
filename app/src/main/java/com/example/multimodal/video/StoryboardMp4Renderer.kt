@@ -35,10 +35,16 @@ import com.example.providers.GatewayAuthCredential
 import com.example.providers.SmartGatewayAdapter
 import com.example.security.SecureCredentialStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicInteger
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -71,13 +77,14 @@ class StoryboardMp4Renderer(
     private val gatewayBaseUrlProvider: () -> String,
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .writeTimeout(20, TimeUnit.SECONDS)
-        .callTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
+        .callTimeout(110, TimeUnit.SECONDS)
         .build(),
     private val keyframeGenerator: (suspend (VisualBlueprint, LuminaAspectSpec, String?) -> Result<File>)? = null,
     private val authCredentialProvider: (suspend (forceRefresh: Boolean) -> GatewayAuthCredential?)? = null
 ) {
+    internal val configuredHttpClient: OkHttpClient get() = httpClient
     private suspend fun resolveGatewayCredential(forceRefresh: Boolean = false): GatewayAuthCredential? {
         val masterToken = credentialStore.getGatewayClientToken()?.trim().orEmpty()
         if (masterToken.isNotEmpty()) {
@@ -132,7 +139,7 @@ class StoryboardMp4Renderer(
                 val tempDir = File(context.cacheDir, "video_scenes/chronos_${UUID.randomUUID()}").apply { mkdirs() }
 
                 try {
-                    // Step 1: Generate cohesive HD AI keyframes with 2x exponential backoff (1500ms, 3000ms)
+                    // Step 1 + Step 2 (PARALLEL): Bounded parallel keyframe generation || voiceover audio synthesis
                     val totalScenes = plan.scenes.size
                     val gatewayBaseUrl = gatewayBaseUrlProvider().trim().trimEnd('/')
                     val hasGatewayAuth = gatewayBaseUrl.startsWith("https://", ignoreCase = true) &&
@@ -143,106 +150,184 @@ class StoryboardMp4Renderer(
                         !credentialStore.getPollinationsApiKey().isNullOrBlank() ||
                         hasGatewayAuth
                     val maxUniqueFetches = if (hasCloudImageKey || keyframeGenerator != null) totalScenes else 4
-                    val generatedByPrompt = linkedMapOf<String, File>()
-                    val realAiFiles = ArrayList<File>(totalScenes)
-                    val frameFiles = ArrayList<File>(totalScenes)
-                    var lastKeyframeError: Throwable? = null
-                    val frameIsReused = ArrayList<Boolean>(totalScenes)
+                    val keyframeParallelism = if (hasCloudImageKey || keyframeGenerator != null) 2 else 1
+                    val keyframeSemaphore = Semaphore(keyframeParallelism)
                     val baseSeed = (plan.title.hashCode() * 31) and 0x7FFFFFFF
+                    val expectedTotalDurationMs = sceneDurationsMs.sum().coerceAtLeast(5_000L)
+                    val hasAnyNarration = !voiceoverMuted && plan.scenes.any {
+                        NarrationSanitizer.sanitizeForSpeech(it.narrationText, 260).isNotBlank()
+                    }
+                    val genrePreferredModels = when (resolvedGenre) {
+                        ChronosGenre.ANIME_SAKUGA, ChronosGenre.VFX_ACTION -> listOf(
+                            ImageProviderRouter.CF_LUCID_ORIGIN,
+                            ImageProviderRouter.CF_PHOENIX,
+                            ImageProviderRouter.CF_FLUX_2_DEV,
+                            ImageProviderRouter.CF_FLUX_KLEIN_9B,
+                            ImageProviderRouter.CF_FLUX_SCHNELL
+                        )
+                        ChronosGenre.CINEMATIC_MOVIE, ChronosGenre.THREE_D_ANIMATION -> listOf(
+                            ImageProviderRouter.CF_FLUX_2_DEV,
+                            ImageProviderRouter.CF_FLUX_KLEIN_9B,
+                            ImageProviderRouter.CF_FLUX_KLEIN,
+                            ImageProviderRouter.CF_PHOENIX,
+                            ImageProviderRouter.CF_FLUX_SCHNELL
+                        )
+                        ChronosGenre.DOCUMENTARY, ChronosGenre.AUTO -> listOf(
+                            ImageProviderRouter.CF_FLUX_KLEIN_9B,
+                            ImageProviderRouter.CF_FLUX_2_DEV,
+                            ImageProviderRouter.CF_FLUX_KLEIN,
+                            ImageProviderRouter.CF_FLUX_SCHNELL
+                        )
+                    }
 
-                    for ((idx, scene) in plan.scenes.withIndex()) {
-                        val promptKey = if (idx == 0 && !referenceImagePath.isNullOrBlank()) {
+                    // Determine unique prompt slots up to maxUniqueFetches deterministically
+                    val promptKeyByIndex = plan.scenes.mapIndexed { idx, scene ->
+                        if (idx == 0 && !referenceImagePath.isNullOrBlank()) {
                             "REF_0_${scene.visualPromptEn}"
                         } else {
                             scene.visualPromptEn
                         }
-                        val cached = generatedByPrompt[promptKey]
-                        if (cached != null && cached.exists() && cached.length() > 0L) {
-                            frameFiles.add(cached)
-                            frameIsReused.add(true)
-                            continue
+                    }
+                    val primaryIndexForKey = linkedMapOf<String, Int>()
+                    val uniqueIndicesToFetch = mutableListOf<Int>()
+                    for (idx in 0 until totalScenes) {
+                        val key = promptKeyByIndex[idx]
+                        if (key !in primaryIndexForKey && uniqueIndicesToFetch.size < maxUniqueFetches) {
+                            primaryIndexForKey[key] = idx
+                            uniqueIndicesToFetch.add(idx)
                         }
-                        if (realAiFiles.size >= maxUniqueFetches && realAiFiles.isNotEmpty()) {
-                            val reuseFile = realAiFiles[idx % realAiFiles.size]
-                            frameFiles.add(reuseFile)
-                            frameIsReused.add(true)
-                            continue
-                        }
+                    }
 
-                        val pct = 14 + (((idx + 1).toFloat() / totalScenes.coerceAtLeast(1)) * 44f).toInt()
-                        onStage("GENERATING_FRAMES", pct.coerceIn(14, 58), "Generating AI visuals (${idx + 1}/$totalScenes)...")
-                        val sceneSeed = ((baseSeed + idx * 7919) and 0x7FFFFFFF).let { if (it <= 0) 1 else it }
-                        val blueprint = VisualBlueprint(
-                            detectedLanguage = "English",
-                            intentMode = if (idx == 0 && !referenceImagePath.isNullOrBlank()) {
-                                VisualIntentMode.EDIT_REFERENCE
+                    val completedCounter = AtomicInteger(0)
+                    val (fetchedMap, audioFiles) = supervisorScope {
+                        val audioDeferred = async {
+                            if (!hasAnyNarration) {
+                                List<File?>(plan.scenes.size) { null }
                             } else {
-                                VisualIntentMode.GENERATE
-                            },
-                            masterPromptEn = scene.visualPromptEn,
-                            negativePrompt = VisualPromptArchitect.DEFAULT_NEGATIVE_PROMPT,
-                            recommendedSteps = 4,
-                            thinkingSummary = NarrationSanitizer.sanitizeForSubtitle(plan.title, 80)
-                        )
-                        val genrePreferredModels = when (resolvedGenre) {
-                            ChronosGenre.ANIME_SAKUGA, ChronosGenre.VFX_ACTION -> listOf(
-                                ImageProviderRouter.CF_LUCID_ORIGIN,
-                                ImageProviderRouter.CF_PHOENIX,
-                                ImageProviderRouter.CF_FLUX_2_DEV,
-                                ImageProviderRouter.CF_FLUX_KLEIN_9B,
-                                ImageProviderRouter.CF_FLUX_SCHNELL
-                            )
-                            ChronosGenre.CINEMATIC_MOVIE, ChronosGenre.THREE_D_ANIMATION -> listOf(
-                                ImageProviderRouter.CF_FLUX_2_DEV,
-                                ImageProviderRouter.CF_FLUX_KLEIN_9B,
-                                ImageProviderRouter.CF_FLUX_KLEIN,
-                                ImageProviderRouter.CF_PHOENIX,
-                                ImageProviderRouter.CF_FLUX_SCHNELL
-                            )
-                            ChronosGenre.DOCUMENTARY, ChronosGenre.AUTO -> listOf(
-                                ImageProviderRouter.CF_FLUX_KLEIN_9B,
-                                ImageProviderRouter.CF_FLUX_2_DEV,
-                                ImageProviderRouter.CF_FLUX_KLEIN,
-                                ImageProviderRouter.CF_FLUX_SCHNELL
-                            )
-                        }
-                        val backoffMs = longArrayOf(1_500L, 3_000L)
-                        var res: Result<File> = Result.failure(IllegalStateException("Not started"))
-                        for (attempt in 0..backoffMs.size) {
-                            res = if (keyframeGenerator != null) {
-                                keyframeGenerator.invoke(blueprint, aspectSpec, if (idx == 0) referenceImagePath else null)
-                            } else {
-                                imageRouter.routeAndGenerate(
-                                    blueprint = blueprint,
-                                    aspect = aspectSpec,
-                                    referenceImagePath = if (idx == 0) referenceImagePath else null,
-                                    preferredModelOrder = genrePreferredModels,
-                                    seed = sceneSeed
-                                ).map { it.file }
-                            }
-                            if (res.isSuccess) break
-                            lastKeyframeError = res.exceptionOrNull()
-                            val errText = lastKeyframeError?.localizedMessage.orEmpty()
-                            if (errText.contains("429") && !hasCloudImageKey && realAiFiles.isNotEmpty()) {
-                                onStage("GENERATING_FRAMES", pct.coerceIn(14, 58), "Free limit hit — using distinct crop-pan framing...")
-                                break
-                            }
-                            if (attempt < backoffMs.size && keyframeGenerator == null) {
-                                delay(backoffMs[attempt])
-                            } else if (attempt < backoffMs.size && keyframeGenerator != null) {
-                                // Keep unit tests fast while still honoring retry count contract
-                                delay(1L)
+                                synthesizeSceneVoiceovers(
+                                    scenes = plan.scenes,
+                                    sceneDurationsMs = sceneDurationsMs,
+                                    totalDurationMs = expectedTotalDurationMs,
+                                    languageTag = plan.detectedLanguage,
+                                    tempDir = tempDir,
+                                    onProgress = { _, _ -> /* Keyframe progress stays primary until audio phase */ }
+                                )
                             }
                         }
 
-                        val resolvedFile: File?
-                        val reused: Boolean
+                        val fetchJobs = uniqueIndicesToFetch.map { idx ->
+                            async {
+                                val scene = plan.scenes[idx]
+                                keyframeSemaphore.withPermit {
+                                    val doneNow = completedCounter.incrementAndGet()
+                                    val pct = 14 + ((doneNow.toFloat() / uniqueIndicesToFetch.size.coerceAtLeast(1)) * 44f).toInt()
+                                    onStage("GENERATING_FRAMES", pct.coerceIn(14, 58), "Generating AI visuals ($doneNow/${uniqueIndicesToFetch.size})...")
+                                    val sceneSeed = ((baseSeed + idx * 7919) and 0x7FFFFFFF).let { if (it <= 0) 1 else it }
+                                    val blueprint = VisualBlueprint(
+                                        detectedLanguage = "English",
+                                        intentMode = if (idx == 0 && !referenceImagePath.isNullOrBlank()) {
+                                            VisualIntentMode.EDIT_REFERENCE
+                                        } else {
+                                            VisualIntentMode.GENERATE
+                                        },
+                                        masterPromptEn = scene.visualPromptEn,
+                                        negativePrompt = VisualPromptArchitect.DEFAULT_NEGATIVE_PROMPT,
+                                        recommendedSteps = 4,
+                                        thinkingSummary = NarrationSanitizer.sanitizeForSubtitle(plan.title, 80)
+                                    )
+                                    val backoffMs = longArrayOf(1_500L, 3_000L)
+                                    var res: Result<File> = Result.failure(IllegalStateException("Not started"))
+                                    val hasDirectCf = !credentialStore.getCloudflareAccountId().isNullOrBlank() &&
+                                        !credentialStore.getCloudflareAiToken().isNullOrBlank()
+                                    val useSuperMixPool = (hasGatewayAuth || hasDirectCf) &&
+                                        (idx == 0 || uniqueIndicesToFetch.size <= 3)
+                                    for (attempt in 0..backoffMs.size) {
+                                        res = when {
+                                            keyframeGenerator != null ->
+                                                keyframeGenerator.invoke(blueprint, aspectSpec, if (idx == 0) referenceImagePath else null)
+                                            useSuperMixPool ->
+                                                imageRouter.routeAndGenerateSuperMix(
+                                                    blueprint = blueprint,
+                                                    aspect = aspectSpec,
+                                                    referenceImagePath = if (idx == 0) referenceImagePath else null,
+                                                    preferredModelOrder = genrePreferredModels,
+                                                    seed = sceneSeed,
+                                                    includeByokBranch = false
+                                                ).map { it.winner.file }
+                                            else ->
+                                                imageRouter.routeAndGenerate(
+                                                    blueprint = blueprint,
+                                                    aspect = aspectSpec,
+                                                    referenceImagePath = if (idx == 0) referenceImagePath else null,
+                                                    preferredModelOrder = genrePreferredModels,
+                                                    seed = sceneSeed
+                                                ).map { it.file }
+                                        }
+                                        if (res.isSuccess) break
+                                        // 1 fast-lane retry via FLUX.1-Schnell before sleeping/giving up
+                                        if (keyframeGenerator == null && useSuperMixPool && attempt == 0) {
+                                            val fastRetry = imageRouter.routeAndGenerate(
+                                                blueprint = blueprint,
+                                                aspect = aspectSpec,
+                                                referenceImagePath = if (idx == 0) referenceImagePath else null,
+                                                preferredModelOrder = listOf(ImageProviderRouter.CF_FLUX_SCHNELL),
+                                                seed = sceneSeed,
+                                                selectedModelId = ImageProviderRouter.CF_FLUX_SCHNELL,
+                                                strictSelectedModel = false
+                                            ).map { it.file }
+                                            if (fastRetry.isSuccess) {
+                                                res = fastRetry
+                                                break
+                                            }
+                                        }
+                                        val errText = res.exceptionOrNull()?.localizedMessage.orEmpty()
+                                        if (errText.contains("429") && !hasCloudImageKey && uniqueIndicesToFetch.size > 1) {
+                                            onStage("GENERATING_FRAMES", pct.coerceIn(14, 58), "Free limit hit — using distinct crop-pan framing...")
+                                            break
+                                        }
+                                        if (attempt < backoffMs.size && keyframeGenerator == null) {
+                                            delay(backoffMs[attempt])
+                                        } else if (attempt < backoffMs.size && keyframeGenerator != null) {
+                                            delay(1L)
+                                        }
+                                    }
+                                    if (keyframeGenerator == null && !hasCloudImageKey && idx < uniqueIndicesToFetch.last()) {
+                                        delay(1_200L)
+                                    }
+                                    idx to res
+                                }
+                            }
+                        }
+
+                        val fetchedPairs = fetchJobs.awaitAll()
+                        val anyRealSuccess = fetchedPairs.any { it.second.isSuccess }
+                        if (!anyRealSuccess && !debugAllowTitleCardFallback) {
+                            audioDeferred.cancel()
+                        }
+                        val resolvedAudios = if (!anyRealSuccess && !debugAllowTitleCardFallback) {
+                            List<File?>(plan.scenes.size) { null }
+                        } else {
+                            if (!hasAnyNarration) {
+                                val msg = if (voiceoverMuted) "Voiceover muted — clean silent audio bed..." else "Scenic visuals — clean silent audio bed..."
+                                onStage("SYNTHESIZING_AUDIO", 64, msg)
+                            } else {
+                                onStage("SYNTHESIZING_AUDIO", 64, "Finalizing 44.1kHz stereo narration...")
+                            }
+                            audioDeferred.await()
+                        }
+                        fetchedPairs.toMap() to resolvedAudios
+                    }
+
+                    // Rebuild deterministic ordered frame list from parallel results
+                    val generatedByPrompt = linkedMapOf<String, File>()
+                    val realAiFiles = ArrayList<File>(totalScenes)
+                    var lastKeyframeError: Throwable? = null
+                    for (idx in uniqueIndicesToFetch) {
+                        val res = fetchedMap[idx] ?: continue
                         if (res.isSuccess) {
                             val generated = res.getOrThrow()
                             realAiFiles.add(generated)
-                            generatedByPrompt[promptKey] = generated
-                            resolvedFile = generated
-                            reused = false
+                            generatedByPrompt[promptKeyByIndex[idx]] = generated
                         } else {
                             val ex = res.exceptionOrNull()
                             lastKeyframeError = ex
@@ -253,30 +338,39 @@ class StoryboardMp4Renderer(
                                 throwable = ex,
                                 providerOrModel = "ImageProviderRouter"
                             )
-                            if (realAiFiles.isNotEmpty()) {
-                                // Reuse best already-generated AI keyframe with distinct camera motion & subtle color-grade shift
-                                resolvedFile = realAiFiles[idx % realAiFiles.size]
-                                reused = true
-                            } else if (debugAllowTitleCardFallback) {
-                                resolvedFile = File(tempDir, "scene_card_${idx + 1}.png").also { fallback ->
+                        }
+                    }
+
+                    val frameFiles = ArrayList<File>(totalScenes)
+                    val frameIsReused = ArrayList<Boolean>(totalScenes)
+                    for (idx in 0 until totalScenes) {
+                        val key = promptKeyByIndex[idx]
+                        val primaryIdx = primaryIndexForKey[key]
+                        val directFile = if (primaryIdx == idx) fetchedMap[idx]?.getOrNull() else null
+                        val cachedFile = generatedByPrompt[key]
+                        when {
+                            directFile != null && directFile.exists() && directFile.length() > 0L -> {
+                                frameFiles.add(directFile)
+                                frameIsReused.add(false)
+                            }
+                            cachedFile != null && cachedFile.exists() && cachedFile.length() > 0L -> {
+                                frameFiles.add(cachedFile)
+                                frameIsReused.add(true)
+                            }
+                            realAiFiles.isNotEmpty() -> {
+                                frameFiles.add(realAiFiles[idx % realAiFiles.size])
+                                frameIsReused.add(true)
+                            }
+                            debugAllowTitleCardFallback -> {
+                                val fallback = File(tempDir, "scene_card_${idx + 1}.png").also { fb ->
                                     createNeutralCharcoalCard(videoW, videoH).let { bmp ->
-                                        fallback.outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 95, it) }
+                                        fb.outputStream().use { bmp.compress(Bitmap.CompressFormat.PNG, 95, it) }
                                         bmp.recycle()
                                     }
                                 }
-                                reused = false
-                            } else {
-                                resolvedFile = null
-                                reused = false
+                                frameFiles.add(fallback)
+                                frameIsReused.add(false)
                             }
-                        }
-
-                        if (resolvedFile != null) {
-                            frameFiles.add(resolvedFile)
-                            frameIsReused.add(reused)
-                        }
-                        if (idx < totalScenes - 1 && realAiFiles.size < maxUniqueFetches && keyframeGenerator == null) {
-                            delay(if (hasCloudImageKey) 320L else 1_200L)
                         }
                     }
 
@@ -304,30 +398,6 @@ class StoryboardMp4Renderer(
                     }
                     val singleKeyframeCropMode = realAiFiles.size == 1 && totalScenes > 1
                     lastRenderUsedSingleKeyframeFallback = singleKeyframeCropMode && !hasCloudImageKey
-
-                    // Step 2: Synthesize voiceover audio (or clean digital silence when muted or scenic-only)
-                    val expectedTotalDurationMs = sceneDurationsMs.sum().coerceAtLeast(5_000L)
-                    val hasAnyNarration = !voiceoverMuted && plan.scenes.any {
-                        NarrationSanitizer.sanitizeForSpeech(it.narrationText, 260).isNotBlank()
-                    }
-                    val audioFiles = if (!hasAnyNarration) {
-                        val msg = if (voiceoverMuted) "Voiceover muted — clean silent audio bed..." else "Scenic visuals — clean silent audio bed..."
-                        onStage("SYNTHESIZING_AUDIO", 64, msg)
-                        List<File?>(plan.scenes.size) { null }
-                    } else {
-                        onStage("SYNTHESIZING_AUDIO", 60, "Synthesizing 44.1kHz stereo narration...")
-                        synthesizeSceneVoiceovers(
-                            scenes = plan.scenes,
-                            sceneDurationsMs = sceneDurationsMs,
-                            totalDurationMs = expectedTotalDurationMs,
-                            languageTag = plan.detectedLanguage,
-                            tempDir = tempDir,
-                            onProgress = { idx, total ->
-                                val pct = 60 + (((idx + 1).toFloat() / total.coerceAtLeast(1)) * 7f).toInt()
-                                onStage("SYNTHESIZING_AUDIO", pct.coerceIn(60, 67), "Voiceover ${idx + 1}/$total...")
-                            }
-                        )
-                    }
 
                     // Extend individual visual shot duration whenever spoken TTS audio exceeds nominal shot length
                     // so ZERO words are ever truncated mid-syllable.
@@ -871,6 +941,64 @@ class StoryboardMp4Renderer(
      * Encodes ONLY the H.264 video track into [videoOutFile]. Because no audio track delays
      * `muxer.start()`, zero frames are dropped between `INFO_OUTPUT_FORMAT_CHANGED` and EOS.
      */
+    private data class ConfiguredAvcEncoder(
+        val encoder: MediaCodec,
+        val width: Int,
+        val height: Int
+    )
+
+    private fun createAndConfigureAvcEncoder(
+        rawWidth: Int,
+        rawHeight: Int,
+        fps: Int,
+        baseBitRate: Int
+    ): ConfiguredAvcEncoder {
+        val alignedW = align16(rawWidth)
+        val alignedH = align16(rawHeight)
+        val stepDownW = align16((alignedW * 2) / 3).coerceAtLeast(320)
+        val stepDownH = align16((alignedH * 2) / 3).coerceAtLeast(320)
+
+        data class Attempt(val codecName: String?, val w: Int, val h: Int, val br: Int)
+        val attempts = listOf(
+            Attempt(null, alignedW, alignedH, baseBitRate),
+            Attempt("c2.android.avc.encoder", alignedW, alignedH, baseBitRate),
+            Attempt("OMX.google.h264.encoder", alignedW, alignedH, baseBitRate),
+            Attempt("c2.android.avc.encoder", alignedW, alignedH, (baseBitRate / 2).coerceAtLeast(1_500_000)),
+            Attempt(null, stepDownW, stepDownH, (baseBitRate / 2).coerceAtLeast(1_500_000)),
+            Attempt("c2.android.avc.encoder", stepDownW, stepDownH, (baseBitRate / 2).coerceAtLeast(1_200_000))
+        )
+
+        var lastError: Throwable? = null
+        for (attempt in attempts) {
+            var codec: MediaCodec? = null
+            try {
+                codec = if (attempt.codecName == null) {
+                    MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                } else {
+                    MediaCodec.createByCodecName(attempt.codecName)
+                }
+                val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, attempt.w, attempt.h).apply {
+                    setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                    setInteger(MediaFormat.KEY_BIT_RATE, attempt.br)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                    }
+                }
+                codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                return ConfiguredAvcEncoder(codec, attempt.w, attempt.h)
+            } catch (err: Throwable) {
+                lastError = err
+                runCatching { codec?.release() }
+            }
+        }
+        throw IllegalStateException(
+            "Unable to configure any H.264 encoder for ${alignedW}x${alignedH}: ${lastError?.localizedMessage ?: lastError?.javaClass?.simpleName}",
+            lastError
+        )
+    }
+
     private suspend fun encodeVideoOnlyTrack(
         videoOutFile: File,
         scenes: List<CinemaScene>,
@@ -884,23 +1012,18 @@ class StoryboardMp4Renderer(
         onProgress: suspend (Float) -> Unit
     ): Int {
         val fps = 24
-        val bitRate = when {
-            maxOf(width, height) >= 1920 -> 8_000_000
-            width >= 1280 || height >= 1280 -> 4_500_000
+        val alignedTargetW = align16(width)
+        val alignedTargetH = align16(height)
+        val baseBitRate = when {
+            maxOf(alignedTargetW, alignedTargetH) >= 1920 -> 8_000_000
+            alignedTargetW >= 1280 || alignedTargetH >= 1280 -> 4_500_000
             else -> 3_500_000
         }
-        val videoFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, bitRate)
-            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
-            }
-        }
 
-        val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        encoder.configure(videoFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        val configured = createAndConfigureAvcEncoder(alignedTargetW, alignedTargetH, fps, baseBitRate)
+        val encoder = configured.encoder
+        val encWidth = configured.width
+        val encHeight = configured.height
         val inputSurface = encoder.createInputSurface()
         encoder.start()
 
@@ -912,7 +1035,7 @@ class StoryboardMp4Renderer(
 
         val subPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
-            textSize = min(width, height) * 0.036f
+            textSize = min(encWidth, encHeight) * 0.036f
             typeface = Typeface.DEFAULT_BOLD
             setShadowLayer(4f, 0f, 2f, Color.BLACK)
         }
@@ -931,12 +1054,12 @@ class StoryboardMp4Renderer(
         try {
             var globalFrame = 0
             for ((sceneIdx, scene) in scenes.withIndex()) {
-                val bmp = nextBmp ?: decodeBitmapScaled(frameFiles[sceneIdx], width, height)
-                    ?: createNeutralCharcoalCard(width, height)
+                val bmp = nextBmp ?: decodeBitmapScaled(frameFiles[sceneIdx], encWidth, encHeight)
+                    ?: createNeutralCharcoalCard(encWidth, encHeight)
                 currentBmp = bmp
                 nextBmp = if (sceneIdx + 1 < scenes.size) {
-                    decodeBitmapScaled(frameFiles[sceneIdx + 1], width, height)
-                        ?: createNeutralCharcoalCard(width, height)
+                    decodeBitmapScaled(frameFiles[sceneIdx + 1], encWidth, encHeight)
+                        ?: createNeutralCharcoalCard(encWidth, encHeight)
                 } else {
                     null
                 }
@@ -966,7 +1089,7 @@ class StoryboardMp4Renderer(
                     try {
                         canvas.drawColor(Color.BLACK)
                         framePaint.colorFilter = colorGradeShift
-                        drawKenBurnsFrame(canvas, bmp, width, height, scene.cameraMotion, t, framePaint, 255, cropVariant)
+                        drawKenBurnsFrame(canvas, bmp, encWidth, encHeight, scene.cameraMotion, t, framePaint, 255, cropVariant)
                         val upcoming = nextBmp
                         if (upcoming != null && f >= sceneFrames - fadeFrames) {
                             val alpha = (((f - (sceneFrames - fadeFrames)).toFloat() / fadeFrames) * 255f)
@@ -977,13 +1100,13 @@ class StoryboardMp4Renderer(
                             } else {
                                 -1
                             }
-                            drawKenBurnsFrame(canvas, upcoming, width, height, scenes[sceneIdx + 1].cameraMotion, 0f, framePaint, alpha, nextCropVariant)
+                            drawKenBurnsFrame(canvas, upcoming, encWidth, encHeight, scenes[sceneIdx + 1].cameraMotion, 0f, framePaint, alpha, nextCropVariant)
                         }
                         framePaint.colorFilter = null
                         if (!voiceoverMuted && scene.narrationText.isNotBlank()) {
                             val cleanSubtitle = NarrationSanitizer.sanitizeForSubtitle(scene.subtitleText, ChronosSuperMixedFusionDirector.MAX_SUBTITLE_CHARS)
                             if (cleanSubtitle.isNotBlank()) {
-                                drawSubtitleBar(canvas, width, height, cleanSubtitle, subPaint, subBgPaint)
+                                drawSubtitleBar(canvas, encWidth, encHeight, cleanSubtitle, subPaint, subBgPaint)
                             }
                         }
                     } finally {
@@ -1365,6 +1488,9 @@ class StoryboardMp4Renderer(
         /** Caps unique AI keyframe generations per long video to protect Cloudflare 10k neurons/day free quota. */
         const val MAX_UNIQUE_KEYFRAMES: Int = 12
         const val MIN_VALID_MP4_BYTES: Long = 10_000L
+
+        /** Rounds a video dimension to the nearest positive multiple of 16 (prevents GPU AVC codec crashes). */
+        internal fun align16(v: Int): Int = (((v.coerceAtLeast(16) + 8) / 16) * 16).coerceAtLeast(16)
 
         /**
          * Strict MP4 integrity gate verifying size > 10 KB, playable video track, and duration > 0ms

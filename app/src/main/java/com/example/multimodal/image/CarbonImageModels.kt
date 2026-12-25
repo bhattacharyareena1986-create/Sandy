@@ -334,7 +334,19 @@ data class CarbonImageGenerateResult(
     val estimatedCostUsd: Double,
     val requirementWarnings: List<String>,
     val blueprint: CarbonImageBlueprint?,
-    val savedArtifacts: List<CarbonImageSavedArtifact>
+    val savedArtifacts: List<CarbonImageSavedArtifact>,
+    val parallelCandidates: List<SuperMixRenderCandidate> = emptyList(),
+    val fusedEngineSummary: String = ""
+)
+
+data class CarbonImageDualFusionPlan(
+    val fastPlan: CarbonImagePlanResult,
+    val deepPlan: CarbonImagePlanResult?,
+    val mergedPlan: CarbonImagePlanResult,
+    val usedDeepFallback: Boolean,
+    val fastLatencyMs: Long,
+    val deepLatencyMs: Long,
+    val fusedBrainLabel: String
 )
 
 data class CarbonImageVersion(

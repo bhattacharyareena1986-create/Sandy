@@ -132,34 +132,44 @@ data class CarbonProviderInfo(
     val supportsFirstLastFrame: Boolean,
     val firstLastFrameMaxSec: Int?,
     val retentionHours: Int,
-    val notes: String
+    val notes: String,
+    val availabilityStatus: String = "UNAVAILABLE_UNCONFIGURED",
+    val modelSlugVerified: Boolean = true
 ) {
     companion object {
-        fun fromJson(obj: JSONObject): CarbonProviderInfo = CarbonProviderInfo(
-            provider = obj.optString("provider"),
-            displayName = obj.optString("display_name", obj.optString("provider")),
-            modelId = obj.optString("model_id"),
-            secretEnvName = obj.optString("secret_env_name"),
-            configured = obj.optBoolean("configured", false),
-            minDurationSec = obj.optInt("min_duration_sec", 3),
-            maxDurationSec = obj.optInt("max_duration_sec", 15),
-            resolutions = obj.optJSONArray("resolutions").toStringList(),
-            aspectRatios = obj.optJSONArray("aspect_ratios").toStringList(),
-            maxReferenceImages = obj.optInt("max_reference_images", 0),
-            maxReferenceVideos = obj.optInt("max_reference_videos", 0),
-            maxReferenceAudios = obj.optInt("max_reference_audios", 0),
-            supportsDraftFirst = obj.optBoolean("supports_draft_first", false),
-            supportsConversationalEdit = obj.optBoolean("supports_conversational_edit", false),
-            supportsNativeAudio = obj.optBoolean("supports_native_audio", false),
-            supportsFirstLastFrame = obj.optBoolean("supports_first_last_frame", false),
-            firstLastFrameMaxSec = if (obj.isNull("first_last_frame_max_sec") || !obj.has("first_last_frame_max_sec")) {
-                null
-            } else {
-                obj.optInt("first_last_frame_max_sec")
-            },
-            retentionHours = obj.optInt("retention_hours", 48),
-            notes = obj.optString("notes")
-        )
+        fun fromJson(obj: JSONObject): CarbonProviderInfo {
+            val configured = obj.optBoolean("configured", false)
+            return CarbonProviderInfo(
+                provider = obj.optString("provider"),
+                displayName = obj.optString("display_name", obj.optString("provider")),
+                modelId = obj.optString("model_id"),
+                secretEnvName = obj.optString("secret_env_name"),
+                configured = configured,
+                minDurationSec = obj.optInt("min_duration_sec", 3),
+                maxDurationSec = obj.optInt("max_duration_sec", 15),
+                resolutions = obj.optJSONArray("resolutions").toStringList(),
+                aspectRatios = obj.optJSONArray("aspect_ratios").toStringList(),
+                maxReferenceImages = obj.optInt("max_reference_images", 0),
+                maxReferenceVideos = obj.optInt("max_reference_videos", 0),
+                maxReferenceAudios = obj.optInt("max_reference_audios", 0),
+                supportsDraftFirst = obj.optBoolean("supports_draft_first", false),
+                supportsConversationalEdit = obj.optBoolean("supports_conversational_edit", false),
+                supportsNativeAudio = obj.optBoolean("supports_native_audio", false),
+                supportsFirstLastFrame = obj.optBoolean("supports_first_last_frame", false),
+                firstLastFrameMaxSec = if (obj.isNull("first_last_frame_max_sec") || !obj.has("first_last_frame_max_sec")) {
+                    null
+                } else {
+                    obj.optInt("first_last_frame_max_sec")
+                },
+                retentionHours = obj.optInt("retention_hours", 48),
+                notes = obj.optString("notes"),
+                availabilityStatus = obj.optString(
+                    "availability_status",
+                    if (configured) "CONFIGURED_READY" else "UNAVAILABLE_UNCONFIGURED"
+                ),
+                modelSlugVerified = obj.optBoolean("model_slug_verified", true)
+            )
+        }
     }
 }
 
@@ -475,6 +485,16 @@ data class CarbonVideoPlanResult(
         }
     }
 }
+
+data class CarbonVideoDualFusionPlan(
+    val fastTrackPlan: CarbonVideoPlanResult,
+    val deepTrackPlan: CarbonVideoPlanResult?,
+    val mergedPlan: CarbonVideoPlanResult,
+    val usedDeepFallback: Boolean,
+    val fastLatencyMs: Long,
+    val deepLatencyMs: Long,
+    val fusedDirectorLabel: String
+)
 
 data class CarbonVideoQaReport(
     val overallScore: Int,

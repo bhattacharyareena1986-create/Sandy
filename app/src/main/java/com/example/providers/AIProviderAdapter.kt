@@ -42,7 +42,8 @@ data class ProviderRequest(
     val temperature: Double? = null,
     val maxOutputTokens: Int? = null,
     val reasoningEnabled: Boolean? = null,
-    val jsonOutputMode: Boolean = false
+    val jsonOutputMode: Boolean = false,
+    val strictProvider: Boolean = false
 )
 
 sealed interface ProviderStreamEvent {

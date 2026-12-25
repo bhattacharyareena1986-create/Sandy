@@ -16,7 +16,12 @@
 import { collectAllConfiguredSecrets, type GatewayEnv } from "../../providers.js";
 import { redactSecrets } from "../../security.js";
 import type { ReferenceMediaInput, VideoAspectRatio } from "../types.js";
-import type { AdapterPollResult, AdapterSubmitParams, AdapterSubmitResult } from "./adapterTypes.js";
+import {
+  buildUpstreamVideoHttpError,
+  type AdapterPollResult,
+  type AdapterSubmitParams,
+  type AdapterSubmitResult
+} from "./adapterTypes.js";
 
 export const META_MUSE_BASE = "https://api.meta.ai/v1";
 export const META_MUSE_MODEL_ID = "muse-video-2.0";
@@ -109,8 +114,9 @@ export async function submitMetaMuseJob(
   const otherVideoRefs = params.references.filter((r) => r.type === "video" && r.role !== "previous_video");
   const audioRefs = params.references.filter((r) => r.type === "audio");
 
+  const modelId = env.META_MUSE_MODEL_ID?.trim() || META_MUSE_MODEL_ID;
   const payload: Record<string, unknown> = {
-    model: META_MUSE_MODEL_ID,
+    model: modelId,
     prompt: params.prompt,
     duration_seconds: durationSec,
     resolution: "720p",
@@ -141,8 +147,12 @@ export async function submitMetaMuseJob(
 
   const rawText = await resp.text();
   if (!resp.ok) {
-    throw new Error(
-      redactSecrets(`Meta Muse HTTP ${resp.status}: ${rawText.slice(0, 260)}`, collectAllConfiguredSecrets(env))
+    throw buildUpstreamVideoHttpError(
+      redactSecrets(`Meta Muse HTTP ${resp.status}: ${rawText.slice(0, 260)}`, collectAllConfiguredSecrets(env)),
+      "meta_muse",
+      modelId,
+      resp.status,
+      rawText
     );
   }
 
@@ -154,7 +164,7 @@ export async function submitMetaMuseJob(
 
   return {
     upstream_id: videoId,
-    model_id: META_MUSE_MODEL_ID,
+    model_id: modelId,
     status: String(json.status ?? "").toLowerCase() === "completed" ? "COMPLETED" : "QUEUED",
     video_url:
       String(json.status ?? "").toLowerCase() === "completed"

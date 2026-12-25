@@ -72,7 +72,7 @@ test("POST /v1/image/plan compiles spatial scene graph, typography lock, non-Lat
   assert.equal(data.blueprint.ideogram_4_6?.magic_prompt ?? data.blueprint.compiled_prompts.ideogram_4_6.magic_prompt, false);
 });
 
-test("POST /v1/image/generate Tier 0 FLUX-1-schnell enforces divisible-by-8 and returns PNG at $0.00", async () => {
+test("POST /v1/image/generate Tier 0 FLUX-1-schnell omits width/height, clamps prompt <= 2000 chars, and returns PNG at $0.00", async () => {
   clearImageCircuitBreakerForTest();
   let capturedInput = null;
   const env = baseEnv({
@@ -84,9 +84,10 @@ test("POST /v1/image/generate Tier 0 FLUX-1-schnell enforces divisible-by-8 and 
     }
   });
 
+  const longPrompt = "Timber wolf standing in fresh snow under northern lights ".repeat(60);
   const res = await handleGatewayRequest(
     authedReq("/v1/image/generate", "POST", {
-      prompt: "Timber wolf standing in fresh snow",
+      prompt: longPrompt,
       routing_mode: "cf_flux_schnell",
       aspect_ratio: "16:9"
     }),
@@ -97,8 +98,9 @@ test("POST /v1/image/generate Tier 0 FLUX-1-schnell enforces divisible-by-8 and 
   assert.equal(data.provider, "cloudflare_flux");
   assert.equal(data.estimated_cost_usd, 0);
   assert.equal(capturedInput.model, "@cf/black-forest-labs/flux-1-schnell");
-  assert.equal(capturedInput.input.width % 8, 0);
-  assert.equal(capturedInput.input.height % 8, 0);
+  assert.equal(capturedInput.input.width, undefined);
+  assert.equal(capturedInput.input.height, undefined);
+  assert.ok(typeof capturedInput.input.prompt === "string" && capturedInput.input.prompt.length <= 2000);
   assert.equal(data.artifacts[0].mime_type, "image/png");
 });
 
@@ -346,4 +348,115 @@ test("POST /v1/image/evaluate verifies valid PNG binary & flags non-Latin Canvas
   assert.equal(report.mime_type, "image/png");
   assert.equal(report.non_latin_text_detected, true);
   assert.equal(report.recommend_android_canvas_overlay, true);
+});
+
+test("Partner model error or empty bytes falls back to flux-1-schnell with fallback_model_used metadata", async () => {
+  clearImageCircuitBreakerForTest();
+  const calledModels = [];
+  const env = baseEnv({
+    AI: {
+      async run(model) {
+        calledModels.push(model);
+        if (model === "@cf/black-forest-labs/flux-2-dev") {
+          throw new Error("429 Neurons daily allocation exceeded");
+        }
+        return { image: SAMPLE_PNG_B64 };
+      }
+    }
+  });
+
+  const res = await handleGatewayRequest(
+    authedReq("/v1/image/generate", "POST", {
+      prompt: "Editorial portrait of an astronaut",
+      routing_mode: "cf_flux2_dev",
+      aspect_ratio: "1:1"
+    }),
+    env
+  );
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.deepEqual(calledModels, [
+    "@cf/black-forest-labs/flux-2-dev",
+    "@cf/black-forest-labs/flux-1-schnell"
+  ]);
+  assert.equal(data.model_id, "@cf/black-forest-labs/flux-1-schnell");
+  assert.equal(data.request_metadata.fallback_model_used, "@cf/black-forest-labs/flux-1-schnell");
+});
+
+test("POST /v1/image/generate auto/super_mix_parallel runs Dual-Lane parallel Super-Mix and returns primary + variants[]", async () => {
+  clearImageCircuitBreakerForTest();
+  const calledModels = [];
+  const env = baseEnv({
+    AI: {
+      async run(model) {
+        calledModels.push(model);
+        return { image: SAMPLE_PNG_B64 };
+      }
+    }
+  });
+
+  const photoRes = await handleGatewayRequest(
+    authedReq("/v1/image/generate", "POST", {
+      prompt: "Golden hour mountain lake reflection 35mm photo",
+      routing_mode: "auto",
+      aspect_ratio: "16:9"
+    }),
+    env
+  );
+  assert.equal(photoRes.status, 200);
+  const photoJson = await photoRes.json();
+  assert.equal(photoJson.mode, "SUPER_MIX_DUAL_LANE");
+  assert.ok(calledModels.includes("@cf/black-forest-labs/flux-2-klein-4b"));
+  assert.ok(calledModels.includes("@cf/black-forest-labs/flux-2-dev"));
+  assert.equal(photoJson.model_id, "@cf/black-forest-labs/flux-2-dev");
+  assert.equal(photoJson.variants.length, 2);
+
+  calledModels.length = 0;
+  const animeRes = await handleGatewayRequest(
+    authedReq("/v1/image/generate", "POST", {
+      prompt: "Neon cyberpunk anime poster with bold typography",
+      routing_mode: "super_mix_parallel",
+      aspect_ratio: "9:16"
+    }),
+    env
+  );
+  assert.equal(animeRes.status, 200);
+  const animeJson = await animeRes.json();
+  assert.ok(calledModels.includes("@cf/leonardo/lucid-origin"));
+  assert.equal(animeJson.model_id, "@cf/leonardo/lucid-origin");
+  assert.equal(animeJson.variants.length, 2);
+});
+
+test("POST /v1/images/multi clamps flux-1-schnell prompt <= 2000 and emits primary_artifact + variants[]", async () => {
+  clearImageCircuitBreakerForTest();
+  let schnellInput = null;
+  const env = baseEnv({
+    AI: {
+      async run(model, input) {
+        if (model.includes("flux-1-schnell")) {
+          schnellInput = input;
+        }
+        return { image: SAMPLE_PNG_B64 };
+      }
+    }
+  });
+
+  const res = await handleGatewayRequest(
+    authedReq("/v1/images/multi", "POST", {
+      prompt: "Futuristic glass conservatory with glowing orchids ".repeat(60),
+      models: [
+        "@cf/black-forest-labs/flux-2-dev",
+        "@cf/black-forest-labs/flux-1-schnell"
+      ]
+    }),
+    env
+  );
+  assert.equal(res.status, 200);
+  const json = await res.json();
+  assert.equal(json.primary_model, "@cf/black-forest-labs/flux-2-dev");
+  assert.ok(json.primary_artifact?.b64_json);
+  assert.equal(json.variants.length, 2);
+  assert.equal(schnellInput.width, undefined);
+  assert.equal(schnellInput.height, undefined);
+  assert.ok(schnellInput.prompt.length <= 2000);
 });

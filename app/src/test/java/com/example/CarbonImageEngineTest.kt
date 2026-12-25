@@ -4,7 +4,9 @@ import android.content.Context
 import android.graphics.Bitmap
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -12,6 +14,7 @@ import androidx.compose.ui.test.performScrollToNode
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.database.SuperMixedDatabase
+import com.example.fusion.CarbonThinkingTier
 import com.example.multimodal.image.CarbonImageBillingGuardException
 import com.example.multimodal.image.CarbonImageProjectStore
 import com.example.multimodal.image.CarbonImageRepository
@@ -304,23 +307,67 @@ class CarbonImageEngineTest {
     }
 
     @Test
-    fun `ImageStudioScreen renders carbon visual thinking modes and routing chips cleanly`() {
+    fun `ImageStudioScreen renders decluttered clean canvas, consolidates settings into sheet, and hides Key Off clutter`() {
         composeRule.setContent {
             SuperMixedTheme {
-                ImageStudioScreen(mediaJobDao = db.mediaJobDao())
+                ImageStudioScreen(
+                    mediaJobDao = db.mediaJobDao(),
+                    hasGatewayCredential = false,
+                    hasByokImageKey = false,
+                    isFirebaseReady = true
+                )
             }
         }
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("image_studio_screen").assertIsDisplayed()
-        composeRule.onNodeWithTag("image_thinking_dropdown").assertIsDisplayed()
-        composeRule.onNodeWithTag("carbon_image_thinking_dropdown").assertIsDisplayed()
+        composeRule.onNodeWithTag("image_active_status_pill").assertIsDisplayed()
         composeRule.onNodeWithTag("carbon_image_projects_button").assertIsDisplayed()
-        composeRule.onNodeWithTag("carbon_image_routing_bar").assertIsDisplayed()
-        composeRule.onNodeWithTag("carbon_image_options_toggle").assertIsDisplayed()
+        composeRule.onNodeWithTag("image_settings_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("image_signin_cta_card").assertIsDisplayed()
+        composeRule.onNodeWithTag("image_signin_cta_button").assertIsDisplayed()
 
-        composeRule.onNodeWithTag("carbon_image_thinking_dropdown").performClick()
+        // Removed overlapping bars must stay absent
+        composeRule.onNodeWithTag("image_thinking_dropdown").assertDoesNotExist()
+        composeRule.onNodeWithTag("carbon_image_thinking_dropdown").assertDoesNotExist()
+        composeRule.onNodeWithTag("carbon_image_routing_bar").assertDoesNotExist()
+        composeRule.onNodeWithTag("carbon_image_options_toggle").assertDoesNotExist()
+        assertEquals(0, composeRule.onAllNodesWithText("(Key Off)", substring = true).fetchSemanticsNodes().size)
+
+        // Open consolidated Image Settings bottom sheet from top header tune button
+        composeRule.onNodeWithTag("image_settings_button").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("visual_mode_ultimate_maximum_visual").assertIsDisplayed()
+        composeRule.onNodeWithTag("image_settings_sheet").assertIsDisplayed()
+        composeRule.onNodeWithTag("image_aspect_auto").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("image_res_2k").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("image_fmt_webp").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("image_visual_mode_critical_visual").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("image_tier_auto").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("image_tier_l7").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("image_engine_auto_fusion").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("image_engine_gemini_byok").assertDoesNotExist()
+        composeRule.onNodeWithTag("image_batch_1").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("image_exact_text_input").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("image_transparent_switch").performScrollTo().assertIsDisplayed()
+        assertEquals(0, composeRule.onAllNodesWithText("(Key Off)", substring = true).fetchSemanticsNodes().size)
+    }
+
+    @Test
+    fun `CarbonThinkingTier resolveAutoTier scales image depth automatically without UI toggles`() {
+        assertEquals(
+            CarbonThinkingTier.L1_HIGH_BASELINE,
+            CarbonThinkingTier.resolveAutoTier(prompt = "Red apple", hasReferences = false)
+        )
+        assertEquals(
+            CarbonThinkingTier.L5_MAXIMUM_THINK,
+            CarbonThinkingTier.resolveAutoTier(prompt = "Poster banner", hasReferences = false, exactText = "OPEN 2026")
+        )
+        assertEquals(
+            CarbonThinkingTier.L7_OMNI_FUSION,
+            CarbonThinkingTier.resolveAutoTier(
+                prompt = "Cinematic anime ultra detailed dragon portrait in golden hour lighting with exact text layout",
+                hasReferences = true
+            )
+        )
     }
 
     @Test
@@ -407,6 +454,146 @@ class CarbonImageEngineTest {
             }
             composeRule.waitForIdle()
             composeRule.onNodeWithTag("carbon_image_providers_status_card").assertIsDisplayed()
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `planImageParallelFusion merges fast typography with deep lighting and falls back cleanly on timeout or error`() = runBlocking {
+        // Case 1: Deep branch succeeds -> merged blueprint combines fast typography & deep lighting
+        val okServer = MockWebServer()
+        okServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.path.orEmpty().startsWith("/v1/image/plan")) {
+                    return MockResponse().setResponseCode(200).setBody(
+                        """{
+                            "tier_0_free_available": true,
+                            "recommended_provider": "cloudflare_flux",
+                            "blueprint": {
+                                "thinking_mode": "omni_fusion",
+                                "creative_brief": {
+                                    "title": "Deep Neon Poster"
+                                },
+                                "material_lighting": {
+                                    "lighting_rig": "Volumetric cyan key + magenta rim backlight",
+                                    "materials": ["brushed chrome", "rain-slick concrete"]
+                                },
+                                "master_prompt_en": "Cyberpunk street scene with wet asphalt reflections"
+                            },
+                            "cost_matrix": [{
+                                "provider": "cloudflare_flux",
+                                "model_id": "@cf/black-forest-labs/flux-2-dev",
+                                "tier": "tier_0_free",
+                                "resolution": "1K",
+                                "image_count": 1,
+                                "unit_cost_usd": 0.0,
+                                "estimated_cost_usd": 0.0,
+                                "billing_notes": "Free"
+                            }],
+                            "ranked_providers": []
+                        }""".trimIndent()
+                    )
+                }
+                return MockResponse().setResponseCode(404)
+            }
+        }
+        okServer.start()
+        try {
+            val repo = repoAgainst(okServer)
+            val dual = repo.planImageParallelFusion(
+                prompt = "Cyberpunk poster",
+                routingMode = CarbonImageRoutingMode.AUTO,
+                aspectRatio = "4:5",
+                resolution = "1K",
+                outputFormat = "png",
+                background = "opaque",
+                numberOfImages = 1,
+                exactText = "SANDY 2026"
+            )
+            assertFalse(dual.usedDeepFallback)
+            assertTrue(dual.mergedPlan.blueprint.lightingRig.contains("Volumetric cyan"))
+            assertTrue(dual.mergedPlan.blueprint.exactTypographyTexts.contains("SANDY 2026"))
+            assertTrue(dual.mergedPlan.blueprint.masterPromptEn.contains("SANDY 2026"))
+        } finally {
+            okServer.shutdown()
+        }
+
+        // Case 2: Deep branch fails (500) -> graceful fallback to fast L1-L2 branch with $0.00 cost
+        val errServer = MockWebServer()
+        errServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                MockResponse().setResponseCode(500).setBody("""{"error":"upstream_down"}""")
+        }
+        errServer.start()
+        try {
+            val repo = repoAgainst(errServer)
+            val fallback = repo.planImageParallelFusion(
+                prompt = "Mountain sunrise",
+                routingMode = CarbonImageRoutingMode.AUTO,
+                aspectRatio = "16:9",
+                resolution = "1K",
+                outputFormat = "png",
+                background = "opaque",
+                numberOfImages = 1
+            )
+            assertTrue(fallback.usedDeepFallback)
+            assertEquals(0.0, fallback.mergedPlan.costMatrix.first().estimatedCostUsd, 0.0001)
+            assertTrue(fallback.fusedBrainLabel.contains("Fallback"))
+        } finally {
+            errServer.shutdown()
+        }
+    }
+
+    @Test
+    fun `generateFreeSuperMixParallel scores multi-engine candidates, promotes winner, and preserves secondary render`() = runBlocking {
+        val baos1 = java.io.ByteArrayOutputStream()
+        Bitmap.createBitmap(128, 128, Bitmap.Config.ARGB_8888).apply {
+            compress(Bitmap.CompressFormat.PNG, 100, baos1)
+            recycle()
+        }
+        val baos2 = java.io.ByteArrayOutputStream()
+        Bitmap.createBitmap(512, 512, Bitmap.Config.ARGB_8888).apply {
+            compress(Bitmap.CompressFormat.PNG, 100, baos2)
+            recycle()
+        }
+        val b64Small = android.util.Base64.encodeToString(baos1.toByteArray(), android.util.Base64.NO_WRAP)
+        val b64Large = android.util.Base64.encodeToString(baos2.toByteArray(), android.util.Base64.NO_WRAP)
+
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.path.orEmpty().startsWith("/v1/images/multi")) {
+                    return MockResponse().setResponseCode(200).setBody(
+                        """{
+                            "results": [
+                                {"ok": true, "model": "@cf/black-forest-labs/flux-1-schnell", "latency_ms": 900, "b64_json": "$b64Small"},
+                                {"ok": true, "model": "@cf/black-forest-labs/flux-2-dev", "latency_ms": 1800, "b64_json": "$b64Large"}
+                            ]
+                        }""".trimIndent()
+                    )
+                }
+                return MockResponse().setResponseCode(404)
+            }
+        }
+        server.start()
+        try {
+            val repo = repoAgainst(server)
+            val res = repo.generateFreeSuperMixParallel(
+                prompt = "Golden eagle in snow",
+                blueprint = null,
+                aspectRatio = "1:1",
+                resolution = "1K",
+                outputFormat = "png",
+                background = "opaque"
+            )
+            assertTrue("Expected success, got ${res.exceptionOrNull()}", res.isSuccess)
+            val out = res.getOrThrow()
+            assertEquals(2, out.parallelCandidates.size)
+            assertEquals(0.0, out.estimatedCostUsd, 0.0001)
+            val winner = out.parallelCandidates.first { it.isWinner }
+            assertEquals("@cf/black-forest-labs/flux-2-dev", winner.modelId)
+            assertEquals(winner.localFilePath, out.savedArtifacts.first().localPath)
         } finally {
             server.shutdown()
         }

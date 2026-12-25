@@ -356,6 +356,10 @@ class EnsembleCoordinator(
                     )
                 )
 
+                val moaHardDeadlineMs = moaHardDeadlineFor(powerStop, thinkingMode)
+                val attemptedIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>().apply {
+                    plan.collaborators.forEach { add(it.internalId) }
+                }
                 val candidates = supervisorScope {
                     val resultChannel = Channel<Pair<Int, ModelCandidateResponse?>>(Channel.UNLIMITED)
                     val jobs = plan.collaborators.mapIndexed { idx, model ->
@@ -365,9 +369,10 @@ class EnsembleCoordinator(
                             var handledTraceReason: String? = null
                             var candidate: ModelCandidateResponse? = null
                             try {
-                                val outcome = withTimeoutOrNull(minOf(requestTimeoutMs + 3_000L, MOA_HARD_DEADLINE_MS)) {
-                                    val res = executeUnaryTrace(
-                                        model = model,
+                                val outcome = withTimeoutOrNull(minOf(requestTimeoutMs + 3_000L, moaHardDeadlineMs)) {
+                                    var activeModel = model
+                                    var res = executeUnaryTrace(
+                                        model = activeModel,
                                         stage = role,
                                         roleLabel = roleLabel,
                                         prompt = effectivePrompt,
@@ -391,7 +396,7 @@ class EnsembleCoordinator(
                                             if (trace.status != "SUCCESS") {
                                                 logActivity(
                                                     ActivityEventKind.RETRY,
-                                                    "Specialist ${model.modelName} ${trace.status.lowercase()}",
+                                                    "Specialist ${activeModel.modelName} ${trace.status.lowercase()}",
                                                     trace.errorMessage
                                                 )
                                             }
@@ -400,6 +405,52 @@ class EnsembleCoordinator(
                                             send(cooldownEvent)
                                         }
                                     )
+                                    // Per-model hot-swap on 429/503/404/402 so quorum stays intact across providers
+                                    val hotSwapEligible = res == null && (
+                                        handledTraceReason?.contains("RATE_LIMITED") == true ||
+                                            handledTraceReason?.contains("HTTP_503") == true ||
+                                            handledTraceReason?.contains("UNAVAILABLE") == true ||
+                                            handledTraceReason?.contains("PAYMENT") == true ||
+                                            handledTraceReason?.contains("503") == true
+                                    )
+                                    if (hotSwapEligible) {
+                                        val replacement = activeModelHealthManager?.pickHotSwapReplacement(
+                                            failedModel = activeModel,
+                                            alreadyAttemptedIds = attemptedIds.toSet(),
+                                            configuredProviders = providerManager.getConfiguredProviders()
+                                        )
+                                        if (replacement != null && attemptedIds.add(replacement.internalId)) {
+                                            activeModel = replacement
+                                            handledTraceReason = null
+                                            res = executeUnaryTrace(
+                                                model = replacement,
+                                                stage = role,
+                                                roleLabel = "$roleLabel (Hot-Swap)",
+                                                prompt = effectivePrompt,
+                                                history = effectiveHistory,
+                                                systemInstruction = systemDirective,
+                                                taskCategory = plan.classification.category.displayName,
+                                                thinkingMode = thinkingMode,
+                                                powerStop = powerStop,
+                                                timeoutMs = requestTimeoutMs,
+                                                selectedEngineLabel = selectedEngineLabel,
+                                                remainingHealthyEstimate = (plan.collaborators.size - idx - 1).coerceAtLeast(0),
+                                                engineOverrides = engineOverrides,
+                                                onTrace = { trace ->
+                                                    if (trace.status != "SUCCESS") {
+                                                        handledTraceReason = trace.status
+                                                    }
+                                                    traceMutex.withLock {
+                                                        traces.add(trace)
+                                                    }
+                                                    send(PipelineEvent.ProviderFinished(trace))
+                                                },
+                                                onSilentCooldown = { cooldownEvent ->
+                                                    send(cooldownEvent)
+                                                }
+                                            )
+                                        }
+                                    }
                                     res to true
                                 }
                                 candidate = if (outcome == null) {
@@ -473,7 +524,7 @@ class EnsembleCoordinator(
 
                     // Settle all parallel proposers within the bounded hard deadline (zero premature quorum cancellation)
                     val moaStartMs = monotonicNowMs()
-                    val hardDeadlineMs = moaStartMs + MOA_HARD_DEADLINE_MS
+                    val hardDeadlineMs = moaStartMs + moaHardDeadlineMs
                     val winners = mutableListOf<ModelCandidateResponse>()
                     val settledIndices = mutableSetOf<Int>()
 
@@ -490,7 +541,7 @@ class EnsembleCoordinator(
                         nextItem.second?.let { winners.add(it) }
                     }
 
-                    // Cancel only genuinely hung proposers that exceeded MOA_HARD_DEADLINE_MS
+                    // Cancel only genuinely hung proposers that exceeded dynamic moaHardDeadlineMs
                     if (settledIndices.size < plan.collaborators.size) {
                         val stragglerIndices = (plan.collaborators.indices).filterNot { it in settledIndices }
                         stragglerIndices.forEach { idx -> jobs.getOrNull(idx)?.cancel() }
@@ -501,7 +552,7 @@ class EnsembleCoordinator(
                                 if (existing != null && existing.status == FusedModelRunStatus.ACTIVE) {
                                     participantMap[model.internalId] = existing.copy(
                                         status = FusedModelRunStatus.SKIPPED,
-                                        detail = "Timeout (${MOA_HARD_DEADLINE_MS / 1000}s)"
+                                        detail = "Timeout (${moaHardDeadlineMs / 1000}s)"
                                     )
                                 }
                                 traces.add(
@@ -515,7 +566,7 @@ class EnsembleCoordinator(
                                         latencyMs = (monotonicNowMs() - moaStartMs).coerceAtLeast(1L),
                                         estimatedTokens = null,
                                         appliedReasoningConfig = NativeThinkingAdapter.resolveForModel(model, thinkingMode, powerStop).appliedModeLabel,
-                                        errorMessage = "Timed out after ${MOA_HARD_DEADLINE_MS / 1000}s hard deadline"
+                                        errorMessage = "Timed out after ${moaHardDeadlineMs / 1000}s hard deadline"
                                     )
                                 )
                             }
@@ -525,7 +576,7 @@ class EnsembleCoordinator(
                                 totalProposers = totalProposers,
                                 currentStage = SuperMixStage.PARALLEL_THINKING,
                                 progressPercent = 65,
-                                remainingStepsSummary = "Settled ${winners.size}/$totalProposers (${MOA_HARD_DEADLINE_MS / 1000}s cap); starting Deep Master Synthesis"
+                                remainingStepsSummary = "Settled ${winners.size}/$totalProposers (${moaHardDeadlineMs / 1000}s cap); starting Deep Master Synthesis"
                             )
                         }
                         publishSuperMixState(stragglerSnap)
@@ -1937,8 +1988,16 @@ class EnsembleCoordinator(
         const val MAX_POWER_TIMEOUT_MS = 65_000L
         const val ULTIMATE_POWER_TIMEOUT_MS = 90_000L
         const val MOA_SOFT_QUORUM_MS = 18_000L
-        const val MOA_HARD_DEADLINE_MS = 25_000L
+        const val MOA_HARD_DEADLINE_MS = 45_000L
+        const val MOA_MAX_POWER_DEADLINE_MS = 75_000L
+        const val MOA_ULTIMATE_DEADLINE_MS = 105_000L
         const val FAST_CHAT_CHAIN_BUDGET_MS = 25_000L
-        const val DEEP_CHAIN_BUDGET_MS = 90_000L
+        const val DEEP_CHAIN_BUDGET_MS = 105_000L
+
+        fun moaHardDeadlineFor(powerStop: PowerStop, thinkingMode: ThinkingMode): Long = when {
+            powerStop == PowerStop.ULTIMATE_MAX_POWER || thinkingMode == ThinkingMode.SUPER_EXTREME -> MOA_ULTIMATE_DEADLINE_MS
+            powerStop == PowerStop.MAXIMUM_POWER || thinkingMode == ThinkingMode.CRITICAL -> MOA_MAX_POWER_DEADLINE_MS
+            else -> MOA_HARD_DEADLINE_MS
+        }
     }
 }

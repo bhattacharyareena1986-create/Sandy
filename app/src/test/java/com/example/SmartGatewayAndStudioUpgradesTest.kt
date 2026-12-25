@@ -111,11 +111,13 @@ class SmartGatewayAndStudioUpgradesTest {
             override suspend fun fetchModelCatalog(): Result<List<RemoteModelDescriptor>> = Result.success(emptyList())
         }
 
+        var sawStrictProvider = false
         val failingGateway = object : SmartGatewayAdapter(
             baseUrlProvider = { "https://gw.example.workers.dev" },
             clientTokenProvider = { "tok-123" }
         ) {
             override suspend fun generateChat(request: ProviderRequest): ProviderCompletionResult {
+                sawStrictProvider = request.strictProvider
                 throw ProviderException(
                     httpCode = 503,
                     isTransient = true,
@@ -125,6 +127,7 @@ class SmartGatewayAndStudioUpgradesTest {
             }
 
             override fun streamChat(request: ProviderRequest): Flow<ProviderStreamEvent> = flow {
+                sawStrictProvider = request.strictProvider
                 throw ProviderException(
                     httpCode = 503,
                     isTransient = true,
@@ -132,6 +135,10 @@ class SmartGatewayAndStudioUpgradesTest {
                     message = "Error 1027"
                 )
             }
+        }.apply {
+            val field = SmartGatewayAdapter::class.java.getDeclaredField("verifiedGatewayProviders")
+            field.isAccessible = true
+            field.set(this, mapOf("groq" to true))
         }
 
         val registry = ModelRegistry()
@@ -151,6 +158,7 @@ class SmartGatewayAndStudioUpgradesTest {
 
         val req = ProviderRequest(model = sampleFreeModel(), prompt = "hi")
         val unary = adapter.generateChat(req)
+        assertTrue(sawStrictProvider)
         assertEquals("direct-unary-ok", unary.text)
         assertEquals(SmartGatewayAdapter.GATEWAY_BUSY_FALLBACK_NOTICE, noticeReceived)
 

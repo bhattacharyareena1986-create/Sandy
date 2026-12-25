@@ -79,7 +79,7 @@ export function listConfiguredPaidVideoProviders(env: GatewayEnv): VideoProvider
 }
 
 export function buildVideoProviderCatalog(env: GatewayEnv): VideoProviderCatalogEntry[] {
-  return [
+  const entries: VideoProviderCatalogEntry[] = [
     {
       provider: "gemini_omni",
       display_name: "Google Gemini Omni 1.2 Flash",
@@ -249,6 +249,40 @@ export function buildVideoProviderCatalog(env: GatewayEnv): VideoProviderCatalog
       notes: "Runway Gen-4.5 image-to-video, text-to-video, and multi-model studio routing."
     }
   ];
+
+  const unverifiedPreviewSlugs = new Set([
+    "gemini-omni-1.2-flash",
+    "muse-video-2.0",
+    "kling-4.5-preview",
+    "wan-3.0"
+  ]);
+  const envModelOverrides: Record<VideoProviderId, string | undefined> = {
+    gemini_omni: env.GEMINI_OMNI_MODEL_ID?.trim(),
+    kling: env.KLING_MODEL_ID?.trim(),
+    meta_muse: env.META_MUSE_MODEL_ID?.trim(),
+    seedance: env.SEEDANCE_MODEL_ID?.trim(),
+    wan: env.WAN_MODEL_ID?.trim(),
+    veo: env.VEO_MODEL_ID?.trim(),
+    sora: env.SORA_MODEL_ID?.trim(),
+    runway: env.RUNWAY_MODEL_ID?.trim()
+  };
+
+  return entries.map((entry) => {
+    const override = envModelOverrides[entry.provider];
+    const effectiveModelId = override && override.length > 0 ? override : entry.model_id;
+    const isSlugVerified = Boolean(override && override.length > 0) || !unverifiedPreviewSlugs.has(effectiveModelId);
+    const availabilityStatus: VideoProviderCatalogEntry["availability_status"] = !entry.configured
+      ? "UNAVAILABLE_UNCONFIGURED"
+      : isSlugVerified
+        ? "CONFIGURED_READY"
+        : "UNVERIFIED_PREVIEW_SLUG";
+    return {
+      ...entry,
+      model_id: effectiveModelId,
+      model_slug_verified: isSlugVerified,
+      availability_status: availabilityStatus
+    };
+  });
 }
 
 export function scoreVideoProviders(params: {
@@ -336,8 +370,12 @@ export function scoreVideoProviders(params: {
       const healthScore = breakerOpen ? 0 : entry.configured ? 15 : 5;
       const prefBoost = params.preferredProvider === entry.provider ? 12 : 0;
 
+      const slugVerified = entry.model_slug_verified !== false;
+      const slugPenalty = entry.configured && !slugVerified ? -50 : 0;
+
       const totalScore =
         (eligible ? 0 : -100) +
+        slugPenalty +
         durationFit +
         refFit +
         audioFit +
@@ -348,6 +386,9 @@ export function scoreVideoProviders(params: {
         prefBoost;
 
       const rationaleParts: string[] = [];
+      if (entry.configured && !slugVerified) {
+        rationaleParts.push(`unverified preview slug (${entry.model_id}); set ${entry.provider.toUpperCase()}_MODEL_ID to enable auto-routing`);
+      }
       if (entry.supports_draft_first) rationaleParts.push(`supports ${costEstimate.draft_resolution} draft-first`);
       if (entry.supports_conversational_edit && (params.intent === "CONVERSATIONAL_EDIT" || params.intent === "VIDEO_EXTENSION")) {
         rationaleParts.push("native stateful edit/extension");
@@ -373,7 +414,9 @@ export function scoreVideoProviders(params: {
           cost_efficiency: costEfficiency,
           health_circuit_breaker: healthScore
         },
-        rationale: `${entry.display_name}: ${rationaleParts.join(" · ")}`
+        rationale: `${entry.display_name}: ${rationaleParts.join(" · ")}`,
+        availability_status: entry.availability_status,
+        model_slug_verified: slugVerified
       };
     })
     .sort((a, b) => b.total_score - a.total_score);

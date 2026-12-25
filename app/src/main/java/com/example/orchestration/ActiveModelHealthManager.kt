@@ -83,13 +83,39 @@ class ActiveModelHealthManager(
         _statuses.value = statusMap.toMap()
     }
 
-    fun getStatus(internalId: String): ActiveModelProbeStatus? = statusMap[internalId]
+    fun getStatus(internalId: String, nowMs: Long = System.currentTimeMillis()): ActiveModelProbeStatus? {
+        val probe = statusMap[internalId] ?: return null
+        if (probe.state == ModelHealthState.DEAD_DISABLED && (nowMs - probe.lastCheckedEpochMs) >= DEAD_MODEL_TTL_MS) {
+            statusMap.remove(internalId, probe)
+            _statuses.value = statusMap.toMap()
+            return null
+        }
+        return probe
+    }
 
-    fun isHealthyForParallel(model: ModelMetadata, configuredProviders: Set<HostingProvider>): Boolean {
+    fun resetProviderHealth(provider: HostingProvider) {
+        val removed = statusMap.entries.removeIf { (_, probe) -> probe.provider == provider }
+        if (removed) {
+            _statuses.value = statusMap.toMap()
+        }
+    }
+
+    fun resetAllHealth() {
+        if (statusMap.isNotEmpty()) {
+            statusMap.clear()
+            _statuses.value = emptyMap()
+        }
+    }
+
+    fun isHealthyForParallel(
+        model: ModelMetadata,
+        configuredProviders: Set<HostingProvider>,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
         if (model.isRetired || !model.isStrictlyZeroCost) return false
         if (model.hostingProvider !in configuredProviders) return false
         if (model.availabilityStatus != ModelAvailabilityStatus.FREE_API_AVAILABLE) return false
-        val probe = statusMap[model.internalId]
+        val probe = getStatus(model.internalId, nowMs)
         return probe?.state != ModelHealthState.DEAD_DISABLED
     }
 
@@ -238,5 +264,6 @@ class ActiveModelHealthManager(
 
     companion object {
         const val OPENROUTER_DISCOVERY_TTL_MS: Long = 6L * 60L * 60L * 1000L
+        const val DEAD_MODEL_TTL_MS: Long = 30L * 60L * 1000L
     }
 }

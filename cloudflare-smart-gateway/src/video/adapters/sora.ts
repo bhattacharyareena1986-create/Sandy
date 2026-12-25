@@ -9,7 +9,12 @@
 
 import { collectAllConfiguredSecrets, type GatewayEnv } from "../../providers.js";
 import { redactSecrets } from "../../security.js";
-import type { AdapterPollResult, AdapterSubmitParams, AdapterSubmitResult } from "./adapterTypes.js";
+import {
+  buildUpstreamVideoHttpError,
+  type AdapterPollResult,
+  type AdapterSubmitParams,
+  type AdapterSubmitResult
+} from "./adapterTypes.js";
 
 export const DEFAULT_OPENAI_VIDEO_BASE = "https://api.openai.com/v1";
 
@@ -38,10 +43,12 @@ export async function submitSoraJob(
     throw new Error("OPENAI_API_KEY is not configured on Cloudflare Worker.");
   }
   const baseUrl = (env.OPENAI_BASE_URL?.trim() || DEFAULT_OPENAI_VIDEO_BASE).replace(/\/+$/, "");
+  const envOverride = env.SORA_MODEL_ID?.trim();
   const modelId =
-    params.modelId === "sora-2-pro" || params.resolution === "4k" || params.resolution === "1080p"
+    envOverride ||
+    (params.modelId === "sora-2-pro" || params.resolution === "4k" || params.resolution === "1080p"
       ? "sora-2-pro"
-      : "sora-2";
+      : "sora-2");
 
   const payload: Record<string, unknown> = {
     model: modelId,
@@ -66,8 +73,12 @@ export async function submitSoraJob(
   });
   const rawText = await resp.text();
   if (!resp.ok) {
-    throw new Error(
-      redactSecrets(`Sora HTTP ${resp.status}: ${rawText.slice(0, 260)}`, collectAllConfiguredSecrets(env))
+    throw buildUpstreamVideoHttpError(
+      redactSecrets(`Sora HTTP ${resp.status}: ${rawText.slice(0, 260)}`, collectAllConfiguredSecrets(env)),
+      "sora",
+      modelId,
+      resp.status,
+      rawText
     );
   }
   const json = JSON.parse(rawText) as Record<string, unknown>;

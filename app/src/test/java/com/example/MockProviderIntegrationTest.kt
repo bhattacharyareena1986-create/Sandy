@@ -263,12 +263,12 @@ class MockProviderIntegrationTest {
                 {
                   "data": [
                     {
-                      "id": "nvidia/nemotron-3-ultra-550b-a55b:free",
+                      "id": "deepseek/deepseek-r1:free",
                       "pricing": {"prompt": "0.50", "completion": "1.50"},
-                      "context_length": 131072
+                      "context_length": 64000
                     },
                     {
-                      "id": "recursive/flint-v1.1:free",
+                      "id": "meta-llama/llama-3.3-70b-instruct:free",
                       "pricing": {"prompt": "0", "completion": "0"},
                       "context_length": 131072
                     }
@@ -291,11 +291,11 @@ class MockProviderIntegrationTest {
         assertEquals(1, report.verifiedFreeModelsCount)
         assertEquals(
             ModelAvailabilityStatus.PAID_API_ONLY,
-            registry.getModelById("openrouter_nemotron_3_ultra_free")?.availabilityStatus
+            registry.getModelById("openrouter_deepseek_r1_free")?.availabilityStatus
         )
         assertEquals(
             ModelAvailabilityStatus.FREE_API_AVAILABLE,
-            registry.getModelById("openrouter_flint_v1_1_free")?.availabilityStatus
+            registry.getModelById("openrouter_llama_3_3_70b_free")?.availabilityStatus
         )
     }
 }

@@ -18,6 +18,7 @@ import com.example.database.ConversationEntity
 import com.example.database.MessageEntity
 import com.example.database.ProjectVersionEntity
 import com.example.database.SuperMixedDatabase
+import com.example.diagnostics.ForensicErrorStore
 import com.example.repositories.AppPreferences
 import com.example.repositories.AppPreferencesRepository
 import com.example.repositories.AppThemeMode
@@ -34,6 +35,8 @@ import com.example.ui.screens.AuthOnboardingGate
 import com.example.ui.theme.SuperMixedTheme
 import com.google.android.gms.common.ConnectionResult
 import com.google.android.libraries.identity.googleid.GoogleIdTokenParsingException
+import com.google.firebase.FirebaseApp
+import com.google.firebase.FirebaseOptions
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.After
@@ -235,6 +238,67 @@ class LocalFirstAuthAndBackupTest {
         )
         assertEquals(null, badManualId)
         assertEquals("Missing", badSource)
+    }
+
+    @Test
+    fun preflight_resourceFallbackInitializesAndLogsMissingResources() {
+        var capturedOptions: FirebaseOptions? = null
+        val fallbackApp = FirebaseAuthPreflight.ensureFirebaseInitializedWithLookup(
+            appContext = context,
+            getAppsFn = { emptyList() },
+            defaultInitFn = { null },
+            optionsInitFn = { ctx, opts ->
+                capturedOptions = opts
+                FirebaseApp.initializeApp(ctx, opts, "test_fallback_app_${System.nanoTime()}")
+            },
+            resourceReader = { _, key ->
+                when (key) {
+                    "google_app_id" -> "1:348151557212:android:86d6d876745eead0c90a99"
+                    "google_api_key" -> "test-firebase-client-key-value"
+                    "project_id" -> "sandeep-8cde3"
+                    "gcm_defaultSenderId" -> "348151557212"
+                    "google_storage_bucket" -> "sandeep-8cde3.firebasestorage.app"
+                    else -> null
+                }
+            }
+        )
+        assertNotNull("Expected FirebaseApp initialized from resource fallback", fallbackApp)
+        assertEquals("sandeep-8cde3", capturedOptions?.projectId)
+        assertEquals("1:348151557212:android:86d6d876745eead0c90a99", capturedOptions?.applicationId)
+        fallbackApp?.delete()
+
+        val missingApp = FirebaseAuthPreflight.ensureFirebaseInitializedWithLookup(
+            appContext = context,
+            getAppsFn = { emptyList() },
+            defaultInitFn = { null },
+            optionsInitFn = { _, _ -> null },
+            resourceReader = { _, _ -> null }
+        )
+        assertEquals(null, missingApp)
+        val logged = ForensicErrorStore.recordsFlow.value.any {
+            it.module == "FirebaseAuthPreflight:Resources" && it.summary.contains("google_app_id")
+        }
+        assertTrue("Expected missing Firebase resource diagnostic in ForensicErrorStore", logged)
+    }
+
+    @Test
+    fun preflight_inspectFirebaseResourcesReportsExactMissingKeysWithoutSecrets() {
+        val secretSentinel = "fake-secret-value-never-printed"
+        val (missing, summary) = FirebaseAuthPreflight.inspectFirebaseResourcesWithLookup { key ->
+            when (key) {
+                "google_app_id" -> "1:348151557212:android:86d6d876745eead0c90a99"
+                "google_api_key" -> secretSentinel
+                "project_id" -> null
+                "gcm_defaultSenderId" -> "placeholder_sender"
+                else -> null
+            }
+        }
+        assertEquals(listOf("project_id"), missing)
+        assertTrue(summary.contains("google_app_id=OK"))
+        assertTrue(summary.contains("google_api_key=OK"))
+        assertTrue(summary.contains("project_id=MISSING"))
+        assertTrue(summary.contains("gcm_defaultSenderId=PLACEHOLDER"))
+        assertFalse("Summary must never expose raw secret values", summary.contains(secretSentinel))
     }
 
     // --- Local Mode persistence & 1-tap onboarding tests ---

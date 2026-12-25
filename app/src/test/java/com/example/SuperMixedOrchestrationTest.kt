@@ -48,17 +48,18 @@ class SuperMixedOrchestrationTest {
         assertEquals(0.0, FreeTierGuard.MAX_ALLOWED_API_COST, 0.0)
         val registry = ModelRegistry()
 
-        // Catalog itself must contain zero paid and zero deprecated models
+        // Catalog itself must contain zero paid and zero fictional/deprecated slugs
         val all = registry.getAllModels()
         assertTrue(all.isNotEmpty())
         assertTrue(all.all { it.isStrictlyZeroCost })
-        assertFalse(all.any { "gemini-2.5" in it.officialModelId || "argon" in it.officialModelId })
+        val bannedSlugs = listOf("gemini-4-hydrogen", "gemini-3.8-flash", "qwen3.8-27b", "kimi-k3.1-pro", "muse-ember-1.1", "glm-5.3", "flint-v1.1", "argon")
+        assertFalse(all.any { m -> bannedSlugs.any { it in m.officialModelId } })
 
-        val geminiHydrogen = registry.getModelById("firebase_gemini_4_hydrogen")!!
-        assertTrue(FreeTierGuard.evaluate(geminiHydrogen, true) is GuardDecision.Allowed)
+        val geminiPro = registry.getModelById("firebase_gemini_2_5_pro")!!
+        assertTrue(FreeTierGuard.evaluate(geminiPro, true) is GuardDecision.Allowed)
 
         // Synthetic paid fixtures must be strictly rejected by FreeTierGuard
-        val syntheticPaidGpt = geminiHydrogen.copy(
+        val syntheticPaidGpt = geminiPro.copy(
             internalId = "paid_gpt",
             officialModelId = "gpt-4o",
             hostingProvider = HostingProvider.OPENAI_DIRECT,
@@ -66,7 +67,7 @@ class SuperMixedOrchestrationTest {
             outputPricePer1M = 10.00,
             freeTierEligibility = FreeTierEligibility.PAID_ONLY
         )
-        val syntheticPaidZeroClaim = geminiHydrogen.copy(
+        val syntheticPaidZeroClaim = geminiPro.copy(
             internalId = "paid_stealth",
             officialModelId = "claude-sonnet",
             hostingProvider = HostingProvider.ANTHROPIC_DIRECT,
@@ -78,10 +79,10 @@ class SuperMixedOrchestrationTest {
         assertTrue(FreeTierGuard.evaluate(syntheticPaidZeroClaim, true) is GuardDecision.Rejected)
 
         // OpenRouter model without :free suffix (except openrouter/free) must be rejected
-        val nemotronFree = registry.getModelById("openrouter_nemotron_3_ultra_free")!!
-        assertTrue(FreeTierGuard.evaluate(nemotronFree, true) is GuardDecision.Allowed)
+        val r1Free = registry.getModelById("openrouter_deepseek_r1_free")!!
+        assertTrue(FreeTierGuard.evaluate(r1Free, true) is GuardDecision.Allowed)
 
-        val invalidOpenRouter = nemotronFree.copy(officialModelId = "nvidia/nemotron-3-ultra-550b-a55b")
+        val invalidOpenRouter = r1Free.copy(officialModelId = "deepseek/deepseek-r1")
         assertTrue(FreeTierGuard.evaluate(invalidOpenRouter, true) is GuardDecision.Rejected)
 
         val autoRouterFree = registry.getModelById("openrouter_free_auto")!!
@@ -91,21 +92,21 @@ class SuperMixedOrchestrationTest {
     @Test
     fun `model registry separates origin company from hosting provider`() {
         val registry = ModelRegistry()
-        val groqQwen = registry.getModelById("groq_qwen3_8_27b")!!
-        assertEquals(OriginCompany.ALIBABA, groqQwen.originCompany)
-        assertEquals(HostingProvider.GROQ, groqQwen.hostingProvider)
+        val groqLlama = registry.getModelById("groq_llama_3_3_70b_versatile")!!
+        assertEquals(OriginCompany.META, groqLlama.originCompany)
+        assertEquals(HostingProvider.GROQ, groqLlama.hostingProvider)
 
-        val nemotron = registry.getModelById("openrouter_nemotron_3_ultra_free")!!
-        assertEquals(OriginCompany.NVIDIA, nemotron.originCompany)
-        assertEquals(HostingProvider.OPENROUTER_FREE, nemotron.hostingProvider)
+        val r1 = registry.getModelById("openrouter_deepseek_r1_free")!!
+        assertEquals(OriginCompany.DEEPSEEK, r1.originCompany)
+        assertEquals(HostingProvider.OPENROUTER_FREE, r1.hostingProvider)
 
-        val flint = registry.getModelById("openrouter_flint_v1_1_free")!!
-        assertEquals(OriginCompany.RECURSIVE, flint.originCompany)
-        assertEquals(HostingProvider.OPENROUTER_FREE, flint.hostingProvider)
+        val gemma = registry.getModelById("openrouter_gemma_3_27b_free")!!
+        assertEquals(OriginCompany.GOOGLE, gemma.originCompany)
+        assertEquals(HostingProvider.OPENROUTER_FREE, gemma.hostingProvider)
 
         // Dynamic price hike immediately disables model
-        registry.markModelAsPaidAndDisable("groq_qwen3_8_27b", 0.59, 0.79)
-        val updated = registry.getModelById("groq_qwen3_8_27b")!!
+        registry.markModelAsPaidAndDisable("groq_llama_3_3_70b_versatile", 0.59, 0.79)
+        val updated = registry.getModelById("groq_llama_3_3_70b_versatile")!!
         assertEquals(FreeTierEligibility.PAID_ONLY, updated.freeTierEligibility)
         assertEquals(ModelAvailabilityStatus.PAID_API_ONLY, updated.availabilityStatus)
         assertTrue(FreeTierGuard.evaluate(updated, true) is GuardDecision.Rejected)
@@ -201,7 +202,7 @@ class SuperMixedOrchestrationTest {
         )
         assertNotNull(partialGroqPlan.primaryModel)
         assertFalse(partialGroqPlan.collaborators.any { it.internalId == "groq_openai_gpt_oss_120b" })
-        assertTrue(partialGroqPlan.collaborators.any { it.internalId == "groq_qwen3_8_27b" })
+        assertTrue(partialGroqPlan.collaborators.any { it.internalId == "groq_llama_3_3_70b_versatile" })
 
         // Exhausting 100% of models on Groq exposes exact earliest recovery countdown
         registry.getModelsByProvider(HostingProvider.GROQ).forEach { m ->
@@ -219,8 +220,8 @@ class SuperMixedOrchestrationTest {
         assertTrue(exhaustedPlan.earliestRecoveryMs!! >= 25_000L)
 
         // Model retirement promotes best active replacement cleanly
-        registry.markModelRetired("groq_qwen3_8_27b")
-        val retiredModel = registry.getModelById("groq_qwen3_8_27b")!!
+        registry.markModelRetired("groq_llama_3_3_70b_versatile")
+        val retiredModel = registry.getModelById("groq_llama_3_3_70b_versatile")!!
         val replacement = registry.findBestReplacementFor(
             retiredOrLimited = retiredModel,
             configuredProviders = configured
@@ -232,8 +233,8 @@ class SuperMixedOrchestrationTest {
     @Test
     fun `response synthesizer detects numeric and polarity disagreements`() {
         val registry = ModelRegistry()
-        val m1 = registry.getModelById("firebase_gemini_4_hydrogen")!!
-        val m2 = registry.getModelById("groq_qwen3_8_27b")!!
+        val m1 = registry.getModelById("firebase_gemini_2_5_pro")!!
+        val m2 = registry.getModelById("groq_llama_3_3_70b_versatile")!!
 
         val analysis = ResponseSynthesizer.analyzeDisagreements(
             listOf(

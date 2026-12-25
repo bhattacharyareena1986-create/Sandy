@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -14,6 +15,7 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.database.MediaJobEntity
 import com.example.database.SuperMixedDatabase
+import com.example.fusion.CarbonThinkingTier
 import com.example.multimodal.video.CarbonBillingGuardException
 import com.example.multimodal.video.CarbonExecutionMode
 import com.example.multimodal.video.CarbonJobStatus
@@ -592,8 +594,26 @@ class CarbonVideoEngineTest {
             }
             composeRule.waitForIdle()
 
-            composeRule.onNodeWithTag("carbon_mode_provider_bar").assertIsDisplayed()
-            composeRule.onNodeWithTag("carbon_provider_chip_kling").assertIsDisplayed()
+            // Cluttered header dropdown & multi-strip bars are removed; status pill + Saved Library chip present
+            composeRule.onNodeWithTag("video_thinking_dropdown").assertDoesNotExist()
+            composeRule.onNodeWithTag("carbon_mode_provider_bar").assertDoesNotExist()
+            composeRule.onNodeWithTag("video_active_status_pill").assertIsDisplayed()
+            composeRule.onNodeWithText("Saved Library (0)").assertIsDisplayed()
+            assertEquals(0, composeRule.onAllNodesWithText("(Key Off)", substring = true).fetchSemanticsNodes().size)
+
+            // Video Settings sheet is opened via slim top header tune button with Engine Mode + L1-L7 consolidated inside
+            composeRule.onNodeWithTag("video_settings_button").assertIsDisplayed().performClick()
+            composeRule.waitForIdle()
+            composeRule.onNodeWithTag("video_settings_sheet").assertIsDisplayed()
+            composeRule.onNodeWithTag("video_engine_auto").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithTag("video_engine_free").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithTag("video_tier_l7").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithTag("video_res_1080p").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithTag("video_aspect_16_9").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithTag("video_voiceover_mute_switch").performScrollTo().assertIsDisplayed()
+            composeRule.onNodeWithTag("video_settings_done").performScrollTo().performClick()
+            composeRule.waitForIdle()
+
             composeRule.onNodeWithTag("video_prompt_input").performTextInput("Eagle flying over snowy peaks")
             composeRule.waitForIdle()
 
@@ -609,7 +629,7 @@ class CarbonVideoEngineTest {
             }
             composeRule.onNodeWithTag("carbon_thinking_glass_card").assertIsDisplayed()
 
-            // Clicking Generate with Kling active opens Zero-Spend Cost Approval Dialog BEFORE any paid API call
+            // Clicking Generate in unified Auto mode with configured Kling opens Zero-Spend Cost Approval Dialog BEFORE any paid API call
             composeRule.onNodeWithTag("video_generate_button").performClick()
             composeRule.waitUntil(timeoutMillis = 10_000L) {
                 org.robolectric.shadows.ShadowLooper.idleMainLooper()
@@ -626,6 +646,37 @@ class CarbonVideoEngineTest {
         } finally {
             server.shutdown()
         }
+    }
+
+    @Test
+    fun `VideoStudioScreen displays inline Sign-In CTA when unauthenticated and scales video tier automatically`() {
+        composeRule.setContent {
+            SuperMixedTheme(darkTheme = false) {
+                VideoStudioScreen(
+                    mediaJobDao = db.mediaJobDao(),
+                    hasByokVideoKey = false,
+                    hasGatewayCredential = false,
+                    isFirebaseReady = true
+                )
+            }
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("video_studio_screen").assertIsDisplayed()
+        composeRule.onNodeWithTag("video_signin_cta_card").assertIsDisplayed()
+        composeRule.onNodeWithTag("video_signin_cta_button").assertIsDisplayed()
+
+        assertEquals(
+            CarbonThinkingTier.L1_HIGH_BASELINE,
+            CarbonThinkingTier.resolveAutoTier(prompt = "Ocean waves", hasReferences = false, durationSec = 5, isVideo = true)
+        )
+        assertEquals(
+            CarbonThinkingTier.L6_ULTIMATE_MAXIMUM_THINK,
+            CarbonThinkingTier.resolveAutoTier(prompt = "Cyberpunk city chase", hasReferences = false, durationSec = 120, isVideo = true)
+        )
+        assertEquals(
+            CarbonThinkingTier.L7_OMNI_FUSION,
+            CarbonThinkingTier.resolveAutoTier(prompt = "Epic anime boss fight cinematic shot", hasReferences = true, durationSec = 180, isVideo = true)
+        )
     }
 
     @Test
@@ -714,6 +765,94 @@ class CarbonVideoEngineTest {
             composeRule.onNodeWithText("Google Veo 3.1: Not Set").performScrollTo().assertIsDisplayed()
         } finally {
             server.shutdown()
+        }
+    }
+
+    @Test
+    fun `planVideoDualFusion fuses Track A timing with Track B 4D continuity bible and falls back cleanly on error`() = runBlocking {
+        // Case 1: Deep Track B succeeds -> dual-track fusion preserves mute flag + merges 4D continuity bible
+        val okServer = MockWebServer()
+        okServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.path.orEmpty().startsWith("/v1/video/plan")) {
+                    return MockResponse().setResponseCode(200).setBody(
+                        """{
+                            "mode": "FREE_DIRECTOR_STORYBOARD_MODE",
+                            "free_director_mode_available": true,
+                            "has_paid_video_provider": false,
+                            "zero_spend_notice": "$0.00 Free",
+                            "blueprint": {
+                                "title": "Himalayan Dawn",
+                                "intent": "TEXT_TO_VIDEO",
+                                "aspect_ratio": "16:9",
+                                "target_duration_sec": 10,
+                                "resolution_tier": "720p",
+                                "include_audio": true,
+                                "continuity_bible": {
+                                    "character_sheets": ["Solo mountaineer in red jacket"],
+                                    "creature_or_object_anatomy": ["Aluminum ice axe"],
+                                    "environment_lighting": "Crisp golden alpine dawn rim light",
+                                    "color_palette": "Cobalt shadow & warm gold",
+                                    "lens_and_film_look": "35mm anamorphic T2.0"
+                                },
+                                "shots": [
+                                    {"shot_id": 1, "duration_sec": 5, "camera_movement": "Aerial drone push", "subject_action": "Crossing ridge", "physics_constraints": "Wind-swept snow", "dialogue_with_speaker": "Narration", "sfx_and_ambience": "Howling wind", "transition_to_next": "Match cut"}
+                                ],
+                                "compiled_prompts": {},
+                                "planner_provider": "gemini",
+                                "planner_model": "gemini-2.5-flash",
+                                "planner_mode": "LLM"
+                            },
+                            "ranked_providers": [],
+                            "cost_matrix": []
+                        }""".trimIndent()
+                    )
+                }
+                return MockResponse().setResponseCode(404)
+            }
+        }
+        okServer.start()
+        try {
+            val repo = repoAgainst(okServer)
+            val dual = repo.planVideoDualFusion(
+                prompt = "Mountaineer crossing snowy ridge",
+                durationSec = 10,
+                aspectRatio = "16:9",
+                resolution = "720p",
+                includeAudio = false // Muted / ambient only!
+            )
+            assertFalse(dual.usedDeepFallback)
+            assertEquals("DUAL_TRACK_FUSION", dual.mergedPlan.blueprint.plannerMode)
+            assertTrue(dual.mergedPlan.blueprint.continuityBible.environmentLighting.contains("golden alpine dawn"))
+            // Mute flag from Track A overrides Track B dialogue/SFX cleanly
+            assertFalse(dual.mergedPlan.blueprint.includeAudio)
+            assertEquals("", dual.mergedPlan.blueprint.shots.first().dialogueWithSpeaker)
+            assertEquals("Silent", dual.mergedPlan.blueprint.shots.first().sfxAndAmbience)
+        } finally {
+            okServer.shutdown()
+        }
+
+        // Case 2: Deep Track B returns 500 -> graceful fallback to Track A $0.00 Free Director
+        val errServer = MockWebServer()
+        errServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                MockResponse().setResponseCode(500).setBody("""{"error":"timeout"}""")
+        }
+        errServer.start()
+        try {
+            val repo = repoAgainst(errServer)
+            val fallback = repo.planVideoDualFusion(
+                prompt = "Ocean waves at dusk",
+                durationSec = 8,
+                aspectRatio = "16:9",
+                resolution = "720p",
+                includeAudio = true
+            )
+            assertTrue(fallback.usedDeepFallback)
+            assertEquals(CarbonExecutionMode.FREE_DIRECTOR_STORYBOARD_MODE, fallback.mergedPlan.mode)
+            assertTrue(fallback.mergedPlan.blueprint.shots.isNotEmpty())
+        } finally {
+            errServer.shutdown()
         }
     }
 }

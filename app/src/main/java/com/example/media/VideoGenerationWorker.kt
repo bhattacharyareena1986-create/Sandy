@@ -62,9 +62,14 @@ class VideoGenerationWorker(
             val thinkingLevel = com.example.data.models.ThinkingLevelOption.fromStorageKey(
                 inputData.getString(KEY_THINKING_LEVEL)
             )
-            val tierCode = inputData.getString(KEY_CARBON_THINKING_TIER)
-                ?.let { com.example.fusion.CarbonThinkingTier.fromWire(it).code }
-                ?: "L3"
+            val tierCode = (inputData.getString(KEY_CARBON_THINKING_TIER)
+                ?.let { com.example.fusion.CarbonThinkingTier.fromWire(it) }
+                ?: com.example.fusion.CarbonThinkingTier.resolveAutoTier(
+                    prompt = job.prompt,
+                    hasReferences = !job.referenceImagePath.isNullOrBlank(),
+                    durationSec = job.durationSeconds,
+                    isVideo = true
+                )).code
             val resolvedGenre = com.example.multimodal.video.ChronosGenre.entries
                 .firstOrNull { it.name.equals(job.stylePreset, ignoreCase = true) || it.displayLabel.equals(job.stylePreset, ignoreCase = true) }
                 ?: com.example.multimodal.video.ChronosGenre.AUTO
@@ -77,6 +82,7 @@ class VideoGenerationWorker(
                 thinkingLevel = thinkingLevel,
                 genre = resolvedGenre,
                 voiceoverMuted = voiceoverMuted,
+                autoAdaptiveThinking = true,
                 onStage = { status, progress, msg -> updateStage(status, progress, "[$tierCode] $msg") }
             )
 

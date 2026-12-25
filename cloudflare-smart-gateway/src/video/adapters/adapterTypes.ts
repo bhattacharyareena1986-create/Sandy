@@ -61,3 +61,43 @@ export interface VideoProviderAdapter {
     options?: { isDraft?: boolean; fetchImpl?: typeof fetch; baseUrlOverride?: string }
   ): Promise<AdapterPollResult>;
 }
+
+export const UPSTREAM_MODEL_UNAVAILABLE_CODE = "UPSTREAM_MODEL_UNAVAILABLE" as const;
+
+export class UpstreamVideoModelError extends Error {
+  readonly code = UPSTREAM_MODEL_UNAVAILABLE_CODE;
+  readonly provider: string;
+  readonly modelId: string;
+  readonly httpStatus: number;
+
+  constructor(message: string, provider: string, modelId: string, httpStatus: number) {
+    super(message);
+    this.name = "UpstreamVideoModelError";
+    this.provider = provider;
+    this.modelId = modelId;
+    this.httpStatus = httpStatus;
+  }
+}
+
+export function isUnsupportedModelError(httpStatus: number, rawText: string): boolean {
+  if (httpStatus === 404) return true;
+  if (httpStatus === 400 || httpStatus === 422) {
+    return /(model[_ ]not[_ ]found|unknown model|unsupported model|model does not exist|invalid model|deprecated model|not supported for)/i.test(
+      rawText
+    );
+  }
+  return false;
+}
+
+export function buildUpstreamVideoHttpError(
+  safeMessage: string,
+  provider: string,
+  modelId: string,
+  httpStatus: number,
+  rawText: string
+): Error {
+  if (isUnsupportedModelError(httpStatus, rawText)) {
+    return new UpstreamVideoModelError(safeMessage, provider, modelId, httpStatus);
+  }
+  return new Error(safeMessage);
+}

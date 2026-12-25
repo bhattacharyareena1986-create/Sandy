@@ -113,7 +113,7 @@ export function buildCorsHeaders(): Record<string, string> {
     "Access-Control-Allow-Headers":
       "Authorization, Content-Type, X-Requested-With, X-App-Package, X-App-Version, X-Verify-Nonce",
     "Access-Control-Expose-Headers":
-      "X-Gateway-Provider, X-Gateway-Model, X-Gateway-Fallback-Count, X-Gateway-Cache-Status, X-Gateway-Latency-Ms, X-Gateway-Auth-Stage, X-Gateway-Auth-Mode, X-Gateway-Reasoning-Applied, X-Gateway-Max-Tokens, X-Verify-Nonce-Echo, X-Gateway-Verified, X-Upstream-Provider, X-Upstream-Model, X-Reasoning-Passed, X-Reasoning-Effort, X-Max-Tokens-Applied"
+      "X-Gateway-Provider, X-Gateway-Model, X-Gateway-Fallback-Count, X-Gateway-Cache-Status, X-Gateway-Latency-Ms, X-Gateway-Auth-Stage, X-Gateway-Auth-Mode, X-Gateway-Reasoning-Applied, X-Gateway-Max-Tokens, X-Verify-Nonce-Echo, X-Gateway-Verified, X-Upstream-Provider, X-Upstream-Model, X-Actual-Provider, X-Actual-Model, X-Requested-Provider, X-Reasoning-Passed, X-Reasoning-Effort, X-Max-Tokens-Applied"
   };
 }
 

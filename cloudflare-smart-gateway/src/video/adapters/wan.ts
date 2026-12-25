@@ -9,7 +9,12 @@
 
 import { collectAllConfiguredSecrets, type GatewayEnv } from "../../providers.js";
 import { redactSecrets } from "../../security.js";
-import type { AdapterPollResult, AdapterSubmitParams, AdapterSubmitResult } from "./adapterTypes.js";
+import {
+  buildUpstreamVideoHttpError,
+  type AdapterPollResult,
+  type AdapterSubmitParams,
+  type AdapterSubmitResult
+} from "./adapterTypes.js";
 
 export function resolveDashScopeBaseUrl(regionRaw: string | undefined): string {
   const region = (regionRaw ?? "intl").trim().toLowerCase();
@@ -60,6 +65,7 @@ export async function submitWanJob(
     parameters.seed = Math.floor(params.seed);
   }
 
+  const modelId = env.WAN_MODEL_ID?.trim() || "wan-3.0";
   const resp = await fetchImpl(`${baseUrl}/services/aigc/video-generation/video-synthesis`, {
     method: "POST",
     headers: {
@@ -68,7 +74,7 @@ export async function submitWanJob(
       "X-DashScope-Async": "enable"
     },
     body: JSON.stringify({
-      model: "wan-3.0",
+      model: modelId,
       input,
       parameters
     })
@@ -76,8 +82,12 @@ export async function submitWanJob(
 
   const rawText = await resp.text();
   if (!resp.ok) {
-    throw new Error(
-      redactSecrets(`Wan 3.0 HTTP ${resp.status}: ${rawText.slice(0, 260)}`, collectAllConfiguredSecrets(env))
+    throw buildUpstreamVideoHttpError(
+      redactSecrets(`Wan 3.0 HTTP ${resp.status}: ${rawText.slice(0, 260)}`, collectAllConfiguredSecrets(env)),
+      "wan",
+      modelId,
+      resp.status,
+      rawText
     );
   }
 
@@ -90,7 +100,7 @@ export async function submitWanJob(
 
   return {
     upstream_id: taskId,
-    model_id: "wan-3.0",
+    model_id: modelId,
     status: "QUEUED",
     expires_at: new Date(Date.now() + 24 * 3_600_000).toISOString(),
     metadata: { region: env.DASHSCOPE_REGION || "intl", fps: 30, retention_hours: 24 }

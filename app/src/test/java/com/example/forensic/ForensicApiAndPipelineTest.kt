@@ -240,7 +240,7 @@ class ForensicApiAndPipelineTest {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 capturedBody = request.body.readUtf8()
                 val sse = buildString {
-                    append("""data: {"model":"gemini-4-hydrogen","choices":[{"delta":{"reasoning_content":"Step 1. "}}]}""").append("\n\n")
+                    append("""data: {"model":"gemini-4-neon","choices":[{"delta":{"reasoning_content":"Step 1. "}}]}""").append("\n\n")
                     append("""data: {"choices":[{"delta":{"reasoning_details":[{"summary":"Step 2. "}]}}]}""").append("\n\n")
                     append("""data: {"choices":[{"delta":{"content":"<thi"}}]}""").append("\n\n")
                     append("""data: {"choices":[{"delta":{"content":"nk>Step 3.</think>Final Answer"}}]}""").append("\n\n")
@@ -250,7 +250,7 @@ class ForensicApiAndPipelineTest {
                     .setResponseCode(200)
                     .setHeader("Content-Type", "text/event-stream")
                     .setHeader("X-Upstream-Provider", "gemini")
-                    .setHeader("X-Upstream-Model", "gemini-4-hydrogen")
+                    .setHeader("X-Upstream-Model", "gemini-4-neon")
                     .setHeader("X-Reasoning-Passed", "true")
                     .setHeader("X-Reasoning-Effort", "xhigh")
                     .setHeader("X-Max-Tokens-Applied", "32768")
@@ -265,7 +265,7 @@ class ForensicApiAndPipelineTest {
                 client = redirectingClient(server)
             )
             val req = ProviderRequest(
-                model = testModel("gemini-4-hydrogen", HostingProvider.GEMINI_PLATFORM_DIRECT),
+                model = testModel("gemini-4-neon", HostingProvider.GEMINI_PLATFORM_DIRECT),
                 prompt = "Solve rigorously",
                 thinkingMode = ThinkingMode.SUPER_EXTREME,
                 powerStop = PowerStop.ULTIMATE_MAX_POWER,
@@ -279,7 +279,7 @@ class ForensicApiAndPipelineTest {
 
             val events = adapter.streamChat(req).toList()
             val sent = JSONObject(capturedBody)
-            assertEquals("gemini/gemini-4-hydrogen", sent.getString("model"))
+            assertEquals("gemini/gemini-4-neon", sent.getString("model"))
             assertEquals("xhigh", sent.getString("reasoning_effort"))
             assertEquals("xhigh", sent.getString("thinking_level"))
             assertEquals(32_768, sent.getInt("max_tokens"))
@@ -292,7 +292,7 @@ class ForensicApiAndPipelineTest {
             assertTrue("Missing split <think> tag: $thinkingText", thinkingText.contains("Step 3."))
             assertEquals("Final Answer", answerText)
             assertEquals("gemini", completed.gatewayProvider)
-            assertEquals("gemini-4-hydrogen", completed.gatewayModel)
+            assertEquals("gemini-4-neon", completed.gatewayModel)
             assertEquals("xhigh", completed.gatewayReasoningApplied)
             assertEquals(32_768, completed.gatewayMaxTokens)
         } finally {
@@ -334,8 +334,7 @@ class ForensicApiAndPipelineTest {
         val server = MockWebServer()
         var capturedPath = ""
         var capturedAuth = ""
-        val pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0)
-        val pngB64 = Base64.encodeToString(pngBytes, Base64.NO_WRAP)
+        val pngB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
 
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
@@ -467,8 +466,7 @@ class ForensicApiAndPipelineTest {
         val server = MockWebServer()
         val seenAuths = mutableListOf<String>()
         val forceFlags = mutableListOf<Boolean>()
-        val pngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0)
-        val pngB64 = Base64.encodeToString(pngBytes, Base64.NO_WRAP)
+        val pngB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
 
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
@@ -662,11 +660,11 @@ class ForensicApiAndPipelineTest {
                 return MockResponse()
                     .setResponseCode(200)
                     .setHeader("X-Upstream-Provider", "gemini")
-                    .setHeader("X-Upstream-Model", "gemini-4-hydrogen")
+                    .setHeader("X-Upstream-Model", "gemini-4-neon")
                     .setHeader("X-Max-Tokens-Applied", "32768")
                     .setBody(
                         JSONObject()
-                            .put("model", "gemini-4-hydrogen")
+                            .put("model", "gemini-4-neon")
                             .put(
                                 "choices",
                                 JSONArray().put(
@@ -689,7 +687,7 @@ class ForensicApiAndPipelineTest {
             )
             val completion = adapter.generateChat(
                 ProviderRequest(
-                    model = testModel("gemini-4-hydrogen", HostingProvider.GEMINI_PLATFORM_DIRECT),
+                    model = testModel("gemini-4-neon", HostingProvider.GEMINI_PLATFORM_DIRECT),
                     prompt = "Return long architecture",
                     maxOutputTokens = 32_768
                 )

@@ -3,6 +3,10 @@ package com.example.multimodal.video
 import android.content.Context
 import com.example.multimodal.image.ImageProviderRouter
 import com.example.security.SecureCredentialStore
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 
 data class ChronosGenerationResult(
@@ -67,23 +71,68 @@ class ChronosApexVEngine(
         thinkingLevel: com.example.data.models.ThinkingLevelOption = com.example.data.models.ThinkingLevelOption.AUTO_3_GEAR,
         genre: ChronosGenre = ChronosGenre.AUTO,
         voiceoverMuted: Boolean = false,
+        autoAdaptiveThinking: Boolean = true,
         onStage: suspend (status: String, progress: Int, message: String) -> Unit
     ): Result<ChronosGenerationResult> {
         val safeDuration = durationSeconds.coerceIn(
             ChronosSuperMixedFusionDirector.MIN_DURATION_SEC,
             ChronosSuperMixedFusionDirector.MAX_DURATION_SEC
         )
+        val effectiveLevel = if (autoAdaptiveThinking || thinkingLevel == com.example.data.models.ThinkingLevelOption.AUTO_3_GEAR) {
+            com.example.fusion.CarbonThinkingTier.resolveAutoTier(
+                prompt = rawPrompt,
+                hasReferences = !referenceImagePath.isNullOrBlank(),
+                durationSec = safeDuration,
+                isVideo = true
+            ).toThinkingLevelOption()
+        } else {
+            thinkingLevel
+        }
 
-        // Stage 1: Fused Super-Mixed + CHRONOS Film & VFX Director
-        onStage("DEEP_THINKING", 6, "Chronos ${thinkingLevel.shortLabel} Fusion: directing ${safeDuration}s storyboard...")
-        val fused = director.directFused(
-            rawPrompt = rawPrompt,
-            aspectRatio = aspectRatio,
-            durationSeconds = safeDuration,
-            requestedGenre = genre,
-            thinkingLevel = thinkingLevel,
-            voiceoverMuted = voiceoverMuted
-        )
+        // Stage 1: Parallel Dual-Director Fusion (Track A Fast NORMAL || Track B Deep L5-L7)
+        onStage("DEEP_THINKING", 6, "Dual-Director Fusion: Fast || ${effectiveLevel.shortLabel} (${safeDuration}s)...")
+        val fused = supervisorScope {
+            val fastDeferred = async {
+                director.directFused(
+                    rawPrompt = rawPrompt,
+                    aspectRatio = aspectRatio,
+                    durationSeconds = safeDuration,
+                    requestedGenre = genre,
+                    thinkingLevel = com.example.data.models.ThinkingLevelOption.NORMAL,
+                    voiceoverMuted = voiceoverMuted
+                )
+            }
+            val deepDeferred = async {
+                try {
+                    withTimeoutOrNull(14_000L) {
+                        director.directFused(
+                            rawPrompt = rawPrompt,
+                            aspectRatio = aspectRatio,
+                            durationSeconds = safeDuration,
+                            requestedGenre = genre,
+                            thinkingLevel = effectiveLevel,
+                            voiceoverMuted = voiceoverMuted
+                        )
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    null
+                }
+            }
+            val fastDir = fastDeferred.await()
+            val deepDir = deepDeferred.await()
+            if (deepDir != null) {
+                deepDir.copy(
+                    plan = deepDir.plan.copy(
+                        title = deepDir.plan.title.ifBlank { fastDir.plan.title },
+                        scenes = if (deepDir.plan.scenes.isNotEmpty()) deepDir.plan.scenes else fastDir.plan.scenes
+                    )
+                )
+            } else {
+                fastDir
+            }
+        }
         val plan = fused.plan
         val chapterNote = if (fused.chapters.size > 1) " • ${fused.chapters.size} chapters" else ""
         onStage(

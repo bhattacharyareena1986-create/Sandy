@@ -747,6 +747,8 @@ private fun SandboxedHtmlWebView(
         }
     }
 
+    val latestEmitError by androidx.compose.runtime.rememberUpdatedState(emitDedupedError)
+
     var webViewInitError by remember { mutableStateOf<String?>(null) }
     var renderProcessDead by remember { mutableStateOf(false) }
 
@@ -793,14 +795,90 @@ private fun SandboxedHtmlWebView(
                     settings.allowFileAccess = false
                     settings.allowContentAccess = false
                     settings.cacheMode = WebSettings.LOAD_NO_CACHE
-                    addJavascriptInterface(PreviewJsErrorBridge(emitDedupedError), "AndroidPreviewBridge")
-                    addJavascriptInterface(PreviewErrorBridge(emitDedupedError), "PreviewErrorBridge")
+                    settings.mediaPlaybackRequiresUserGesture = false
+                    settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                    settings.useWideViewPort = true
+                    settings.loadWithOverviewMode = true
+                    addJavascriptInterface(PreviewJsErrorBridge { latestEmitError(it) }, "AndroidPreviewBridge")
+                    addJavascriptInterface(PreviewErrorBridge { latestEmitError(it) }, "PreviewErrorBridge")
                     webChromeClient = object : WebChromeClient() {
                         override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
                             if (consoleMessage?.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
-                                emitDedupedError("${consoleMessage.message()} (line ${consoleMessage.lineNumber()})")
+                                latestEmitError("${consoleMessage.message()} (line ${consoleMessage.lineNumber()})")
                             }
                             return super.onConsoleMessage(consoleMessage)
+                        }
+
+                        override fun onJsAlert(
+                            view: WebView?,
+                            url: String?,
+                            message: String?,
+                            result: android.webkit.JsResult?
+                        ): Boolean {
+                            if (result == null) return false
+                            return try {
+                                android.app.AlertDialog.Builder(ctx)
+                                    .setTitle("Preview Alert")
+                                    .setMessage(message.orEmpty())
+                                    .setPositiveButton(android.R.string.ok) { _, _ -> result.confirm() }
+                                    .setOnCancelListener { result.cancel() }
+                                    .show()
+                                true
+                            } catch (_: Throwable) {
+                                result.confirm()
+                                true
+                            }
+                        }
+
+                        override fun onJsConfirm(
+                            view: WebView?,
+                            url: String?,
+                            message: String?,
+                            result: android.webkit.JsResult?
+                        ): Boolean {
+                            if (result == null) return false
+                            return try {
+                                android.app.AlertDialog.Builder(ctx)
+                                    .setTitle("Preview Confirm")
+                                    .setMessage(message.orEmpty())
+                                    .setPositiveButton(android.R.string.ok) { _, _ -> result.confirm() }
+                                    .setNegativeButton(android.R.string.cancel) { _, _ -> result.cancel() }
+                                    .setOnCancelListener { result.cancel() }
+                                    .show()
+                                true
+                            } catch (_: Throwable) {
+                                result.cancel()
+                                true
+                            }
+                        }
+
+                        override fun onJsPrompt(
+                            view: WebView?,
+                            url: String?,
+                            message: String?,
+                            defaultValue: String?,
+                            result: android.webkit.JsPromptResult?
+                        ): Boolean {
+                            if (result == null) return false
+                            return try {
+                                val input = android.widget.EditText(ctx).apply {
+                                    setText(defaultValue.orEmpty())
+                                }
+                                android.app.AlertDialog.Builder(ctx)
+                                    .setTitle("Preview Input")
+                                    .setMessage(message.orEmpty())
+                                    .setView(input)
+                                    .setPositiveButton(android.R.string.ok) { _, _ ->
+                                        result.confirm(input.text?.toString().orEmpty())
+                                    }
+                                    .setNegativeButton(android.R.string.cancel) { _, _ -> result.cancel() }
+                                    .setOnCancelListener { result.cancel() }
+                                    .show()
+                                true
+                            } catch (_: Throwable) {
+                                result.cancel()
+                                true
+                            }
                         }
                     }
                     webViewClient = object : WebViewClient() {
@@ -810,7 +888,7 @@ private fun SandboxedHtmlWebView(
                             error: WebResourceError?
                         ) {
                             if (request?.isForMainFrame == true) {
-                                error?.description?.toString()?.let(emitDedupedError)
+                                error?.description?.toString()?.let { latestEmitError(it) }
                             }
                         }
 
@@ -819,7 +897,7 @@ private fun SandboxedHtmlWebView(
                             detail: android.webkit.RenderProcessGoneDetail?
                         ): Boolean {
                             renderProcessDead = true
-                            emitDedupedError("WebView renderer process exited; isolated safely.")
+                            latestEmitError("WebView renderer process exited; isolated safely.")
                             return true
                         }
                     }
@@ -827,7 +905,7 @@ private fun SandboxedHtmlWebView(
             } catch (t: Throwable) {
                 val msg = t.localizedMessage ?: t::class.java.simpleName
                 webViewInitError = msg
-                emitDedupedError("WebView init error: $msg")
+                latestEmitError("WebView init error: $msg")
                 android.view.View(ctx)
             }
         },
@@ -845,7 +923,7 @@ private fun SandboxedHtmlWebView(
                         null
                     )
                 }.onFailure { err ->
-                    emitDedupedError("WebView load failed: ${err.localizedMessage ?: "unknown"}")
+                    latestEmitError("WebView load failed: ${err.localizedMessage ?: "unknown"}")
                 }
             }
         },

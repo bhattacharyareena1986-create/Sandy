@@ -134,6 +134,23 @@ fun StudioNavigationShell(
     var historyExpanded by rememberSaveable { mutableStateOf(false) }
     var pendingImagePrompt by remember { mutableStateOf<String?>(null) }
     var pendingVideoHandoff by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var imageResetTrigger by rememberSaveable { mutableStateOf(0) }
+    var videoResetTrigger by rememberSaveable { mutableStateOf(0) }
+
+    val appContainer = remember(context) {
+        runCatching { AppContainer.getInstance(context) }.getOrNull()
+    }
+    val hasGatewayCredential = remember(appContainer, authMode, isAuthBusy) {
+        authMode == AuthMode.GOOGLE_FIREBASE ||
+            appContainer?.smartGatewayAdapter?.hasAnyGatewayCredential() == true
+    }
+    val hasByokImageKey = remember(appContainer, activeMode) {
+        appContainer?.credentialStore?.let { store ->
+            store.hasPaidGeminiBillingKey() ||
+                (!store.getCloudflareAccountId().isNullOrBlank() && !store.getCloudflareAiToken().isNullOrBlank()) ||
+                !store.getPollinationsApiKey().isNullOrBlank()
+        } == true
+    }
 
     val carbonFusionRepo = remember(context) {
         runCatching { AppContainer.getInstance(context).carbonFusionRepository }.getOrNull()
@@ -487,8 +504,10 @@ fun StudioNavigationShell(
 
                         TextButton(
                             onClick = {
-                                if (activeMode == StudioMode.PLAYGROUND || activeMode == StudioMode.APP_GENERATION) {
-                                    chatViewModel.startNewConversation()
+                                when (activeMode) {
+                                    StudioMode.PLAYGROUND, StudioMode.APP_GENERATION -> chatViewModel.startNewConversation()
+                                    StudioMode.IMAGES -> imageResetTrigger += 1
+                                    StudioMode.VIDEO -> videoResetTrigger += 1
                                 }
                             },
                             modifier = Modifier.minimumInteractiveComponentSize().testTag("studio_new_button")
@@ -549,6 +568,14 @@ fun StudioNavigationShell(
                             mediaJobDao = mediaJobDao,
                             initialPrompt = pendingImagePrompt,
                             onConsumeInitialPrompt = { pendingImagePrompt = null },
+                            resetTrigger = imageResetTrigger,
+                            isSignedInWithGoogle = (authMode == AuthMode.GOOGLE_FIREBASE),
+                            hasGatewayCredential = hasGatewayCredential,
+                            hasByokImageKey = hasByokImageKey,
+                            isFirebaseReady = isFirebaseReady,
+                            isAuthBusy = isAuthBusy,
+                            onSignInWithGoogle = onSignInWithGoogle,
+                            onOpenSettings = onOpenSettings,
                             onAnimateInVideoStudio = { handoffPrompt, imagePath ->
                                 pendingVideoHandoff = handoffPrompt to imagePath
                                 activeMode = StudioMode.VIDEO
@@ -560,7 +587,14 @@ fun StudioNavigationShell(
                             hasByokVideoKey = hasByokVideoKey,
                             initialHandoffPrompt = pendingVideoHandoff?.first,
                             initialHandoffImagePath = pendingVideoHandoff?.second,
-                            onConsumeHandoff = { pendingVideoHandoff = null }
+                            onConsumeHandoff = { pendingVideoHandoff = null },
+                            resetTrigger = videoResetTrigger,
+                            isSignedInWithGoogle = (authMode == AuthMode.GOOGLE_FIREBASE),
+                            hasGatewayCredential = hasGatewayCredential,
+                            isFirebaseReady = isFirebaseReady,
+                            isAuthBusy = isAuthBusy,
+                            onSignInWithGoogle = onSignInWithGoogle,
+                            onOpenSettings = onOpenSettings
                         )
                         StudioMode.APP_GENERATION -> ChatScreen(
                             viewModel = chatViewModel,

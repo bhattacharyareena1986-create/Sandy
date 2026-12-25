@@ -42,10 +42,17 @@ jobs:
         with:
           gradle-version: '9.3.1'
 
-      - name: Create temporary debug keystore
+      - name: Restore or generate debug keystore
+        id: keystore
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
-          if [ ! -f "./debug.keystore" ]; then
-            echo "Generating temporary debug keystore..."
+          if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
+            echo "Decoding deterministic debug keystore from DEBUG_KEYSTORE_BASE64 secret..."
+            echo "$DEBUG_KEYSTORE_BASE64" | base64 --decode > ./debug.keystore
+            echo "keystore_source=configured DEBUG_KEYSTORE_BASE64 secret" >> "$GITHUB_OUTPUT"
+          elif [ ! -f "./debug.keystore" ]; then
+            echo "::warning::DEBUG_KEYSTORE_BASE64 secret is not set — generating a temporary debug keystore. Google Sign-In requires DEBUG_KEYSTORE_BASE64 matching your Firebase Console SHA-1 fingerprint!"
             keytool -genkey -v \
               -keystore ./debug.keystore \
               -storepass android \
@@ -55,25 +62,72 @@ jobs:
               -keysize 2048 \
               -validity 10000 \
               -dname "CN=Android Debug,O=Android,C=US"
+            TEMP_SHA1=$(keytool -list -v -keystore ./debug.keystore -storepass android -alias androiddebugkey | grep -m1 "SHA1:" | sed 's/^[[:space:]]*//')
+            echo "::warning::Temporary debug keystore $TEMP_SHA1 — add this SHA-1 or configure DEBUG_KEYSTORE_BASE64 in GitHub Secrets for Google Sign-In."
+            {
+              echo "### Keystore Warning"
+              echo "Temporary debug keystore generated ($TEMP_SHA1). Google Sign-In requires \`DEBUG_KEYSTORE_BASE64\` matching Firebase Console."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "keystore_source=temporary generated debug keystore" >> "$GITHUB_OUTPUT"
           else
-            echo "debug.keystore already exists."
+            echo "Using existing ./debug.keystore."
+            echo "keystore_source=existing repository debug.keystore" >> "$GITHUB_OUTPUT"
           fi
-          if [ -f "./debug.keystore" ]; then
-            echo "Successfully verified ./debug.keystore"
-          else
-            echo "Error: Failed to create ./debug.keystore"
+          if [ ! -s "./debug.keystore" ]; then
+            echo "Error: Failed to prepare ./debug.keystore"
             exit 1
           fi
+          echo "Debug keystore certificate fingerprints:"
+          keytool -list -v -keystore ./debug.keystore -storepass android -alias androiddebugkey | grep -E "SHA1:|SHA256:"
 
       - name: Restore google-services.json if provided
+        id: google-services
         env:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
         run: |
           if [ -n "$GOOGLE_SERVICES_JSON" ]; then
-            echo "Writing google-services.json from GitHub Secrets..."
+            echo "Writing google-services.json from GOOGLE_SERVICES_JSON secret..."
             echo "$GOOGLE_SERVICES_JSON" > app/google-services.json
+          elif [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
+            echo "Decoding google-services.json from GOOGLE_SERVICES_JSON_BASE64 secret..."
+            echo "$GOOGLE_SERVICES_JSON_BASE64" | base64 --decode > app/google-services.json
+          fi
+          if [ -s "app/google-services.json" ]; then
+            python3 -m json.tool app/google-services.json > /dev/null
+            python3 -c '
+          import json, sys
+          data = json.load(open("app/google-services.json", encoding="utf-8"))
+          pkgs = [
+              c.get("client_info", {}).get("android_client_info", {}).get("package_name")
+              for c in (data.get("client") or [])
+          ]
+          if "com.sandyos.supermixed.app" not in pkgs:
+              print(f"Error: google-services.json does not contain package_name com.sandyos.supermixed.app (found {pkgs})", file=sys.stderr)
+              sys.exit(1)
+          print("Validated app/google-services.json for com.sandyos.supermixed.app")
+          '
+            echo "missing_google_services=false" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event_name }}" = "release" ] || [ "${{ env.REQUIRE_FIREBASE_CONFIG }}" = "true" ]; then
+            echo "::error::Missing GOOGLE_SERVICES_JSON / GOOGLE_SERVICES_JSON_BASE64 secret required for signed/release builds!"
+            exit 1
           else
-            echo "GOOGLE_SERVICES_JSON secret not configured. Building without google-services.json."
+            echo "::warning::GOOGLE_SERVICES_JSON / GOOGLE_SERVICES_JSON_BASE64 secret is missing — Firebase Auth & Google Sign-In will be disabled in this APK!"
+            {
+              echo "### Firebase Config Warning"
+              echo "\`GOOGLE_SERVICES_JSON\` / \`GOOGLE_SERVICES_JSON_BASE64\` secret is missing — Firebase Auth & Google Sign-In will be disabled in this APK!"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "missing_google_services=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run Sandy OS Forensic Guard
+        env:
+          MISSING_GS: ${{ steps.google-services.outputs.missing_google_services }}
+        run: |
+          if [ "$MISSING_GS" = "true" ]; then
+            python3 scripts/sandy_forensic_guard.py . --allow-missing-google-services
+          else
+            python3 scripts/sandy_forensic_guard.py .
           fi
 
       - name: Build debug APK
@@ -140,7 +194,7 @@ jobs:
           - Run Attempt: ${{ github.run_attempt }}
           - Commit SHA: ${{ github.sha }}
           - Purpose: Testing / Non-production
-          - Signed with temporary debug keystore." \
+          - Signed with ${{ steps.keystore.outputs.keystore_source }}." \
             "$ASSET_PATH#app-debug.apk"
 
       - name: Report APK download result

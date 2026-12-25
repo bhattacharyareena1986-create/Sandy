@@ -154,21 +154,20 @@ class PreviewAuthAndProvidersTest {
     }
 
     @Test
-    fun `multi provider registry removes deprecated groq llamas wires nvidia nim and verifies endpoints`() = runBlocking {
+    fun `multi provider registry wires verified groq and nvidia nim slugs and verifies endpoints`() = runBlocking {
         val registry = ModelRegistry()
         val groqModels = registry.getModelsByProvider(HostingProvider.GROQ)
-        assertFalse(groqModels.any { it.officialModelId == "llama-3.3-70b-versatile" })
-        assertFalse(groqModels.any { it.officialModelId == "llama-3.1-8b-instant" })
+        assertTrue(groqModels.any { it.officialModelId == "llama-3.3-70b-versatile" })
+        assertTrue(groqModels.any { it.officialModelId == "llama-3.1-8b-instant" })
         assertTrue(groqModels.any { it.officialModelId == "openai/gpt-oss-120b" })
         assertTrue(groqModels.any { it.officialModelId == "openai/gpt-oss-20b" })
-        assertTrue(groqModels.any { it.officialModelId == "qwen/qwen3.8-27b" })
 
         assertEquals("https://integrate.api.nvidia.com/v1/", HostingProvider.NVIDIA_NIM.defaultBaseUrl)
         val nimModels = registry.getModelsByProvider(HostingProvider.NVIDIA_NIM)
-        assertTrue(nimModels.any { it.officialModelId == "moonshotai/kimi-k3.1-pro" })
-        assertTrue(nimModels.any { it.officialModelId == "qwen/qwen4-35b-a3b" })
-        val kimiModel = registry.getModelById("nvidia_nim_kimi_k3_1_pro")
-        assertNotNull(kimiModel)
+        assertTrue(nimModels.any { it.officialModelId == "meta/llama-3.3-70b-instruct" })
+        assertTrue(nimModels.any { it.officialModelId == "nvidia/llama-3.1-nemotron-70b-instruct" })
+        val nemotronModel = registry.getModelById("nvidia_nim_llama_3_1_nemotron_70b")
+        assertNotNull(nemotronModel)
 
         val nimAdapter = OpenAiCompatibleAdapter(
             hostingProvider = HostingProvider.NVIDIA_NIM,
@@ -178,19 +177,19 @@ class PreviewAuthAndProvidersTest {
         server.enqueue(
             MockResponse()
                 .setResponseCode(200)
-                .setBody("""{"id":"chatcmpl-nim","model":"moonshotai/kimi-k3.1-pro","choices":[{"message":{"content":"NIM OK"}}],"usage":{"prompt_tokens":12,"completion_tokens":3}}""")
+                .setBody("""{"id":"chatcmpl-nim","model":"nvidia/llama-3.1-nemotron-70b-instruct","choices":[{"message":{"content":"NIM OK"}}],"usage":{"prompt_tokens":12,"completion_tokens":3}}""")
         )
-        val result = nimAdapter.generateChat(ProviderRequest(model = kimiModel!!, prompt = "Ping"))
+        val result = nimAdapter.generateChat(ProviderRequest(model = nemotronModel!!, prompt = "Ping"))
         assertEquals("NIM OK", result.text)
         val req = server.takeRequest()
         assertEquals("/chat/completions", req.path)
         assertEquals("Bearer nvapi-test-token-12345", req.getHeader("Authorization"))
-        assertEquals("moonshotai/kimi-k3.1-pro", JSONObject(req.body.readUtf8()).getString("model"))
+        assertEquals("nvidia/llama-3.1-nemotron-70b-instruct", JSONObject(req.body.readUtf8()).getString("model"))
 
         // Verify 401 surfaces explicit ProviderException cleanly instead of hanging
         server.enqueue(MockResponse().setResponseCode(401).setBody("""{"error":{"message":"Invalid NVIDIA key"}}"""))
         val err = runCatching {
-            nimAdapter.generateChat(ProviderRequest(model = kimiModel, prompt = "Ping"))
+            nimAdapter.generateChat(ProviderRequest(model = nemotronModel, prompt = "Ping"))
         }.exceptionOrNull() as? ProviderException
         assertNotNull(err)
         assertEquals(401, err?.httpCode)
