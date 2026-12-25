@@ -5,6 +5,12 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      upload_actions_artifact:
+        description: 'Optionally upload debug APK as a 1-day Actions artifact (uses Private-repo artifact quota)'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -15,10 +21,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Temurin Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: 'temurin'
           java-version: '17'
@@ -38,9 +44,10 @@ jobs:
           fi
 
       - name: Set up Gradle 9.3.1
-        uses: gradle/actions/setup-gradle@v3
+        uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: '9.3.1'
+          cache-disabled: true
 
       - name: Restore or generate debug keystore
         id: keystore
@@ -53,7 +60,7 @@ jobs:
               echo "::error::Failed to decode DEBUG_KEYSTORE_BASE64 secret into ./debug.keystore."
               exit 1
             fi
-            echo "keystore_source=configured DEBUG_KEYSTORE_BASE64 secret" >> "$GITHUB_OUTPUT"
+            echo "keystore_source=fixed DEBUG_KEYSTORE_BASE64 keystore" >> "$GITHUB_OUTPUT"
           elif [ ! -f "./debug.keystore" ]; then
             echo "::warning::DEBUG_KEYSTORE_BASE64 secret is not set — generating a temporary debug keystore. Google Sign-In requires DEBUG_KEYSTORE_BASE64 matching your Firebase Console SHA-1 fingerprint!"
             keytool -genkey -v \
@@ -71,7 +78,7 @@ jobs:
               echo "### Keystore Warning"
               echo "Temporary debug keystore generated ($TEMP_SHA1). Google Sign-In requires \`DEBUG_KEYSTORE_BASE64\` matching Firebase Console."
             } >> "$GITHUB_STEP_SUMMARY"
-            echo "keystore_source=temporary generated debug keystore" >> "$GITHUB_OUTPUT"
+            echo "keystore_source=temporary debug keystore" >> "$GITHUB_OUTPUT"
           else
             echo "Using existing ./debug.keystore."
             echo "keystore_source=existing repository debug.keystore" >> "$GITHUB_OUTPUT"
@@ -93,49 +100,65 @@ jobs:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
           GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
         run: |
-          if [ -n "$GOOGLE_SERVICES_JSON" ]; then
-            echo "Writing google-services.json from GOOGLE_SERVICES_JSON secret..."
-            printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
-          elif [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
+          GS_SOURCE=""
+          if [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
             echo "Decoding google-services.json from GOOGLE_SERVICES_JSON_BASE64 secret..."
             if ! printf '%s' "$GOOGLE_SERVICES_JSON_BASE64" | tr -d '\r\n ' | base64 --decode > app/google-services.json; then
-              echo "::warning::GOOGLE_SERVICES_JSON_BASE64 could not be decoded — removing invalid app/google-services.json."
-              rm -f app/google-services.json
+              echo "::error::Failed to decode GOOGLE_SERVICES_JSON_BASE64 secret into app/google-services.json."
+              exit 1
             fi
+            GS_SOURCE="GOOGLE_SERVICES_JSON_BASE64 secret"
+          elif [ -n "$GOOGLE_SERVICES_JSON" ]; then
+            echo "Writing google-services.json from GOOGLE_SERVICES_JSON secret..."
+            printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
+            GS_SOURCE="GOOGLE_SERVICES_JSON secret"
+          elif [ -f "app/google-services.json" ]; then
+            echo "Using committed app/google-services.json from repository."
+            GS_SOURCE="committed app/google-services.json"
           fi
+
+          GS_VALID=false
           if [ -s "app/google-services.json" ]; then
-            if ! python3 -c "import json,sys; json.load(open('app/google-services.json', encoding='utf-8'))"; then
-              echo "::warning::app/google-services.json is invalid JSON — removing broken file so debug APK build can continue without Firebase."
-              rm -f app/google-services.json
-            elif ! python3 -c '
+            if python3 -c '
           import json, sys
           data = json.load(open("app/google-services.json", encoding="utf-8"))
-          pkgs = [
-              c.get("client_info", {}).get("android_client_info", {}).get("package_name")
-              for c in (data.get("client") or [])
-          ]
-          if "com.sandyos.supermixed.app" not in pkgs:
-              print(f"Warning: google-services.json does not contain package_name com.sandyos.supermixed.app (found {pkgs})", file=sys.stderr)
+          clients = data.get("client") or []
+          matched = None
+          for c in clients:
+              pkg = (c.get("client_info") or {}).get("android_client_info", {}).get("package_name")
+              if pkg == "com.sandyos.supermixed.app":
+                  matched = c
+                  break
+          if matched is None:
+              pkgs = [(c.get("client_info") or {}).get("android_client_info", {}).get("package_name") for c in clients]
+              print(f"Validation failed: package_name com.sandyos.supermixed.app not found (found {pkgs})", file=sys.stderr)
               sys.exit(1)
-          print("Validated app/google-services.json for com.sandyos.supermixed.app")
+          oauths = list(matched.get("oauth_client") or [])
+          other_oauths = list(((matched.get("services") or {}).get("appinvite_service") or {}).get("other_platform_oauth_client") or [])
+          has_web_client = any(o.get("client_type") == 3 and str(o.get("client_id") or "").strip() for o in (oauths + other_oauths))
+          if not has_web_client:
+              print("Validation failed: missing client_type==3 Web OAuth client in app/google-services.json", file=sys.stderr)
+              sys.exit(1)
           '; then
-              echo "::warning::app/google-services.json does not match com.sandyos.supermixed.app — removing mismatched file."
+              GS_VALID=true
+            else
               rm -f app/google-services.json
             fi
           elif [ -f "app/google-services.json" ]; then
-            echo "::warning::app/google-services.json is empty — removing empty file."
             rm -f app/google-services.json
           fi
-          if [ -s "app/google-services.json" ]; then
+
+          if [ "$GS_VALID" = "true" ]; then
+            echo "Verified app/google-services.json is valid (source: $GS_SOURCE)"
             echo "missing_google_services=false" >> "$GITHUB_OUTPUT"
           elif [ "${{ github.event_name }}" = "release" ] || [ "${{ env.REQUIRE_FIREBASE_CONFIG }}" = "true" ]; then
-            echo "::error::Missing or invalid GOOGLE_SERVICES_JSON / GOOGLE_SERVICES_JSON_BASE64 secret required for signed/release builds!"
+            echo "::error::Missing or invalid GOOGLE_SERVICES_JSON_BASE64 / GOOGLE_SERVICES_JSON secret and no valid committed app/google-services.json found!"
             exit 1
           else
-            echo "::warning::GOOGLE_SERVICES_JSON / GOOGLE_SERVICES_JSON_BASE64 secret is missing or invalid — Firebase Auth & Google Sign-In will be disabled in this APK!"
+            echo "::warning::No valid app/google-services.json found (both secrets and committed file are missing or invalid) — Firebase Auth & Google Sign-In will be disabled in this APK."
             {
               echo "### Firebase Config Warning"
-              echo "\`GOOGLE_SERVICES_JSON\` / \`GOOGLE_SERVICES_JSON_BASE64\` secret is missing or invalid — Firebase Auth & Google Sign-In will be disabled in this APK!"
+              echo "No valid \`app/google-services.json\` was found from secrets or the repository — Firebase Auth & Google Sign-In will be disabled in this APK."
             } >> "$GITHUB_STEP_SUMMARY"
             echo "missing_google_services=true" >> "$GITHUB_OUTPUT"
           fi
@@ -168,13 +191,6 @@ jobs:
           fi
           echo "Verified APK exists and is non-empty: $APK_PATH"
 
-      - name: Upload debug APK artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: app-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
-
       - name: Prepare APK release asset
         id: prepare-asset
         run: |
@@ -185,12 +201,12 @@ jobs:
             echo "Error: Prepared release asset is missing or empty."
             exit 1
           fi
-          echo "asset_path=$ASSET_PATH" >> $GITHUB_OUTPUT
+          echo "asset_path=$ASSET_PATH" >> "$GITHUB_OUTPUT"
           echo "Prepared release asset at $ASSET_PATH"
 
       - name: Publish APK to GitHub Releases
         id: publish-release
-        continue-on-error: true
+        continue-on-error: false
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -202,14 +218,14 @@ jobs:
           fi
           TAG_NAME="debug-apk-build-${{ github.run_number }}-${{ github.run_attempt }}"
           RELEASE_TITLE="Debug APK Build #${{ github.run_number }}"
-          
+
           echo "Creating GitHub Release $TAG_NAME..."
           gh release create "$TAG_NAME" \
             --title "$RELEASE_TITLE" \
             --target "${{ github.sha }}" \
             --latest \
             --notes "Automatically generated debug APK built by GitHub Actions.
-          
+
           - Run Number: ${{ github.run_number }}
           - Run Attempt: ${{ github.run_attempt }}
           - Commit SHA: ${{ github.sha }}
@@ -217,32 +233,33 @@ jobs:
           - Signed with ${{ steps.keystore.outputs.keystore_source }}." \
             "$ASSET_PATH#app-debug.apk"
 
+      - name: Upload debug APK artifact (opt-in)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.upload_actions_artifact }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: app-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 1
+          if-no-files-found: warn
+
       - name: Report APK download result
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          TAG_NAME="debug-apk-build-${{ github.run_number }}-${{ github.run_attempt }}"
+          RELEASE_URL="https://github.com/${{ github.repository }}/releases/tag/$TAG_NAME"
+          DIRECT_URL="https://github.com/${{ github.repository }}/releases/latest/download/app-debug.apk"
+
           echo "=== APK BUILD & RELEASE REPORT ==="
-          if [ "${{ steps.publish-release.outcome }}" == "success" ]; then
-            TAG_NAME="debug-apk-build-${{ github.run_number }}-${{ github.run_attempt }}"
-            echo "GitHub Release successfully published!"
-            gh release view "$TAG_NAME" --json tagName,name,url || true
-            RELEASE_URL="https://github.com/${{ github.repository }}/releases/tag/$TAG_NAME"
-            DIRECT_URL="https://github.com/${{ github.repository }}/releases/latest/download/app-debug.apk"
-            
-            echo "Release Page: $RELEASE_URL"
-            echo "Direct APK Download: $DIRECT_URL"
-            
-            {
-              echo "### DIRECT APK DOWNLOAD"
-              echo "$DIRECT_URL"
-              echo ""
-              echo "The normal Actions artifact `app-debug-apk` also remains available as a backup."
-            } >> $GITHUB_STEP_SUMMARY
-          else
-            echo "Warning: GitHub Release publishing failed or was skipped, but the APK build succeeded."
-            echo "The normal Actions artifact `app-debug-apk` remains available."
-            {
-              echo "### APK BUILD SUCCESSFUL (Release Publish Failed)"
-              echo "The Actions artifact `app-debug-apk` is available in the workflow summary."
-            } >> $GITHUB_STEP_SUMMARY
-          fi
+          echo "GitHub Release successfully published!"
+          gh release view "$TAG_NAME" --json tagName,name,url || true
+          echo "Release Page: $RELEASE_URL"
+          echo "Direct APK Download: $DIRECT_URL"
+
+          {
+            echo "### APK Build & Release Summary"
+            echo "- [Direct APK Download (app-debug.apk)]($DIRECT_URL)"
+            echo "- [Release Page ($TAG_NAME)]($RELEASE_URL)"
+            echo "- Signing Source: \`${{ steps.keystore.outputs.keystore_source }}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
