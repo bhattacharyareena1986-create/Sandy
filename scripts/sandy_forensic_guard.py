@@ -173,6 +173,9 @@ def main() -> int:
         ("Google API key literal", re.compile(r"AIza[0-9A-Za-z_-]{35}")),
         ("OpenAI sk literal", re.compile(r"\bsk-[A-Za-z0-9]{20,}\b")),
         ("Groq gsk literal", re.compile(r"\bgsk_[A-Za-z0-9]{20,}\b")),
+        ("GitHub token literal", re.compile(r"\bghp_[A-Za-z0-9]{20,}\b")),
+        ("NVIDIA nvapi literal", re.compile(r"\bnvapi-[A-Za-z0-9_-]{20,}\b")),
+        ("Cerebras csk literal", re.compile(r"\bcsk-[A-Za-z0-9]{20,}\b")),
     ]
     bad_css = re.compile(r"\b(oklch|oklab|color-mix)\s*\(|backdrop-blur")
     stub_pattern = re.compile(r"\bTODO\(|NotImplementedError")
@@ -292,6 +295,41 @@ def main() -> int:
         and "GOOGLE_SERVICES_JSON_BASE64" in build_apk_yml
         and "keystore_source" in build_apk_yml,
         "build-apk.yml tracks DEBUG_KEYSTORE_BASE64, GOOGLE_SERVICES_JSON_BASE64, and dynamic keystore_source"
+    )
+
+    # 11. Pillar 4 Extended Checks: Credential Manager, ProGuard, Secret Logging & Workflow Hardening
+    auth_coord = read_text("app/src/main/java/com/example/security/GoogleAuthCoordinator.kt")
+    auth_preflight = read_text("app/src/main/java/com/example/security/FirebaseAuthPreflight.kt")
+    check(
+        "GetSignInWithGoogleOption" in auth_coord
+        and "GetGoogleIdOption" in auth_coord
+        and "NoCredentialException" in auth_coord
+        and "clearCredentialState" in auth_coord
+        and "default_web_client_id" in auth_preflight,
+        "Credential Manager enforces fallback chain, clearCredentialState, and default_web_client_id resolution"
+    )
+    check(
+        "-if class androidx.credentials.CredentialManager" in pg
+        and "-keep class androidx.credentials.playservices.**" in pg
+        and "-keepnames class androidx.credentials.exceptions.**" in pg
+        and "-keepnames class com.google.android.libraries.identity.googleid.**" in pg,
+        "proguard-rules.pro preserves Credential Manager reflection, exceptions, and googleid"
+    )
+    check(
+        "actions/checkout@v7" in build_apk_yml
+        and "actions/setup-java@v6" in build_apk_yml
+        and "gradle/actions/setup-gradle@v6" in build_apk_yml
+        and "cache-disabled: true" in build_apk_yml
+        and "add-job-summary: 'never'" in build_apk_yml
+        and "set -euo pipefail" in build_apk_yml
+        and "project_info" in build_apk_yml
+        and "apk_sha256" in build_apk_yml,
+        "build-apk.yml enforces Node 24 actions, cache-disabled, set -euo pipefail, project_id check, and APK SHA-256 summary"
+    )
+    check(
+        re.search(r"actions/upload-artifact@v[1-6]\b", build_apk_yml) is None
+        and "default: false" in build_apk_yml,
+        "build-apk.yml keeps upload-artifact strictly opt-in (default: false) and off legacy majors"
     )
 
     print(f"Sandy OS Forensic Guard: {len(passes)} passed, {len(failures)} failed")

@@ -147,16 +147,18 @@ class SecureCredentialStore(
 
     fun getApiKey(provider: HostingProvider): String? {
         val stored = prefs.getString(keyPref(provider), null)
-        val decrypted = stored?.let { cipher.decrypt(it) }?.takeIf { it.isNotBlank() }
+        val decrypted = stored?.let { cipher.decrypt(it) }?.trim()?.takeIf { it.isNotEmpty() }
         if (decrypted != null) return decrypted
         if (provider == HostingProvider.FIREBASE_AI_LOGIC || provider == HostingProvider.GEMINI_PLATFORM_DIRECT) {
             val paid = prefs.getString(PAID_GEMINI_KEY, null)
                 ?.let { cipher.decrypt(it) }
-                ?.takeIf { it.isNotBlank() }
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
             if (paid != null) return paid
             val direct = prefs.getString(keyPref(HostingProvider.GEMINI_PLATFORM_DIRECT), null)
                 ?.let { cipher.decrypt(it) }
-                ?.takeIf { it.isNotBlank() }
+                ?.trim()
+                ?.takeIf { it.isNotEmpty() }
             if (direct != null) return direct
             val fb = prefs.getString(keyPref(HostingProvider.FIREBASE_AI_LOGIC), null)
                 ?.let { cipher.decrypt(it) }

@@ -152,13 +152,18 @@ export class JwksCache {
 
   private async refresh(fetchImpl: typeof fetch, nowMs: number): Promise<boolean> {
     let response: Response;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort("JWKS fetch timeout"), 8_000);
     try {
       response = await fetchImpl(GOOGLE_SECURETOKEN_JWKS_URL, {
         method: "GET",
-        headers: { Accept: "application/json" }
+        headers: { Accept: "application/json" },
+        signal: controller.signal
       });
     } catch {
       return false;
+    } finally {
+      clearTimeout(timer);
     }
     if (!response.ok) return false;
 

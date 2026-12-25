@@ -453,6 +453,7 @@ open class SmartGatewayAdapter(
                 )
             }
         } catch (err: Exception) {
+            if (err is kotlinx.coroutines.CancellationException) throw err
             GatewayHealthResult(
                 ok = false,
                 message = err.localizedMessage ?: "Network error reaching Smart Gateway.",
@@ -1032,6 +1033,7 @@ open class SmartGatewayAdapter(
             } catch (err: ProviderException) {
                 throw err
             } catch (err: Exception) {
+                if (err is kotlinx.coroutines.CancellationException) throw err
                 throw wrapNetworkException(err)
             }
         }

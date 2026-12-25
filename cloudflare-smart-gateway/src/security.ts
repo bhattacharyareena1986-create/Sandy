@@ -92,8 +92,10 @@ export function clampMaxTokens(raw: unknown): number {
 export function redactSecrets(message: string, secrets: string[]): string {
   let out = message || "Upstream request failed.";
   out = out.replace(/Bearer\s+[A-Za-z0-9._\-]+/gi, "Bearer [REDACTED]");
+  out = out.replace(/Basic\s+[A-Za-z0-9+/=]{6,}/gi, "Basic [REDACTED]");
   out = out.replace(/x-goog-api-key['":\s=]+[A-Za-z0-9._\-]+/gi, "x-goog-api-key: [REDACTED]");
-  out = out.replace(/\b(gsk_|sk-or-|sk-|nvapi-|csk-|AIza)[A-Za-z0-9._\-]{6,}\b/g, "[REDACTED_KEY]");
+  out = out.replace(/([?&](?:key|api_key|apiKey)=)[^&\s"'<>]+/gi, "$1[REDACTED]");
+  out = out.replace(/\b(gsk_|sk-or-|sk-|nvapi-|csk-|AIza|ghp_)[A-Za-z0-9._\-]{6,}\b/g, "[REDACTED_KEY]");
   for (const rawSecret of secrets) {
     const secret = rawSecret.trim();
     if (secret.length >= 6 && out.includes(secret)) {

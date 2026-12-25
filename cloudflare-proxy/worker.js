@@ -23,8 +23,27 @@ function corsHeaders() {
   return {
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Authorization, Content-Type"
+    "Access-Control-Allow-Headers": "Authorization, Content-Type",
+    "Access-Control-Expose-Headers": "X-Gateway-Provider"
   };
+}
+
+function redactSecrets(message, env) {
+  let out = String(message || "Upstream request failed.");
+  out = out.replace(/Bearer\s+[A-Za-z0-9._\-]+/gi, "Bearer [REDACTED]");
+  out = out.replace(/Basic\s+[A-Za-z0-9+/=]{6,}/gi, "Basic [REDACTED]");
+  out = out.replace(/([?&](?:key|api_key|apiKey)=)[^&\s"'<>]+/gi, "$1[REDACTED]");
+  out = out.replace(/\b(gsk_|sk-or-|sk-|nvapi-|csk-|AIza|ghp_)[A-Za-z0-9._\-]{6,}\b/g, "[REDACTED_KEY]");
+  const secrets = env
+    ? [env.APP_CLIENT_TOKEN, env.GATEWAY_CLIENT_TOKEN, env.GROQ_API_KEY, env.CEREBRAS_API_KEY, env.OPENROUTER_API_KEY]
+    : [];
+  for (const raw of secrets) {
+    const s = typeof raw === "string" ? raw.trim() : "";
+    if (s.length >= 6 && out.includes(s)) {
+      out = out.split(s).join("[REDACTED]");
+    }
+  }
+  return out.slice(0, 500);
 }
 
 function jsonResponse(payload, status = 200) {
@@ -194,10 +213,10 @@ async function handleImageGeneration(request, env) {
         });
       }
     } catch (err) {
-      lastErr = err && err.message ? err.message : String(err);
+      lastErr = redactSecrets(err && err.message ? err.message : String(err), env);
     }
   }
-  return jsonResponse({ error: { message: lastErr } }, 502);
+  return jsonResponse({ error: { message: redactSecrets(lastErr, env) } }, 502);
 }
 
 async function handleSpeechSynthesis(request, env) {
@@ -240,7 +259,7 @@ async function handleSpeechSynthesis(request, env) {
       format: "mp3"
     });
   } catch (err) {
-    const msg = err && err.message ? err.message : String(err);
+    const msg = redactSecrets(err && err.message ? err.message : String(err), env);
     return jsonResponse({ error: { message: msg } }, 502);
   }
 }
@@ -261,6 +280,21 @@ async function handleChatCompletions(request, env) {
     return jsonResponse({ error: { message: "messages array is required." } }, 400);
   }
 
+  const requestedModel = typeof body.model === "string" ? body.model.trim() : "";
+  if (requestedModel.includes("/") && requestedModel !== "openrouter/free" && !requestedModel.endsWith(":free")) {
+    return jsonResponse(
+      { error: { message: `Rejected non-free model '${requestedModel}'. Slug must end with ':free'.` } },
+      403
+    );
+  }
+  const safeMaxTokens = Number.isFinite(Number(body.max_tokens)) && Number(body.max_tokens) > 0
+    ? Math.min(Math.floor(Number(body.max_tokens)), 32768)
+    : undefined;
+  const { timeout_ms: _t, fast_chat: _f, ...forwardBody } = body;
+  if (safeMaxTokens !== undefined) {
+    forwardBody.max_tokens = safeMaxTokens;
+  }
+
   // Optional upstream OpenAI-compatible router chain (Groq -> Cerebras -> OpenRouter -> Workers AI Llama)
   const upstreams = [
     env.GROQ_API_KEY
@@ -268,7 +302,9 @@ async function handleChatCompletions(request, env) {
           name: "groq",
           url: "https://api.groq.com/openai/v1/chat/completions",
           key: env.GROQ_API_KEY,
-          model: body.model && body.model !== "auto" ? body.model : "llama-3.3-70b-versatile"
+          model: requestedModel && requestedModel !== "auto" && !requestedModel.endsWith(":free")
+            ? requestedModel
+            : "llama-3.3-70b-versatile"
         }
       : null,
     env.CEREBRAS_API_KEY
@@ -284,12 +320,14 @@ async function handleChatCompletions(request, env) {
           name: "openrouter",
           url: "https://openrouter.ai/api/v1/chat/completions",
           key: env.OPENROUTER_API_KEY,
-          model: "meta-llama/llama-3.3-70b-instruct:free"
+          model: requestedModel.endsWith(":free") || requestedModel === "openrouter/free"
+            ? requestedModel
+            : "meta-llama/llama-3.3-70b-instruct:free"
         }
       : null
   ].filter(Boolean);
 
-  const isFastRequest = Boolean(body.fast_chat) || (!body.max_tokens || Number(body.max_tokens) <= 2048);
+  const isFastRequest = Boolean(body.fast_chat) || (!safeMaxTokens || safeMaxTokens <= 2048);
   const upstreamTimeoutMs = Number(body.timeout_ms) > 0
     ? Math.min(Math.max(Number(body.timeout_ms), 5000), 45000)
     : (isFastRequest ? 12000 : 30000);
@@ -304,15 +342,16 @@ async function handleChatCompletions(request, env) {
           "Authorization": `Bearer ${upstream.key}`,
           "Content-Type": "application/json"
         },
-        body: JSON.stringify({ ...body, model: upstream.model }),
+        body: JSON.stringify({ ...forwardBody, model: upstream.model }),
         signal: controller.signal
       });
       clearTimeout(timeoutId);
       if (resp.ok) {
-        const outHeaders = new Headers(resp.headers);
+        const outHeaders = new Headers();
+        const ct = resp.headers.get("Content-Type");
+        if (ct) outHeaders.set("Content-Type", ct);
         Object.entries(corsHeaders()).forEach(([k, v]) => outHeaders.set(k, v));
-        const isSse = Boolean(body.stream) ||
-          (resp.headers.get("Content-Type") || "").toLowerCase().includes("text/event-stream");
+        const isSse = Boolean(body.stream) || (ct || "").toLowerCase().includes("text/event-stream");
         if (isSse) {
           outHeaders.set("Content-Type", "text/event-stream; charset=utf-8");
           outHeaders.set("Cache-Control", "no-cache, no-transform");
@@ -334,7 +373,7 @@ async function handleChatCompletions(request, env) {
     try {
       const cfResp = await env.AI.run("@cf/meta/llama-3.3-70b-instruct-fp8-fast", {
         messages,
-        max_tokens: Math.min(Number(body.max_tokens) || 1024, 4096)
+        max_tokens: Math.min(safeMaxTokens || 1024, 4096)
       });
       const text = typeof cfResp === "string" ? cfResp : (cfResp && cfResp.response ? cfResp.response : "");
       return jsonResponse({
@@ -345,7 +384,7 @@ async function handleChatCompletions(request, env) {
         choices: [{ index: 0, message: { role: "assistant", content: text }, finish_reason: "stop" }]
       });
     } catch (err) {
-      return jsonResponse({ error: { message: err && err.message ? err.message : String(err) } }, 502);
+      return jsonResponse({ error: { message: redactSecrets(err && err.message ? err.message : String(err), env) } }, 502);
     }
   }
 
@@ -354,38 +393,45 @@ async function handleChatCompletions(request, env) {
 
 export default {
   async fetch(request, env) {
-    const url = new URL(request.url);
-    const path = url.pathname.replace(/\/+$/, "") || "/";
-    const method = request.method.toUpperCase();
+    try {
+      const url = new URL(request.url);
+      const path = url.pathname.replace(/\/+$/, "") || "/";
+      const method = request.method.toUpperCase();
 
-    if (method === "OPTIONS") {
-      return new Response(null, { status: 204, headers: corsHeaders() });
+      if (method === "OPTIONS") {
+        return new Response(null, { status: 204, headers: corsHeaders() });
+      }
+
+      if (method === "GET" && path === "/v1/health") {
+        return jsonResponse({
+          status: "ok",
+          service: "super-mixed-cloudflare-proxy",
+          engines: ["SUPER MIXED MULTI MODEL", "LUMINA APEX-X", "CHRONOS APEX-V"],
+          image_fallback_chain: IMAGE_MODEL_CHAIN,
+          tts_model: TTS_MODEL,
+          ai_binding_ready: Boolean(env.AI && typeof env.AI.run === "function"),
+          free_tier_only: true
+        });
+      }
+
+      if (method === "POST" && path === "/v1/images/generations") {
+        return await handleImageGeneration(request, env);
+      }
+
+      if (method === "POST" && path === "/v1/audio/speech") {
+        return await handleSpeechSynthesis(request, env);
+      }
+
+      if (method === "POST" && path === "/v1/chat/completions") {
+        return await handleChatCompletions(request, env);
+      }
+
+      return jsonResponse({ error: { message: `Route not found: ${method} ${path}` } }, 404);
+    } catch (err) {
+      return jsonResponse(
+        { error: { message: redactSecrets(err && err.message ? err.message : "Internal proxy error.", env) } },
+        500
+      );
     }
-
-    if (method === "GET" && path === "/v1/health") {
-      return jsonResponse({
-        status: "ok",
-        service: "super-mixed-cloudflare-proxy",
-        engines: ["SUPER MIXED MULTI MODEL", "LUMINA APEX-X", "CHRONOS APEX-V"],
-        image_fallback_chain: IMAGE_MODEL_CHAIN,
-        tts_model: TTS_MODEL,
-        ai_binding_ready: Boolean(env.AI && typeof env.AI.run === "function"),
-        free_tier_only: true
-      });
-    }
-
-    if (method === "POST" && path === "/v1/images/generations") {
-      return handleImageGeneration(request, env);
-    }
-
-    if (method === "POST" && path === "/v1/audio/speech") {
-      return handleSpeechSynthesis(request, env);
-    }
-
-    if (method === "POST" && path === "/v1/chat/completions") {
-      return handleChatCompletions(request, env);
-    }
-
-    return jsonResponse({ error: { message: `Route not found: ${method} ${path}` } }, 404);
   }
 };

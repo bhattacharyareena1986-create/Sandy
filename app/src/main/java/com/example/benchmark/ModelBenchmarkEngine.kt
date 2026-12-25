@@ -304,6 +304,7 @@ class ModelBenchmarkEngine(
             )
             BenchmarkTaskResult(taskName, passed, score, res.latencyMs, note)
         } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
             val elapsed = System.currentTimeMillis() - start
             capabilityManager.recordCapabilityOutcome(
                 model.internalId,

@@ -49,7 +49,11 @@
 -keep class com.google.firebase.** { *; }
 -keep class com.google.firebase.auth.** { *; }
 -keep class androidx.credentials.** { *; }
+-if class androidx.credentials.CredentialManager
+-keep class androidx.credentials.playservices.** { *; }
+-keepnames class androidx.credentials.exceptions.** { *; }
 -keep class com.google.android.libraries.identity.googleid.** { *; }
+-keepnames class com.google.android.libraries.identity.googleid.** { *; }
 -keep class com.example.security.** { *; }
 -keep class com.example.providers.SmartGatewayAdapter { *; }
 -keep class com.example.providers.SmartGatewayAdapter$* { *; }
