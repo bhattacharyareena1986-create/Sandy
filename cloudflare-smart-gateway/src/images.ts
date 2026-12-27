@@ -127,6 +127,62 @@ export function detectImageMimeFromBytes(bytes: Uint8Array): string {
   return "image/png";
 }
 
+/**
+ * Lightweight header-only PNG / JPEG / WebP dimension reader (zero full pixel decode).
+ */
+export function readImageDimensionsFromBytes(bytes: Uint8Array): { width: number; height: number } | null {
+  if (bytes.length >= 24 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+    const width = ((bytes[16] << 24) | (bytes[17] << 16) | (bytes[18] << 8) | bytes[19]) >>> 0;
+    const height = ((bytes[20] << 24) | (bytes[21] << 16) | (bytes[22] << 8) | bytes[23]) >>> 0;
+    if (width > 0 && height > 0) return { width, height };
+  }
+  if (bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 9 < bytes.length) {
+      if (bytes[offset] !== 0xff) {
+        offset += 1;
+        continue;
+      }
+      const marker = bytes[offset + 1];
+      if (marker === 0xd9 || marker === 0xda) break;
+      const segLen = (bytes[offset + 2] << 8) | bytes[offset + 3];
+      if (segLen < 2) break;
+      const isSof =
+        marker === 0xc0 || marker === 0xc1 || marker === 0xc2 || marker === 0xc3 ||
+        marker === 0xc5 || marker === 0xc6 || marker === 0xc7 || marker === 0xc9 ||
+        marker === 0xca || marker === 0xcb || marker === 0xcd || marker === 0xce || marker === 0xcf;
+      if (isSof && offset + 8 < bytes.length) {
+        const height = (bytes[offset + 5] << 8) | bytes[offset + 6];
+        const width = (bytes[offset + 7] << 8) | bytes[offset + 8];
+        if (width > 0 && height > 0) return { width, height };
+      }
+      offset += 2 + segLen;
+    }
+  }
+  if (
+    bytes.length >= 30 &&
+    bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+    bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
+  ) {
+    const chunkTag = String.fromCharCode(bytes[12], bytes[13], bytes[14], bytes[15]);
+    if (chunkTag === "VP8X") {
+      const width = 1 + (bytes[24] | (bytes[25] << 8) | (bytes[26] << 16));
+      const height = 1 + (bytes[27] | (bytes[28] << 8) | (bytes[29] << 16));
+      if (width > 0 && height > 0) return { width, height };
+    } else if (chunkTag === "VP8 " && bytes.length >= 30) {
+      const width = (bytes[26] | (bytes[27] << 8)) & 0x3fff;
+      const height = (bytes[28] | (bytes[29] << 8)) & 0x3fff;
+      if (width > 0 && height > 0) return { width, height };
+    } else if (chunkTag === "VP8L" && bytes.length >= 25) {
+      const b0 = bytes[21], b1 = bytes[22], b2 = bytes[23], b3 = bytes[24];
+      const width = 1 + (((b1 & 0x3f) << 8) | b0);
+      const height = 1 + (((b3 & 0x0f) << 10) | (b2 << 2) | ((b1 & 0xc0) >> 6));
+      if (width > 0 && height > 0) return { width, height };
+    }
+  }
+  return null;
+}
+
 function collectReferenceImages(body: ImageGenerationRequestBody): string[] {
   const list: string[] = [];
   if (typeof body.image === "string" && body.image.trim().length > 0) {
@@ -251,12 +307,12 @@ export async function handleImageGeneration(
     );
   }
 
-  const rawSteps =
-    typeof body.steps === "number" && Number.isFinite(body.steps)
-      ? Math.floor(body.steps)
-      : 4;
+  const hasExplicitSteps = typeof body.steps === "number" && Number.isFinite(body.steps);
+  const rawSteps = hasExplicitSteps ? Math.floor(body.steps!) : 4;
   const schnellSteps = Math.max(1, Math.min(rawSteps, 8));
-  const flux2DevSteps = Math.max(1, Math.min(rawSteps <= 8 ? rawSteps * 3 : rawSteps, 28));
+  const flux2DevSteps = hasExplicitSteps
+    ? Math.max(1, Math.min(rawSteps <= 6 ? rawSteps * 4 : rawSteps, 28))
+    : 26;
   const guidance =
     typeof body.guidance === "number" && Number.isFinite(body.guidance)
       ? Math.max(1, Math.min(body.guidance, 15))
@@ -342,6 +398,12 @@ export async function handleImageGeneration(
       const parsed = toBase64AndBytes(result);
       if (parsed) {
         const mimeType = detectImageMimeFromBytes(parsed.bytes);
+        const actualDims = readImageDimensionsFromBytes(parsed.bytes);
+        const reportedWidth = actualDims?.width ?? alignedWidth;
+        const reportedHeight = actualDims?.height ?? alignedHeight;
+        const resolutionMatched = actualDims
+          ? actualDims.width >= alignedWidth - 16 && actualDims.height >= alignedHeight - 16
+          : !model.includes("flux-1-schnell");
         const requestedModel = preferred.startsWith("@cf/") ? preferred : model;
         const fallbackUsed = Boolean(preferred.startsWith("@cf/") && model !== preferred);
         const extraHeaders: Record<string, string> = {
@@ -349,7 +411,12 @@ export async function handleImageGeneration(
           "X-Sandy-Requested-Model": requestedModel,
           "X-Sandy-Image-Fallback-Used": fallbackUsed ? "true" : "false",
           "X-Sandy-Image-Seed": String(seed),
-          "X-Sandy-Image-Mime": mimeType
+          "X-Sandy-Image-Mime": mimeType,
+          "X-Sandy-Image-Width": String(reportedWidth),
+          "X-Sandy-Image-Height": String(reportedHeight),
+          "X-Sandy-Requested-Width": String(alignedWidth),
+          "X-Sandy-Requested-Height": String(alignedHeight),
+          "X-Sandy-Resolution-Matched": resolutionMatched ? "true" : "false"
         };
         if (options.returnRawBytes) {
           const outCopy = new Uint8Array(parsed.bytes.byteLength);
@@ -373,8 +440,13 @@ export async function handleImageGeneration(
             fallback_used: fallbackUsed,
             seed,
             mime_type: mimeType,
+            width: reportedWidth,
+            height: reportedHeight,
+            requested_width: alignedWidth,
+            requested_height: alignedHeight,
+            resolution_matched: resolutionMatched,
             free_tier: true,
-            data: [{ b64_json: parsed.b64 }]
+            data: [{ b64_json: parsed.b64, width: reportedWidth, height: reportedHeight }]
           },
           200,
           extraHeaders
@@ -420,12 +492,12 @@ export async function handleMultiModelImageGeneration(
 
   const nowFn = options.nowFn ?? Date.now;
   const startMs = nowFn();
-  const rawSteps =
-    typeof body.steps === "number" && Number.isFinite(body.steps)
-      ? Math.floor(body.steps)
-      : 4;
+  const hasExplicitSteps = typeof body.steps === "number" && Number.isFinite(body.steps);
+  const rawSteps = hasExplicitSteps ? Math.floor(body.steps!) : 4;
   const schnellSteps = Math.max(1, Math.min(rawSteps, 8));
-  const flux2DevSteps = Math.max(1, Math.min(rawSteps <= 8 ? rawSteps * 3 : rawSteps, 28));
+  const flux2DevSteps = hasExplicitSteps
+    ? Math.max(1, Math.min(rawSteps <= 6 ? rawSteps * 4 : rawSteps, 28))
+    : 26;
   const guidance =
     typeof body.guidance === "number" && Number.isFinite(body.guidance)
       ? Math.max(1, Math.min(body.guidance, 15))

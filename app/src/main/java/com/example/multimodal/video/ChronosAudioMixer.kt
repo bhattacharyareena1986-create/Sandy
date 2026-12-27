@@ -17,21 +17,23 @@ data class DecodedPcm(
 )
 
 /**
- * Standardizes all CHRONOS APEX-V narration audio to **44,100 Hz, Stereo, 16-bit PCM**
- * (`176,400 bytes/sec`) so AAC muxing across 5s–600s and >60s chapter concatenations stays
+ * Standardizes all CHRONOS APEX-V narration audio to **48,000 Hz, Stereo, 16-bit PCM**
+ * (`192,000 bytes/sec`) so AAC muxing across 5s–600s and >60s chapter concatenations stays
  * crystal-clear, pitch-accurate, and drift-free (`±0ms` audio/video sync).
  *
  * Strictly zero synthetic drone/sine-wave chord generators: silence stays pure digital zero.
  */
 object ChronosAudioMixer {
 
-    const val STANDARD_SAMPLE_RATE = 44_100
+    const val STANDARD_SAMPLE_RATE = 48_000
     const val STANDARD_CHANNELS = 2
     const val STANDARD_BITS_PER_SAMPLE = 16
     const val BYTES_PER_SECOND = STANDARD_SAMPLE_RATE * STANDARD_CHANNELS * (STANDARD_BITS_PER_SAMPLE / 8)
 
     /** -1.5 dBFS ceiling (10^(-1.5/20) ≈ 0.841395). */
     const val LIMITER_CEILING_LINEAR = 0.841395
+    /** -16 dBFS target bed level for explicit SFX/ambient tracks under speech (10^(-16/20) ≈ 0.158489). */
+    const val SFX_DUCK_UNDER_SPEECH_LINEAR = 0.158489
     const val FADE_MS = 25L
     const val TAIL_FADE_MS = 120L
 
@@ -92,17 +94,19 @@ object ChronosAudioMixer {
     }
 
     /**
-     * Converts any mono/stereo 8k–96k PCM stream into exact 44,100 Hz stereo via linear interpolation
+     * Converts any mono/stereo 8k–96k PCM stream into exact 48,000 Hz stereo via linear interpolation
      * followed by a 2-pole gentle low-pass anti-aliasing filter, smooth 25ms fade-in + 120ms exponential
-     * fade-out per clip, and an RMS peak limiter / soft-clipping guard capped at `-1.5 dBFS`.
+     * fade-out per clip, automatic `-16 dBFS` ducking on optional explicit SFX stems under active speech,
+     * and an RMS peak limiter / soft-clipping guard capped at `-1.5 dBFS`.
      *
-     * Background bed is strictly pure digital silence (`0`) — zero synthetic sine-wave drones.
+     * Background bed is strictly pure digital silence (`0`) unless an explicit SFX PCM stem is passed.
      */
     fun buildStandardizedStereoTrack(
         scenePcmList: List<DecodedPcm?>,
         sceneDurationsMs: List<Long>,
         genre: ChronosGenre,
-        ambientGain: Float = 0.0f
+        ambientGain: Float = 0.0f,
+        sfxPcmList: List<DecodedPcm?> = emptyList()
     ): ByteArray {
         // genre & ambientGain retained only for binary/API compatibility; synthetic drones are permanently removed.
         val totalMs = sceneDurationsMs.sum().coerceAtLeast(1_000L)
@@ -118,8 +122,9 @@ object ChronosAudioMixer {
         for ((idx, durMs) in sceneDurationsMs.withIndex()) {
             val sceneFrames = ((durMs * STANDARD_SAMPLE_RATE) / 1_000L).toInt().coerceAtLeast(1)
             val src = scenePcmList.getOrNull(idx)
+            var speechActiveFrames = 0
             if (src != null && src.samples.isNotEmpty()) {
-                val resampled = resampleTo44100Stereo(src)
+                val resampled = resampleTo48000Stereo(src)
                 val copyFrames = minOf(sceneFrames, resampled.size / 2, totalStereoFrames - cursorFrame)
                 if (copyFrames > 0) {
                     var peak = 0
@@ -132,6 +137,7 @@ object ChronosAudioMixer {
                         sumSq += v * v
                     }
                     if (peak > 0) {
+                        speechActiveFrames = copyFrames
                         val rms = sqrt(sumSq / sampleCount.coerceAtLeast(1))
                         val peakNorm = if (peak > 400) (ceilingSample * 0.92) / peak.toDouble() else 1.0
                         val rmsNorm = if (rms > 250.0) (targetRms / rms) else peakNorm
@@ -156,6 +162,34 @@ object ChronosAudioMixer {
                     }
                 }
             }
+
+            // Mix explicit real SFX/ambient stem if provided (zero synthetic oscillator drones)
+            val sfxSrc = sfxPcmList.getOrNull(idx)
+            if (sfxSrc != null && sfxSrc.samples.isNotEmpty()) {
+                val resampledSfx = resampleTo48000Stereo(sfxSrc)
+                val sfxFramesAvail = (resampledSfx.size / 2).coerceAtLeast(1)
+                val fillFrames = minOf(sceneFrames, totalStereoFrames - cursorFrame)
+                val effFadeOut = minOf(fadeOutFrames, fillFrames / 3).coerceAtLeast(1)
+                for (f in 0 until fillFrames) {
+                    val envIn = (f.toDouble() / fadeInFrames.toDouble()).coerceIn(0.0, 1.0)
+                    val rem = fillFrames - 1 - f
+                    val envOut = if (rem < effFadeOut) {
+                        val norm = (rem.toDouble() / effFadeOut.toDouble()).coerceIn(0.0, 1.0)
+                        norm * norm
+                    } else {
+                        1.0
+                    }
+                    val duckGain = if (f < speechActiveFrames) SFX_DUCK_UNDER_SPEECH_LINEAR else 0.45
+                    val sfxIdx = (f % sfxFramesAvail) * 2
+                    val addL = resampledSfx[sfxIdx].toDouble() * duckGain * minOf(envIn, envOut)
+                    val addR = resampledSfx[sfxIdx + 1].toDouble() * duckGain * minOf(envIn, envOut)
+                    val baseL = outShorts[(cursorFrame + f) * 2].toDouble()
+                    val baseR = outShorts[(cursorFrame + f) * 2 + 1].toDouble()
+                    outShorts[(cursorFrame + f) * 2] = softLimitSample(baseL + addL, ceilingSample)
+                    outShorts[(cursorFrame + f) * 2 + 1] = softLimitSample(baseR + addR, ceilingSample)
+                }
+            }
+
             cursorFrame += sceneFrames
             if (cursorFrame >= totalStereoFrames) break
         }
@@ -183,10 +217,10 @@ object ChronosAudioMixer {
     }
 
     /**
-     * Resamples mono/stereo PCM (8k–96k) to 44,100 Hz stereo with linear interpolation and a
+     * Resamples mono/stereo PCM (8k–96k) to 48,000 Hz stereo with linear interpolation and a
      * gentle 2-pole Butterworth low-pass anti-aliasing filter when upsampling from 16kHz/22.05kHz.
      */
-    fun resampleTo44100Stereo(src: DecodedPcm): ShortArray {
+    fun resampleTo48000Stereo(src: DecodedPcm): ShortArray {
         val srcChannels = src.channels.coerceIn(1, 2)
         val srcFrames = (src.samples.size / srcChannels).coerceAtLeast(1)
         if (src.sampleRateHz == STANDARD_SAMPLE_RATE && srcChannels == STANDARD_CHANNELS) {

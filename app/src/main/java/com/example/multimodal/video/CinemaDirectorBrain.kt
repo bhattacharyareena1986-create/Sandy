@@ -10,12 +10,24 @@ import org.json.JSONObject
 
 enum class ChronosAudioMode(val wireName: String) {
     SCENIC_AMBIENT("SCENIC_AMBIENT"),
+    PURE_SFX_AMBIENT("PURE_SFX_AMBIENT"),
+    SILENT("SILENT"),
     NARRATED("NARRATED"),
-    DIALOGUE("DIALOGUE");
+    DIALOGUE("DIALOGUE"),
+    VOICE_ACTING_SCRIPT("VOICE_ACTING_SCRIPT");
 
     companion object {
-        fun parse(raw: String?, fallback: ChronosAudioMode = NARRATED): ChronosAudioMode =
-            entries.firstOrNull { it.wireName.equals(raw?.trim(), ignoreCase = true) } ?: fallback
+        fun parse(raw: String?, fallback: ChronosAudioMode = NARRATED): ChronosAudioMode {
+            val clean = raw?.trim().orEmpty()
+            return entries.firstOrNull { it.wireName.equals(clean, ignoreCase = true) }
+                ?: when (clean.uppercase()) {
+                    "AMBIENT", "SCENIC" -> SCENIC_AMBIENT
+                    "SFX", "SFX_AMBIENT" -> PURE_SFX_AMBIENT
+                    "MUTE", "NONE" -> SILENT
+                    "VOICE_ACTING", "SCRIPT", "CHARACTER_DIALOGUE" -> VOICE_ACTING_SCRIPT
+                    else -> fallback
+                }
+        }
     }
 }
 
@@ -161,7 +173,7 @@ class CinemaDirectorBrain(
         val json = JSONObject(body)
         val styleLock = json.optString("visual_style_lock")
             .ifBlank { fallback.visualStyleLock }
-            .take(360)
+            .take(2_400)
         val arr = json.optJSONArray("scenes") ?: JSONArray()
         if (arr.length() == 0) return fallback
 
@@ -177,14 +189,14 @@ class CinemaDirectorBrain(
             }
             val narration = item.optString("narration_text")
                 .ifBlank { fallback.scenes[idx % fallback.scenes.size].narrationText }
-                .take(260)
+                .take(1_200)
             val subtitle = item.optString("subtitle_text")
                 .ifBlank { narration }
-                .take(160)
+                .take(220)
             CinemaScene(
                 sceneIndex = idx + 1,
                 durationSec = item.optInt("duration_sec", secPerScene).coerceIn(3, 30),
-                visualPromptEn = lockedVisual.take(1_400),
+                visualPromptEn = lockedVisual.take(4_000),
                 cameraMotion = CameraMotion.parse(item.optString("camera_motion"), idx),
                 narrationText = narration,
                 subtitleText = subtitle
@@ -207,12 +219,7 @@ class CinemaDirectorBrain(
         secPerScene: Int
     ): CinemaProductionPlan {
         val lang = detectLanguage(cleanPrompt)
-        val styleLock = "Consistent cinematic film photography, rich natural color grade, soft atmospheric depth, coherent subject and lighting across all shots, $aspectRatio framing, zero watermarks."
-        val isScenicOnly = ChronosSuperMixedFusionDirector.isVisualScenicPromptWithoutStory(cleanPrompt)
-        val sentences = cleanPrompt
-            .split(Regex("[.!?।\\n]+"))
-            .map { NarrationSanitizer.cleanNarrationForSpeech(it).trim() }
-            .filter { it.isNotEmpty() && !ChronosSuperMixedFusionDirector.looksLikeCameraDirectionOnly(it) }
+        val styleLock = "Consistent cinematic cinematography, rich natural color grade, soft atmospheric depth, exact same hero subject design, color palette, and lighting across all shots, $aspectRatio framing, zero watermarks, zero borders."
 
         val shotProgressions = listOf(
             "sweeping wide establishing vista from a high vantage point",
@@ -229,31 +236,20 @@ class CinemaDirectorBrain(
             "serene pulled-back closing tableau fading gently into horizon mist"
         )
 
-        var previousNarration = ""
+        // NEVER copy the raw user prompt string into narrationText or subtitleText.
+        // Without a working LLM scriptwriter, default cleanly to ambient visual cinema mode.
         val scenes = (0 until sceneCount).map { idx ->
-            val rawNarration = if (isScenicOnly || sentences.isEmpty()) {
-                ""
-            } else if (idx < sentences.size) {
-                sentences[idx].take(200)
-            } else {
-                ""
-            }
-            val narration = if (rawNarration.equals(previousNarration, ignoreCase = true)) {
-                ""
-            } else {
-                rawNarration
-            }
-            if (narration.isNotBlank()) previousNarration = narration
-            val subtitle = if (narration.isBlank()) "" else NarrationSanitizer.sanitizeForSubtitle(narration, maxChars = 90)
             val shotDescriptor = shotProgressions[idx % shotProgressions.size]
             val baseSubject = cleanPrompt.ifBlank { "A peaceful sunrise over misty mountains" }
             CinemaScene(
                 sceneIndex = idx + 1,
                 durationSec = secPerScene,
-                visualPromptEn = "$baseSubject, $shotDescriptor, distinct composition variation ${idx + 1}. Style lock: $styleLock",
+                visualPromptEn = "$baseSubject, $shotDescriptor, distinct composition variation ${idx + 1}. Master subject preserved. Style lock: $styleLock",
                 cameraMotion = CameraMotion.entries[idx % CameraMotion.entries.size],
-                narrationText = narration,
-                subtitleText = subtitle
+                narrationText = "",
+                subtitleText = "",
+                audioMode = ChronosAudioMode.SCENIC_AMBIENT,
+                soundscapeCue = cleanPrompt.take(80)
             )
         }
 
@@ -262,7 +258,8 @@ class CinemaDirectorBrain(
             detectedLanguage = lang,
             visualStyleLock = styleLock,
             scenes = scenes,
-            usedFallbackDirector = true
+            usedFallbackDirector = true,
+            audioMode = ChronosAudioMode.SCENIC_AMBIENT
         )
     }
 

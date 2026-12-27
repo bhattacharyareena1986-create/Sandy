@@ -171,6 +171,35 @@ class AppPreferencesRepository(private val context: Context) {
     private fun clearCachedAuthMode() {
         authPrefs.edit()
             .remove(CACHE_AUTH_MODE)
+            .remove(CACHE_ONBOARDED_UID)
+            .remove(CACHE_ONBOARDED_NAME)
+            .commit()
+    }
+
+    /**
+     * Synchronous cached lookup mirroring [readCachedLocalSession] so frame 1 on Activity
+     * recreation (common on 4 GB RAM devices) never flashes Step 2 of 2 onboarding.
+     */
+    fun readCachedOnboardedNameForUid(uid: String): String? {
+        if (uid.isBlank()) return null
+        val cachedUid = authPrefs.getString(CACHE_ONBOARDED_UID, null)
+        val cachedName = authPrefs.getString(CACHE_ONBOARDED_NAME, null)
+        return if (cachedUid == uid && !cachedName.isNullOrBlank()) cachedName else null
+    }
+
+    internal fun writeCachedOnboardedName(uid: String, name: String) {
+        if (uid.isBlank() || name.isBlank()) return
+        authPrefs.edit()
+            .putString(CACHE_ONBOARDED_UID, uid)
+            .putString(CACHE_ONBOARDED_NAME, name)
+            .putString(CACHE_AUTH_MODE, AuthMode.GOOGLE_FIREBASE.name)
+            .commit()
+    }
+
+    private fun clearCachedOnboardedName() {
+        authPrefs.edit()
+            .remove(CACHE_ONBOARDED_UID)
+            .remove(CACHE_ONBOARDED_NAME)
             .commit()
     }
 
@@ -180,6 +209,8 @@ class AppPreferencesRepository(private val context: Context) {
         private const val CACHE_LOCAL_UID = "cached_local_uid"
         private const val CACHE_LOCAL_NAME = "cached_local_name"
         private const val CACHE_LOCAL_EMAIL = "cached_local_email"
+        private const val CACHE_ONBOARDED_UID = "cached_onboarded_uid"
+        private const val CACHE_ONBOARDED_NAME = "cached_onboarded_name"
     }
 
     val preferencesFlow: Flow<AppPreferences> = context.appSettingsDataStore.data
@@ -242,7 +273,12 @@ class AppPreferencesRepository(private val context: Context) {
         .map { prefs ->
             val storedUid = prefs[Keys.ONBOARDED_UID]
             val name = prefs[Keys.USER_NAME]
-            if (storedUid == uid && !name.isNullOrBlank()) name else null
+            if (storedUid == uid && !name.isNullOrBlank()) {
+                writeCachedOnboardedName(uid, name)
+                name
+            } else {
+                null
+            }
         }
 
     val localSessionFlow: Flow<LocalUserSession> = context.appSettingsDataStore.data
@@ -314,6 +350,7 @@ class AppPreferencesRepository(private val context: Context) {
     }
 
     suspend fun setUserProfileForUid(uid: String, name: String, email: String) {
+        writeCachedOnboardedName(uid, name)
         runCatching {
             context.appSettingsDataStore.edit {
                 it[Keys.ONBOARDED_UID] = uid
@@ -325,6 +362,7 @@ class AppPreferencesRepository(private val context: Context) {
     }
 
     suspend fun clearCloudAndFallbackToLocal(): LocalUserSession {
+        clearCachedOnboardedName()
         val existingCached = readCachedLocalSession().userId.takeIf { it.isNotBlank() }
         var resolvedId = existingCached ?: ""
         runCatching {

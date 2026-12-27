@@ -97,7 +97,16 @@ class PwaAndApkBuilderTest {
 
         val yaml = GitHubApkBuilderService.buildWebViewApkWorkflowYaml("Space Shooter")
         assertTrue(yaml.contains("workflow_dispatch:"))
-        assertTrue(yaml.contains("actions/upload-artifact@v4"))
+        assertTrue(yaml.contains("actions/checkout@v7"))
+        assertTrue(yaml.contains("actions/setup-java@v6"))
+        assertTrue(yaml.contains("gradle/actions/setup-gradle@v6"))
+        assertTrue(yaml.contains("gradle-version: '8.11.1'"))
+        assertTrue(yaml.contains("cache-disabled: true"))
+        assertTrue(yaml.contains("actions/upload-artifact@v7"))
+        assertTrue(yaml.contains("retention-days: 1"))
+        assertTrue(yaml.contains("set -euo pipefail"))
+        assertTrue(yaml.contains("GITHUB_STEP_SUMMARY"))
+        assertFalse("Generated workflow must not use legacy @v4 actions", yaml.contains("@v4"))
         assertTrue(yaml.contains("gradle assembleDebug"))
         assertNotNull(yaml)
     }

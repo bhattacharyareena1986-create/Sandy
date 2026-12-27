@@ -1468,21 +1468,56 @@ open class SmartGatewayAdapter(
         }
 
         fun isFallbackEligibleStatus(httpCode: Int, rawBody: String): Boolean {
-            if (httpCode >= 500 || httpCode == 408 || httpCode == 424 || httpCode == 429 || httpCode == 401 || httpCode == 403) return true
+            if (httpCode >= 500 || httpCode == 404 || httpCode == 408 || httpCode == 410 || httpCode == 424 || httpCode == 429 || httpCode == 401 || httpCode == 403) return true
             return rawBody.contains("1027") || rawBody.contains("exceeded", ignoreCase = true)
+        }
+
+        fun extractGatewayErrorMessage(rawBody: String): String? {
+            val trimmed = rawBody.trim()
+            if (trimmed.isEmpty()) return null
+            val extracted = if (trimmed.startsWith("{")) {
+                runCatching {
+                    val root = JSONObject(trimmed)
+                    val err = root.opt("error")
+                    when (err) {
+                        is JSONObject -> err.optString("message").trim().takeIf { it.isNotEmpty() }
+                        is String -> err.trim().takeIf { it.isNotEmpty() }
+                        else -> root.optString("message").trim().takeIf { it.isNotEmpty() }
+                    }
+                }.getOrNull()
+            } else {
+                null
+            }
+            val rawCandidate = (extracted ?: trimmed)
+                .replace(Regex("\\s+"), " ")
+                .trim()
+                .take(220)
+            if (rawCandidate.isEmpty()) return null
+            return com.example.diagnostics.ForensicErrorStore.redactSecrets(rawCandidate)
         }
 
         fun describeGatewayFailure(httpCode: Int, rawBody: String): String {
             if (rawBody.contains("1027")) {
                 return "Cloudflare Worker free request limit reached (Error 1027)."
             }
+            val parsedReason = extractGatewayErrorMessage(rawBody)
             return when (httpCode) {
-                401 -> "Gateway rejected credentials (HTTP 401)."
-                403 -> "Gateway blocked request (HTTP 403 — check \$0.00 free-tier policy or auth)."
-                424 -> "Requested provider is unavailable on Smart Gateway (HTTP 424)."
-                429 -> "Smart Gateway rate limited (HTTP 429)."
-                in 500..599 -> "Smart Gateway error (HTTP $httpCode)."
-                else -> "Smart Gateway returned HTTP $httpCode."
+                401 -> parsedReason?.let { "Gateway rejected credentials (HTTP 401): $it" }
+                    ?: "Gateway rejected credentials (HTTP 401)."
+                403 -> parsedReason?.let { "Gateway blocked request (HTTP 403): $it" }
+                    ?: "Gateway blocked request (HTTP 403 — check \$0.00 free-tier policy or auth)."
+                404 -> parsedReason?.let { "Model or endpoint not found (HTTP 404): $it" }
+                    ?: "Model or endpoint not found on Smart Gateway (HTTP 404)."
+                410 -> parsedReason?.let { "Model retired upstream (HTTP 410): $it" }
+                    ?: "Model retired upstream on Smart Gateway (HTTP 410)."
+                424 -> parsedReason?.let { "Requested provider unavailable on Smart Gateway (HTTP 424): $it" }
+                    ?: "Requested provider is unavailable on Smart Gateway (HTTP 424)."
+                429 -> parsedReason?.let { "Smart Gateway rate limited (HTTP 429): $it" }
+                    ?: "Smart Gateway rate limited (HTTP 429)."
+                in 500..599 -> parsedReason?.let { "Smart Gateway error (HTTP $httpCode): $it" }
+                    ?: "Smart Gateway error (HTTP $httpCode)."
+                else -> parsedReason?.let { "Smart Gateway returned HTTP $httpCode: $it" }
+                    ?: "Smart Gateway returned HTTP $httpCode."
             }
         }
 

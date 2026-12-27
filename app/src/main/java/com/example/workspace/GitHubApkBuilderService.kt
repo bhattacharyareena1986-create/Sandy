@@ -498,19 +498,23 @@ class GitHubApkBuilderService(
                     runs-on: ubuntu-latest
                     steps:
                       - name: Checkout repository
-                        uses: actions/checkout@v4
+                        uses: actions/checkout@v7
 
                       - name: Setup Java 17
-                        uses: actions/setup-java@v4
+                        uses: actions/setup-java@v6
                         with:
                           distribution: temurin
                           java-version: '17'
 
                       - name: Setup Gradle
-                        uses: gradle/actions/setup-gradle@v4
+                        uses: gradle/actions/setup-gradle@v6
+                        with:
+                          gradle-version: '8.11.1'
+                          cache-disabled: true
 
                       - name: Scaffold WebView Android Wrapper
                         run: |
+                          set -euo pipefail
                           mkdir -p android-wrapper/app/src/main/java/com/supermixed/webapp
                           mkdir -p android-wrapper/app/src/main/assets/www
                           cp -r www/* android-wrapper/app/src/main/assets/www/
@@ -585,13 +589,30 @@ class GitHubApkBuilderService(
 
                       - name: Build Debug APK
                         working-directory: android-wrapper
-                        run: gradle assembleDebug
+                        run: |
+                          set -euo pipefail
+                          gradle assembleDebug
 
                       - name: Upload Debug APK
-                        uses: actions/upload-artifact@v4
+                        uses: actions/upload-artifact@v7
                         with:
                           name: app-debug-apk
                           path: android-wrapper/app/build/outputs/apk/debug/*.apk
+                          retention-days: 1
+
+                      - name: Write Build Summary
+                        run: |
+                          set -euo pipefail
+                          APK_PATH="android-wrapper/app/build/outputs/apk/debug/app-debug.apk"
+                          {
+                            echo "## $safeTitle — Debug APK Build Complete"
+                            echo ""
+                            echo "- Artifact: \`app-debug-apk\` (retention: 1 day)"
+                            echo "- Gradle: \`8.11.1\` (cache disabled)"
+                            if [ -f "${'$'}APK_PATH" ]; then
+                              echo "- Size: \`$(du -h "${'$'}APK_PATH" | cut -f1)\`"
+                            fi
+                          } >> "${'$'}GITHUB_STEP_SUMMARY"
             """.trimIndent()
         }
     }

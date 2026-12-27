@@ -1470,6 +1470,14 @@ class SettingsViewModel(
                             if (summary.mismatches > 0) ", ${summary.mismatches} model mismatch(es)!" else "."
                     )
                 }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                _uiState.update {
+                    it.copy(
+                        isVerifyingAllModels = false,
+                        verificationProgressText = null
+                    )
+                }
+                throw ce
             } catch (e: Exception) {
                 _uiState.update {
                     it.copy(

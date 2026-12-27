@@ -8,4 +8,5 @@
     <string name="new_conversation">New Conversation</string>
     <string name="zero_cost_badge">$0.00 Free-Only Engine</string>
     <string name="quota_unavailable">Quota information unavailable from provider.</string>
+    <string name="qa_accessibility_service_description">Opt-in QA test event tracker for Super Mixed Multi Model. Records UI click coordinates, window transitions, and crash/ANR dialogs only during an active Game Testing session.</string>
 </resources>

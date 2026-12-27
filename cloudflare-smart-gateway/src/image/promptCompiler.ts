@@ -65,12 +65,26 @@ export function compileProviderPrompts(params: {
           ? "medium"
           : "high");
 
-  const naturalMaster = `${params.masterPromptEn}. Lighting: ${lightingClause}. Materials: ${materialClause}.${anatomyClause}${subjectContinuityClause}${textClause}`.trim();
+  const lowerPrompt = params.masterPromptEn.toLowerCase();
+  const isMaterialOrPaperStudy =
+    /\b(paper|parchment|cardstock|vellum|rag|sheet|origami|fabric|linen|silk|velvet|leather|canvas|watercolor|ultramarine|pigment|matte texture|brushed metal|ceramic|porcelain)\b/.test(
+      lowerPrompt
+    );
+  const pbrMaterialClause = isMaterialOrPaperStudy
+    ? (() => {
+        const pigmentHint = /\b(ultramarine|ultra\s*marine|cobalt blue|klein blue)\b/.test(lowerPrompt)
+          ? " deep vivid ultramarine blue pigment calibration (#120A8F to #1D39C4), pure spectral richness without washed pastel fade,"
+          : "";
+        return ` Physical PBR material study:${pigmentHint} fine cotton-rag cellulose fiber micro-grain, crisp deckled or bevel-cut paper edges, subtle 3D organic sheet curvature, 35-degree raking studio softbox light revealing tactile relief, natural tabletop contact shadow.`;
+      })()
+    : "";
 
-  const cfFluxPrompt = `${params.masterPromptEn}, ${lightingClause}, ${materialClause}, crisp micro-detail, coherent spatial depth${anatomyClause}${textClause}`.slice(
-    0,
-    1800
-  );
+  const naturalMaster = `${params.masterPromptEn}. Lighting: ${lightingClause}. Materials: ${materialClause}.${pbrMaterialClause}${anatomyClause}${subjectContinuityClause}${textClause}`.trim();
+
+  const cfFluxPrompt = `${params.masterPromptEn}, ${lightingClause}, ${materialClause},${pbrMaterialClause} crisp micro-detail, coherent spatial depth${anatomyClause}${textClause}`
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 1800);
 
   const recraftPrompt =
     params.intent === "editable_svg" || params.intent === "logo_icon"

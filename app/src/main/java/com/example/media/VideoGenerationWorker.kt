@@ -4,6 +4,7 @@ import android.app.NotificationManager
 import android.content.Context
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.work.CoroutineWorker
 import androidx.work.Data
@@ -36,7 +37,7 @@ class VideoGenerationWorker(
 
         ImageGenerationWorker.ensureChannel(applicationContext)
         var highestProgress = maxOf(job.progressPercent, 4)
-        runCatching { setForeground(createForegroundInfo(jobId, "Chronos Deep Thinking...", highestProgress)) }
+        safeSetForeground(createForegroundInfo(jobId, "Chronos Deep Thinking...", highestProgress))
 
         val initialGatewayUrl = runCatching {
             val prefs = container.preferencesRepository.preferencesFlow.first()
@@ -55,7 +56,7 @@ class VideoGenerationWorker(
             val nextPct = maxOf(highestProgress, progress.coerceIn(0, 100))
             highestProgress = nextPct
             dao.updateProgress(jobId, status, msg, nextPct)
-            runCatching { setForeground(createForegroundInfo(jobId, msg, nextPct)) }
+            safeSetForeground(createForegroundInfo(jobId, msg, nextPct))
         }
 
         return try {
@@ -201,6 +202,24 @@ class VideoGenerationWorker(
         }
     }
 
+    override suspend fun getForegroundInfo(): ForegroundInfo {
+        val jobId = inputData.getString(KEY_JOB_ID) ?: "active"
+        ImageGenerationWorker.ensureChannel(applicationContext)
+        return createForegroundInfo(jobId, "Chronos Deep Thinking...", 0)
+    }
+
+    internal suspend fun safeSetForeground(info: ForegroundInfo) {
+        try {
+            setForeground(info)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "Unable to promote VideoGenerationWorker to foreground (${e.javaClass.simpleName}).")
+        } catch (e: SecurityException) {
+            Log.w(TAG, "Foreground notification permission denied (${e.javaClass.simpleName}).")
+        }
+    }
+
     private fun createForegroundInfo(jobId: String, statusText: String, progress: Int): ForegroundInfo {
         val notification = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
@@ -242,6 +261,7 @@ class VideoGenerationWorker(
         const val KEY_VOICEOVER_MUTED = "voiceover_muted"
         const val KEY_ERROR = "error"
         const val SINGLE_KEYFRAME_BANNER_MARKER = "Single-keyframe fallback"
+        private const val TAG = "VideoGenWorker"
         private const val CHANNEL_ID = "super_mixed_media_jobs"
 
         fun enqueue(

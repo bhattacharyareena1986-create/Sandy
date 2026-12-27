@@ -118,31 +118,40 @@ describe("Hybrid Fusion strict_provider & honest media routing", () => {
     assert.ok(capturedInput.prompt.length <= 2048);
   });
 
-  it("5. buildVideoProviderCatalog honestly marks unverified preview slugs until *_MODEL_ID override is set", () => {
+  it("5. buildVideoProviderCatalog unblocks verified/HF providers while marking unverified preview slugs until *_MODEL_ID override is set", () => {
     const emptyCatalog = buildVideoProviderCatalog({});
     const omniEmpty = emptyCatalog.find((c) => c.provider === "gemini_omni");
+    const klingEmpty = emptyCatalog.find((c) => c.provider === "kling");
     assert.equal(omniEmpty.availability_status, "UNAVAILABLE_UNCONFIGURED");
-    assert.equal(omniEmpty.model_slug_verified, false);
+    assert.equal(klingEmpty.availability_status, "UNAVAILABLE_UNCONFIGURED");
+    assert.equal(klingEmpty.model_slug_verified, false);
 
-    const keyedUnverified = buildVideoProviderCatalog({
+    const keyedCatalog = buildVideoProviderCatalog({
       GEMINI_OMNI_API_KEY: "test-key",
+      HF_TOKEN: "hf_test_token",
+      GEMINI_VEO_API_KEY: "veo_test_key",
       KLING_API_KEY: "kling-key",
       META_MUSE_API_KEY: "muse-key",
       DASHSCOPE_API_KEY: "dash-key"
     });
-    for (const id of ["gemini_omni", "kling", "meta_muse", "wan"]) {
-      const entry = keyedUnverified.find((c) => c.provider === id);
+    for (const readyId of ["gemini_omni", "huggingface", "veo"]) {
+      const entry = keyedCatalog.find((c) => c.provider === readyId);
+      assert.equal(entry.availability_status, "CONFIGURED_READY", `Expected ${readyId} marked CONFIGURED_READY`);
+      assert.equal(entry.model_slug_verified, true);
+    }
+    for (const id of ["kling", "meta_muse", "wan"]) {
+      const entry = keyedCatalog.find((c) => c.provider === id);
       assert.equal(entry.availability_status, "UNVERIFIED_PREVIEW_SLUG", `Expected ${id} marked UNVERIFIED_PREVIEW_SLUG`);
       assert.equal(entry.model_slug_verified, false);
     }
 
     const overridden = buildVideoProviderCatalog({
-      GEMINI_OMNI_API_KEY: "test-key",
-      GEMINI_OMNI_MODEL_ID: "gemini-2.5-video-verified"
+      KLING_API_KEY: "kling-key",
+      KLING_MODEL_ID: "kling-v2-verified"
     });
-    const omniOverride = overridden.find((c) => c.provider === "gemini_omni");
-    assert.equal(omniOverride.model_id, "gemini-2.5-video-verified");
-    assert.equal(omniOverride.availability_status, "CONFIGURED_READY");
-    assert.equal(omniOverride.model_slug_verified, true);
+    const klingOverride = overridden.find((c) => c.provider === "kling");
+    assert.equal(klingOverride.model_id, "kling-v2-verified");
+    assert.equal(klingOverride.availability_status, "CONFIGURED_READY");
+    assert.equal(klingOverride.model_slug_verified, true);
   });
 });

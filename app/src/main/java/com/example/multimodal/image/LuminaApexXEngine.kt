@@ -16,7 +16,11 @@ data class LuminaGenerationResult(
     val provenanceChip: String,
     val usedSilentQuotaFallback: Boolean,
     val parallelCandidates: List<SuperMixRenderCandidate> = emptyList(),
-    val fusedSummary: String = ""
+    val fusedSummary: String = "",
+    val actualWidth: Int = 0,
+    val actualHeight: Int = 0,
+    val requestedWidth: Int = 0,
+    val requestedHeight: Int = 0
 )
 
 /**
@@ -174,35 +178,50 @@ class LuminaApexXEngine(
             )
         }
 
-        // Stage 3: Vision self-audit + strict max 1 auto-retry on HIGH / EXTREME_SUPER_POWERFUL
+        // Stage 3: 5-point Vision self-audit + anti-duplicate guard (strict max 1 auto-retry)
         var activeBlueprint = blueprint
         val shouldSelfAudit = routed.isSuccess &&
-            (effectiveLevel == com.example.data.models.ThinkingLevelOption.HIGH ||
-                effectiveLevel == com.example.data.models.ThinkingLevelOption.EXTREME_SUPER_POWERFUL) &&
-            fused.qualityRubric.isNotBlank()
+            (effectiveLevel == com.example.data.models.ThinkingLevelOption.THINKING ||
+                effectiveLevel == com.example.data.models.ThinkingLevelOption.HIGH ||
+                effectiveLevel == com.example.data.models.ThinkingLevelOption.EXTREME_SUPER_POWERFUL ||
+                !referenceImagePath.isNullOrBlank())
         if (shouldSelfAudit) {
             val firstOut = routed.getOrThrow()
+            val duplicateDetected = !referenceImagePath.isNullOrBlank() &&
+                isByteIdenticalEnhance(referenceImagePath, firstOut.file)
             var retriesUsed = 0
             if (retriesUsed < VisionQualityRefiner.MAX_AUTO_RETRIES) {
+                val auditRubric = fused.qualityRubric.ifBlank { VisionQualityRefiner.FIVE_POINT_CRITIQUE_RUBRIC }
                 val critique = refiner.critiqueAndUpgrade(
                     imageFile = firstOut.file,
                     originalPrompt = activeBlueprint.masterPromptEn,
-                    qualityRubric = fused.qualityRubric
+                    qualityRubric = auditRubric
                 )
                 val usedRealVision = critique.auditorUsed != "Local Refiner"
-                if (usedRealVision && (!critique.passesRubric || critique.qualityScore < VisionQualityRefiner.AUTO_RETRY_SCORE_THRESHOLD)) {
+                val needsVisionRetry = usedRealVision &&
+                    (!critique.passesRubric || critique.qualityScore < VisionQualityRefiner.AUTO_RETRY_SCORE_THRESHOLD)
+                if (needsVisionRetry || duplicateDetected) {
                     retriesUsed++
-                    onStage(88, "Refining image via Vision Audit (score ${critique.qualityScore}/10)...", critique.detectedDefects)
+                    val retryReason = if (duplicateDetected) {
+                        "Output matched reference bytes identically — running corrective 2nd pass..."
+                    } else {
+                        "Refining image via 5-Point Vision Audit (score ${critique.qualityScore}/10)..."
+                    }
+                    onStage(88, retryReason, critique.detectedDefects)
                     val upgradedBlueprint = activeBlueprint.copy(
                         masterPromptEn = critique.upgradedPrompt,
+                        recommendedSteps = maxOf(activeBlueprint.recommendedSteps, ImageProviderRouter.FLUX_2_DEV_DEFAULT_STEPS).coerceIn(4, 28),
                         thinkingSummary = "${activeBlueprint.thinkingSummary} • Audit fix: ${critique.detectedDefects}".take(200)
                     )
+                    val retrySeed = (((System.nanoTime() xor upgradedBlueprint.masterPromptEn.hashCode().toLong()) and 0x7FFFFFFFL).toInt())
+                        .coerceAtLeast(1)
                     val retryOut = router.routeAndGenerate(
                         blueprint = upgradedBlueprint,
                         aspect = scaledAspect,
-                        referenceImagePath = referenceImagePath,
+                        referenceImagePath = if (duplicateDetected) null else referenceImagePath,
                         preferredModelOrder = fused.modelRoutingOrder,
                         thinkingLevel = effectiveLevel,
+                        seed = retrySeed,
                         selectedModelId = selectedModelId,
                         onStage = { pct, label -> onStage(maxOf(88, pct), label, upgradedBlueprint.thinkingSummary) }
                     )
@@ -221,15 +240,23 @@ class LuminaApexXEngine(
                 resolutionTier = resolutionTier
             )
             val tierSuffix = if (out.tierLabel.isNotBlank()) " • ${out.tierLabel}" else ""
+            val bounds = BoundedBitmapDecoder.readBounds(convertedFile)
+            val actualW = bounds.outWidth.coerceAtLeast(0)
+            val actualH = bounds.outHeight.coerceAtLeast(0)
+            val dimSuffix = if (actualW > 0 && actualH > 0) " • ${actualW}x${actualH}" else ""
             LuminaGenerationResult(
                 file = convertedFile,
                 blueprint = activeBlueprint,
                 backendModel = out.backendModel,
                 tierLabel = out.tierLabel,
-                provenanceChip = "${out.backendModel}$tierSuffix",
+                provenanceChip = "${out.backendModel}$tierSuffix$dimSuffix",
                 usedSilentQuotaFallback = out.usedSilentQuotaFallback,
                 parallelCandidates = capturedCandidates,
-                fusedSummary = capturedSummary
+                fusedSummary = capturedSummary,
+                actualWidth = actualW,
+                actualHeight = actualH,
+                requestedWidth = scaledAspect.width,
+                requestedHeight = scaledAspect.height
             )
         }
     }
@@ -245,7 +272,8 @@ class LuminaApexXEngine(
             return sourceFile
         }
         return runCatching {
-            val decoded = android.graphics.BitmapFactory.decodeFile(sourceFile.absolutePath) ?: return@runCatching sourceFile
+            val decoded = BoundedBitmapDecoder.decodeBoundedFile(sourceFile, maxEdgePx = 2560)
+                ?: return@runCatching sourceFile
             var targetBmp = decoded
             val targetMaxDim = when (resolutionTier.uppercase()) {
                 "4K" -> 2560
@@ -278,7 +306,7 @@ class LuminaApexXEngine(
                 return@runCatching sourceFile
             }
             val (ext, compressFmt, quality) = when (normFmt) {
-                "jpeg", "jpg" -> Triple("jpg", android.graphics.Bitmap.CompressFormat.JPEG, 94)
+                "jpeg", "jpg" -> Triple("jpg", android.graphics.Bitmap.CompressFormat.JPEG, HIGH_ENTROPY_EXPORT_QUALITY)
                 "webp" -> Triple(
                     "webp",
                     if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
@@ -287,7 +315,7 @@ class LuminaApexXEngine(
                         @Suppress("DEPRECATION")
                         android.graphics.Bitmap.CompressFormat.WEBP
                     },
-                    92
+                    HIGH_ENTROPY_EXPORT_QUALITY
                 )
                 else -> Triple("png", android.graphics.Bitmap.CompressFormat.PNG, 100)
             }
@@ -313,5 +341,31 @@ class LuminaApexXEngine(
         const val ENGINE_ID = "lumina_apex_x"
         const val DISPLAY_NAME = "LUMINA APEX-X"
         const val SUBTITLE = "Super Mixed Vision Engine • Deep-Think + Multi-Engine"
+        const val HIGH_ENTROPY_EXPORT_QUALITY = 95
+
+        internal fun computeFileSha256(file: File): String? {
+            if (!file.exists() || !file.isFile || file.length() <= 0L) return null
+            return runCatching {
+                val digest = java.security.MessageDigest.getInstance("SHA-256")
+                file.inputStream().use { input ->
+                    val buf = ByteArray(8192)
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        digest.update(buf, 0, read)
+                    }
+                }
+                digest.digest().joinToString("") { "%02x".format(it) }
+            }.getOrNull()
+        }
+
+        internal fun isByteIdenticalEnhance(referencePath: String?, outputFile: File): Boolean {
+            if (referencePath.isNullOrBlank()) return false
+            val refFile = File(referencePath)
+            if (!refFile.exists() || !outputFile.exists()) return false
+            val refHash = computeFileSha256(refFile) ?: return false
+            val outHash = computeFileSha256(outputFile) ?: return false
+            return refHash == outHash
+        }
     }
 }

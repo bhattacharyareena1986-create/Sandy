@@ -32,6 +32,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.BugReport
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
@@ -97,6 +98,7 @@ enum class StudioMode(val label: String, val icon: ImageVector) {
     PLAYGROUND("Playground", Icons.Outlined.ChatBubbleOutline),
     IMAGES("Images", Icons.Outlined.Image),
     VIDEO("Video", Icons.Outlined.Videocam),
+    GAME_TESTING("Game Testing", Icons.Outlined.BugReport),
     APP_GENERATION("App Generation", Icons.Outlined.Code)
 }
 
@@ -136,6 +138,7 @@ fun StudioNavigationShell(
     var pendingVideoHandoff by remember { mutableStateOf<Pair<String, String>?>(null) }
     var imageResetTrigger by rememberSaveable { mutableStateOf(0) }
     var videoResetTrigger by rememberSaveable { mutableStateOf(0) }
+    var gameTestingResetTrigger by rememberSaveable { mutableStateOf(0) }
 
     val appContainer = remember(context) {
         runCatching { AppContainer.getInstance(context) }.getOrNull()
@@ -453,7 +456,13 @@ fun StudioNavigationShell(
                                         frontierAccessMatrices = uiState.frontierAccessMatrices,
                                         isOmniAutoSelected = isOmniAutoSelected,
                                         unifiedEngines = unifiedEngines,
-                                        onSelectTriCoreEngine = selectTriCoreEngine
+                                        onSelectTriCoreEngine = selectTriCoreEngine,
+                                        onOpenSettings = onOpenSettings,
+                                        providerKeyStatusLookup = { provider ->
+                                            val gwActive = chatViewModel.isProviderActiveOnGateway(provider)
+                                            val localActive = chatViewModel.hasLocalByokKey(provider)
+                                            "Gateway Secret: ${if (gwActive) "Active" else "Missing"} | Local Key: ${if (localActive) "Active" else "Not Set"}"
+                                        }
                                     )
                                 }
                             }
@@ -480,6 +489,25 @@ fun StudioNavigationShell(
                                     onSelectTriCoreEngine = selectTriCoreEngine,
                                     modifier = Modifier.weight(1f)
                                 )
+                            }
+                            StudioMode.GAME_TESTING -> {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "APEX QA Lab",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onBackground,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "Device Recording • Audit • Auto-Fix",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
                             StudioMode.APP_GENERATION -> {
                                 Column(modifier = Modifier.weight(1f)) {
@@ -508,6 +536,7 @@ fun StudioNavigationShell(
                                     StudioMode.PLAYGROUND, StudioMode.APP_GENERATION -> chatViewModel.startNewConversation()
                                     StudioMode.IMAGES -> imageResetTrigger += 1
                                     StudioMode.VIDEO -> videoResetTrigger += 1
+                                    StudioMode.GAME_TESTING -> gameTestingResetTrigger += 1
                                 }
                             },
                             modifier = Modifier.minimumInteractiveComponentSize().testTag("studio_new_button")
@@ -594,6 +623,10 @@ fun StudioNavigationShell(
                             isFirebaseReady = isFirebaseReady,
                             isAuthBusy = isAuthBusy,
                             onSignInWithGoogle = onSignInWithGoogle,
+                            onOpenSettings = onOpenSettings
+                        )
+                        StudioMode.GAME_TESTING -> com.example.multimodal.testing.GameTestingScreen(
+                            resetTrigger = gameTestingResetTrigger,
                             onOpenSettings = onOpenSettings
                         )
                         StudioMode.APP_GENERATION -> ChatScreen(

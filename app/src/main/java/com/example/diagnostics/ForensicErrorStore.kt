@@ -173,6 +173,20 @@ object ForensicErrorStore {
             ringBuffer.addLast(record)
             _recordsFlow.value = ringBuffer.toList().asReversed()
         }
+        runCatching {
+            if (resolvedHttp != null) {
+                com.example.multimodal.testing.recorder.DeviceTelemetryCollector.notifyHttpFailure(
+                    statusCode = resolvedHttp,
+                    endpointPath = "${record.screenTag}/${record.module}",
+                    detail = safeSummary
+                )
+            } else {
+                com.example.multimodal.testing.recorder.DeviceTelemetryCollector.notifyException(
+                    module = "${record.screenTag}:${record.module}",
+                    detail = safeSummary
+                )
+            }
+        }
         return record
     }
 

@@ -9,8 +9,45 @@ export type VideoProviderId =
   | "seedance"
   | "wan"
   | "veo"
+  | "huggingface"
   | "runway"
   | "sora";
+
+export type VideoAudioMode =
+  | "NATIVE_AUDIO"
+  | "VOICE_ACTING_SCRIPT"
+  | "PURE_SFX_AMBIENT"
+  | "SILENT";
+
+export type VideoEngineTier =
+  | "NEURAL_VIDEO_TRUE_MOTION"
+  | "STORYBOARD_CINEMA_FALLBACK";
+
+export interface VideoGenerationRequest {
+  prompt: string; // Full user prompt up to 12,000 chars (never sliced to 2,000)
+  durationSec: number; // Supports 4s..60s (single-clip 4..15s or multi-clip chained up to 60s)
+  aspectRatio: VideoAspectRatio;
+  resolution: VideoResolutionTier;
+  audioMode: VideoAudioMode;
+  explicitSpokenScript?: string | null;
+  sfxAndAmbientCues?: string | null;
+  firstFrameBase64?: string | null;
+  heroReferenceBase64?: string | null;
+  previousInteractionId?: string | null;
+  preferredProvider?: VideoProviderId;
+  modelId?: string;
+}
+
+export interface VideoGenerationResult {
+  engineTier: VideoEngineTier;
+  providerUsed: VideoProviderId | "carbon_storyboard";
+  modelUsed: string;
+  actualDurationSec: number;
+  clipCount: number;
+  includesNativeAudio: boolean;
+  fallbackReason?: string | null;
+  providerErrors?: string[];
+}
 
 export type VideoIntent =
   | "TEXT_TO_VIDEO"
@@ -90,6 +127,7 @@ export interface CompiledProviderPrompts {
   seedance: string;
   wan: string;
   veo: string;
+  huggingface?: string;
   sora?: string;
 }
 
@@ -177,11 +215,15 @@ export interface CarbonVideoJob {
   provider: VideoProviderId | "carbon_storyboard";
   model_id: string;
   mode: VideoExecutionMode;
+  engine_tier?: VideoEngineTier;
+  fallback_reason?: string | null;
+  provider_errors?: string[];
   status: NormalizedVideoJobStatus;
   upstream_id?: string;
   draft_id?: string;
   interaction_id?: string;
   video_url?: string;
+  video_base64?: string;
   download_proxy_path?: string;
   expires_at?: string;
   estimated_cost_usd: number;
@@ -194,6 +236,7 @@ export interface CarbonVideoJob {
   blueprint?: DirectorBlueprint;
   created_at: string;
   updated_at: string;
+  cancelled_job_token?: string;
   metadata?: Record<string, unknown>;
 }
 
@@ -216,6 +259,10 @@ export interface VideoPlanRequestBody {
   aspect_ratio?: string;
   resolution?: string;
   include_audio?: boolean;
+  audio_mode?: VideoAudioMode;
+  explicit_spoken_script?: string;
+  sfx_and_ambient_cues?: string;
+  global_identity_anchor?: string;
   thinking_tier?: string;
   preferred_provider?: string;
   free_plan_mode?: boolean;

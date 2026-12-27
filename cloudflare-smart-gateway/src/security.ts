@@ -95,7 +95,7 @@ export function redactSecrets(message: string, secrets: string[]): string {
   out = out.replace(/Basic\s+[A-Za-z0-9+/=]{6,}/gi, "Basic [REDACTED]");
   out = out.replace(/x-goog-api-key['":\s=]+[A-Za-z0-9._\-]+/gi, "x-goog-api-key: [REDACTED]");
   out = out.replace(/([?&](?:key|api_key|apiKey)=)[^&\s"'<>]+/gi, "$1[REDACTED]");
-  out = out.replace(/\b(gsk_|sk-or-|sk-|nvapi-|csk-|AIza|ghp_)[A-Za-z0-9._\-]{6,}\b/g, "[REDACTED_KEY]");
+  out = out.replace(/\b(gsk_|sk-or-|sk-|nvapi-|csk-|AIza|ghp_|gho_|github_pat_)[A-Za-z0-9._\-]{6,}\b/g, "[REDACTED_KEY]");
   for (const rawSecret of secrets) {
     const secret = rawSecret.trim();
     if (secret.length >= 6 && out.includes(secret)) {
@@ -113,7 +113,7 @@ export function buildCorsHeaders(): Record<string, string> {
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
     "Access-Control-Allow-Headers":
-      "Authorization, Content-Type, X-Requested-With, X-App-Package, X-App-Version, X-Verify-Nonce",
+      "Authorization, Content-Type, X-Requested-With, X-App-Package, X-App-Version, X-Verify-Nonce, X-GitHub-Token",
     "Access-Control-Expose-Headers":
       "X-Gateway-Provider, X-Gateway-Model, X-Gateway-Fallback-Count, X-Gateway-Cache-Status, X-Gateway-Latency-Ms, X-Gateway-Auth-Stage, X-Gateway-Auth-Mode, X-Gateway-Reasoning-Applied, X-Gateway-Max-Tokens, X-Verify-Nonce-Echo, X-Gateway-Verified, X-Upstream-Provider, X-Upstream-Model, X-Actual-Provider, X-Actual-Model, X-Requested-Provider, X-Reasoning-Passed, X-Reasoning-Effort, X-Max-Tokens-Applied"
   };

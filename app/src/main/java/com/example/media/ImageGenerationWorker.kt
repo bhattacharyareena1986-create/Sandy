@@ -5,6 +5,7 @@ import android.app.NotificationManager
 import android.content.Context
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.work.CoroutineWorker
 import androidx.work.Data
@@ -38,7 +39,7 @@ class ImageGenerationWorker(
 
         ensureChannel(applicationContext)
         val initialProgress = maxOf(job.progressPercent, 8)
-        runCatching { setForeground(createForegroundInfo(jobId, "Lumina Deep Thinking...", initialProgress)) }
+        safeSetForeground(createForegroundInfo(jobId, "Lumina Deep Thinking...", initialProgress))
         dao.updateProgress(jobId, "DEEP_THINKING", "Lumina Deep Thinking...", initialProgress)
 
         return try {
@@ -89,15 +90,25 @@ class ImageGenerationWorker(
                     val stageStatus = if (pct < 24) "DEEP_THINKING" else "GENERATING_FRAMES"
                     val taggedLabel = "[$tierTag] $label"
                     val encodedMessage = if (!brief.isNullOrBlank()) "$taggedLabel||$brief" else taggedLabel
-                    runCatching {
+                    try {
                         dao.updateProgress(jobId, stageStatus, encodedMessage, pct)
-                        setForeground(createForegroundInfo(jobId, taggedLabel, pct))
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "Failed updating image progress for $jobId: ${t.javaClass.simpleName}")
                     }
+                    safeSetForeground(createForegroundInfo(jobId, taggedLabel, pct))
                 }
             )
 
             if (result.isSuccess) {
                 val out = result.getOrThrow()
+                if (LuminaApexXEngine.isByteIdenticalEnhance(job.referenceImagePath, out.file)) {
+                    runCatching { out.file.delete() }
+                    val dupMsg = "Enhanced output matched the source image identically (SHA-256 duplicate). Skipped saving to history — please try again with a more specific enhancement prompt."
+                    dao.markFailed(jobId, "No Change", dupMsg)
+                    return Result.failure(Data.Builder().putString(KEY_ERROR, dupMsg).build())
+                }
                 if (out.parallelCandidates.isNotEmpty()) {
                     com.example.multimodal.image.LuminaCandidateStore.save(
                         context = applicationContext,
@@ -148,6 +159,24 @@ class ImageGenerationWorker(
         }
     }
 
+    override suspend fun getForegroundInfo(): ForegroundInfo {
+        val jobId = inputData.getString(KEY_JOB_ID) ?: "active"
+        ensureChannel(applicationContext)
+        return createForegroundInfo(jobId, "Lumina Deep Thinking...", 0)
+    }
+
+    internal suspend fun safeSetForeground(info: ForegroundInfo) {
+        try {
+            setForeground(info)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: IllegalStateException) {
+            Log.w(TAG, "Unable to promote ImageGenerationWorker to foreground (${e.javaClass.simpleName}).")
+        } catch (e: SecurityException) {
+            Log.w(TAG, "Foreground notification permission denied (${e.javaClass.simpleName}).")
+        }
+    }
+
     private fun createForegroundInfo(jobId: String, statusText: String, progress: Int): ForegroundInfo {
         val notification = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
@@ -174,6 +203,7 @@ class ImageGenerationWorker(
         const val KEY_TRANSPARENT_BG = "transparent_bg"
         const val KEY_EXACT_TEXT = "exact_text"
         const val KEY_ERROR = "error"
+        private const val TAG = "ImageGenWorker"
         private const val CHANNEL_ID = "super_mixed_media_jobs"
 
         fun ensureChannel(context: Context) {

@@ -292,6 +292,13 @@ class ChatViewModel(
                 }
             }
         }
+        viewModelScope.launch {
+            providerManager.configurationRevision.collect { rev ->
+                if (rev > 0) {
+                    refreshActiveProviderCount()
+                }
+            }
+        }
         networkMonitor?.let { nm ->
             viewModelScope.launch {
                 nm.status.collect { status ->
@@ -361,6 +368,20 @@ class ChatViewModel(
         }
         recomputeCarbonFusionStatus()
         refreshRankedModels()
+        val liveSelectableCount = _uiState.value.topRankedModels.count { it.isSelectable }
+        com.example.diagnostics.ForensicErrorStore.updateRuntimeContext(activeModelCount = liveSelectableCount)
+    }
+
+    fun isProviderActiveOnGateway(provider: HostingProvider): Boolean =
+        providerManager.isSmartGatewayActive() && providerManager.isProviderConfirmedOnGateway(provider)
+
+    fun hasLocalByokKey(provider: HostingProvider): Boolean {
+        val store = credentialStore ?: return false
+        return if (provider == HostingProvider.GEMINI_PLATFORM_DIRECT || provider == HostingProvider.FIREBASE_AI_LOGIC) {
+            !store.getApiKey(HostingProvider.GEMINI_PLATFORM_DIRECT).isNullOrBlank()
+        } else {
+            !store.getApiKey(provider).isNullOrBlank()
+        }
     }
 
     /**

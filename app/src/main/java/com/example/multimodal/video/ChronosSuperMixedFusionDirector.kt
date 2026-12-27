@@ -71,13 +71,16 @@ class ChronosSuperMixedFusionDirector(
             voiceoverMuted = voiceoverMuted
         )
 
+        val explicitScript = hasExplicitSpokenScript(rawPrompt)
         val resolvedAudioMode = when {
             voiceoverMuted -> ChronosAudioMode.SCENIC_AMBIENT
-            isVisualScenicPromptWithoutStory(rawPrompt) -> ChronosAudioMode.SCENIC_AMBIENT
+            !explicitScript && isVisualScenicPromptWithoutStory(rawPrompt) -> ChronosAudioMode.SCENIC_AMBIENT
+            explicitScript && basePlan.audioMode !in setOf(ChronosAudioMode.DIALOGUE, ChronosAudioMode.VOICE_ACTING_SCRIPT) ->
+                ChronosAudioMode.VOICE_ACTING_SCRIPT
             else -> basePlan.audioMode
         }
         val fusedPlan = basePlan.copy(
-            visualStyleLock = "${basePlan.visualStyleLock}. ${resolvedGenre.styleLockTokens}".take(420),
+            visualStyleLock = "${basePlan.visualStyleLock}. ${resolvedGenre.styleLockTokens}".take(2_400),
             scenes = fusedScenes,
             audioMode = resolvedAudioMode
         )
@@ -156,9 +159,19 @@ class ChronosSuperMixedFusionDirector(
         )
 
         private val EXPLICIT_NARRATION_REGEX = Regex(
-            """\b(narrat\w*|voice\s*over|voiceover|story\s*about|tell\s+a\s+story|say|speak|dialogue|documentary\s+about|explain|describe|golpo|kahani|katha|bol[eo])\b|গল্প|বর্ণনা|কাহিনি|সংলাপ|কথা\s+বলো|कहानी|वर्णन|संवाद|बोलो""",
+            """\b(narrat\w*|voice\s*over|voiceover|voice[- ]?acting|monologue|script|story\s*about|tell\s+a\s+story|say|speak|dialogue|documentary\s+about|explain|describe|golpo|kahani|katha|bol[eo])\b|গল্প|বর্ণনা|কাহিনি|সংলাপ|কথা\s+বলো|कहानी|वर्णन|संवाद|बोलो""",
             RegexOption.IGNORE_CASE
         )
+
+        fun hasExplicitSpokenScript(prompt: String): Boolean {
+            val trimmed = prompt.trim()
+            if (trimmed.isEmpty()) return false
+            if (trimmed.contains("\"") || Regex("""(?m)^\s*[A-Z][a-zA-Z]{1,18}\s*:\s*\S+""").containsMatchIn(trimmed)) {
+                return true
+            }
+            return Regex("""\b(voice[- ]?acting|script|dialogue|monologue|spoken\s+lines?)\b""", RegexOption.IGNORE_CASE)
+                .containsMatchIn(trimmed)
+        }
 
         private val CAMERA_DIRECTION_REGEX = Regex(
             """\b(slow\s+pan|drone\s+shot|aerial\s+shot|tracking\s+shot|dolly|zoom\s+in|zoom\s+out|close[- ]?up|wide\s+shot|establishing\s+shot|4k|8k|hdr|cinematic\s+lighting|depth\s+of\s+field|bokeh|anamorphic|35mm|unreal\s+engine|photorealistic|hyperrealistic|film\s+grain|volumetric|fps|aspect\s+ratio)\b""",
@@ -166,7 +179,12 @@ class ChronosSuperMixedFusionDirector(
         )
 
         private val SCENIC_KEYWORDS_REGEX = Regex(
-            """\b(beach|sunset|sunrise|ocean|sea|mountain|mountains|forest|waterfall|river|lake|sky|clouds|rain|snow|desert|meadow|island|cliff|stars|nebula|galaxy|cityscape|skyline|nature|landscape|horizon|aurora|mist|fog|garden|valley|canyon|waves|shore|surjasto|surjodoy|somudro|pahar|bristi|nodi|akash|jhorna|jongol|bagan|suryast|suryoday|samudra|pahad|barish|nadi|badal|jharna|himalaya\w*|sundarbans)\b|সূর্যাস্ত|সূর্যোদয়|সমুদ্র|পাহাড়|পাহাড়|নদী|বৃষ্টি|আকাশ|জঙ্গল|ঝর্ণা|মেঘ|সৈকত|ভোর|গোধূলি|सूर्यास्त|सूर्योदय|समुद्र|पहाड़|पहाड़|नदी|बारिश|आकाश|जंगल|झरना|बादल|समुद्र\s*तट|प्रकृति|पर्वत""",
+            """\b(beach|sunset|sunrise|dawn|dusk|twilight|ocean|sea|mountain|mountains|forest|waterfall|river|lake|sky|clouds|rain|snow|desert|meadow|island|cliff|stars|nebula|galaxy|cityscape|skyline|nature|landscape|horizon|aurora|mist|misty|fog|foggy|garden|valley|canyon|waves|shore|temple|mandir|volcano|castle|palace|village|surjasto|surjodoy|somudro|pahar|bristi|nodi|akash|jhorna|jongol|bagan|suryast|suryoday|samudra|pahad|barish|nadi|badal|jharna|himalaya\w*|sundarbans)\b|সূর্যাস্ত|সূর্যোদয়|সমুদ্র|পাহাড়|পাহাড়|নদী|বৃষ্টি|আকাশ|জঙ্গল|ঝর্ণা|মেঘ|সৈকত|ভোর|গোধূলি|सूर्यास्त|सूर्योदय|समुद्र|पहाड़|पहाड़|नदी|बारिश|आकाश|जंगल|झरना|बादल|समुद्र\s*तट|प्रकृति|पर्वत""",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val PROMPT_COMMAND_VERBS_REGEX = Regex(
+            """\b(create|generate|make|render|produce|build|draw|paint|show\s+me|give\s+me|design|animate|banao|baniye|dao|banado|bna\s+do|tayari|karo)\b|বানাও|তৈরি\s*করো|দাও|बनाओ|बनाइए|तैयार\s*करो|दिखाओ""",
             RegexOption.IGNORE_CASE
         )
 
@@ -177,6 +195,38 @@ class ChronosSuperMixedFusionDirector(
                 .replace(Regex("[^a-zA-Z0-9\\u0980-\\u09FF\\u0900-\\u097F]+"), " ")
                 .trim()
             return stripped.split(Regex("\\s+")).count { it.length >= 3 } <= 2
+        }
+
+        /**
+         * Returns true when a narration/subtitle candidate simply echoes back the user's raw prompt
+         * or imperative creation commands (e.g., "Generate a 60s anime video of...").
+         */
+        fun looksLikeRawPromptEcho(candidate: String, rawPrompt: String): Boolean {
+            val c = candidate.trim()
+            if (c.isEmpty()) return true
+            val normC = c.lowercase()
+                .replace(Regex("[^a-z0-9\\u0980-\\u09FF\\u0900-\\u097F]+"), " ")
+                .trim()
+            val normP = rawPrompt.trim().lowercase()
+                .replace(Regex("[^a-z0-9\\u0980-\\u09FF\\u0900-\\u097F]+"), " ")
+                .trim()
+            if (normC.isEmpty()) return true
+            if (normP.isNotEmpty()) {
+                if (normC == normP) return true
+                if (normP.length >= 16 && (normC.contains(normP) || normP.contains(normC) && normC.length >= (normP.length * 0.65).toInt())) {
+                    return true
+                }
+                val cTokens = normC.split(" ").filter { it.length >= 3 }.toSet()
+                val pTokens = normP.split(" ").filter { it.length >= 3 }.toSet()
+                if (cTokens.size >= 4 && pTokens.isNotEmpty()) {
+                    val overlap = cTokens.intersect(pTokens).size.toFloat() / cTokens.size.toFloat()
+                    if (overlap >= 0.72f) return true
+                }
+            }
+            if (PROMPT_COMMAND_VERBS_REGEX.containsMatchIn(c) && (c.contains("video", ignoreCase = true) || c.contains("anime", ignoreCase = true) || c.contains("sec", ignoreCase = true) || c.contains("4k", ignoreCase = true))) {
+                return true
+            }
+            return false
         }
 
         /**
@@ -249,17 +299,21 @@ class ChronosSuperMixedFusionDirector(
                 }
             }
 
-            val scenicSilence = rawPrompt.isNotBlank() && isVisualScenicPromptWithoutStory(rawPrompt)
+            val explicitScript = hasExplicitSpokenScript(rawPrompt)
+            val scenicSilence = rawPrompt.isNotBlank() && !explicitScript && isVisualScenicPromptWithoutStory(rawPrompt)
             val uniqueKeyframeCount = minOf(safeBase.size, MAX_UNIQUE_KEYFRAME_SLOTS).coerceAtLeast(1)
             val seenNarrations = mutableSetOf<String>()
             var lastNarration = ""
 
             return (0 until totalScenes).map { idx ->
-                val src = safeBase[idx % uniqueKeyframeCount]
+                val slotIdx = idx % uniqueKeyframeCount
+                val src = safeBase[slotIdx]
                 val sceneDurMs = exactSceneDurationsMs[idx]
                 val durSec = ((sceneDurMs + 500L) / 1_000L).toInt().coerceAtLeast(1)
                 val chapterNum = chapterBySceneIdx[idx].coerceAtLeast(1)
-                val progress = if (totalScenes <= 1) 0f else idx.toFloat() / (totalScenes - 1).toFloat()
+                val effectiveProgressIdx = if (totalScenes > MAX_UNIQUE_KEYFRAME_SLOTS) idx % MAX_UNIQUE_KEYFRAME_SLOTS else idx
+                val effectiveTotalForAct = if (totalScenes > MAX_UNIQUE_KEYFRAME_SLOTS) MAX_UNIQUE_KEYFRAME_SLOTS else totalScenes
+                val progress = if (effectiveTotalForAct <= 1) 0f else effectiveProgressIdx.toFloat() / (effectiveTotalForAct - 1).toFloat()
                 val actIndex = when {
                     progress < 0.25f -> 0
                     progress < 0.55f -> 1
@@ -267,26 +321,47 @@ class ChronosSuperMixedFusionDirector(
                     else -> 3
                 }
                 val act = FOUR_ACT_ARCS[actIndex]
-                val shotVariation = DISTINCT_SHOT_VARIATIONS[idx % DISTINCT_SHOT_VARIATIONS.size]
+                val variationSlot = if (totalScenes > MAX_UNIQUE_KEYFRAME_SLOTS) idx % MAX_UNIQUE_KEYFRAME_SLOTS else idx
+                val shotVariation = DISTINCT_SHOT_VARIATIONS[variationSlot % DISTINCT_SHOT_VARIATIONS.size]
                 val motion = ROTATING_CAMERA_MOTIONS[(idx + chapterNum) % ROTATING_CAMERA_MOTIONS.size]
 
-                val baseVisualWithGenre = if (src.visualPromptEn.contains(genre.displayLabel, ignoreCase = true)) {
-                    src.visualPromptEn
+                val animeDirective = if (genre == ChronosGenre.ANIME_SAKUGA) {
+                    "cel-shaded high-budget anime cinematography, Makoto Shinkai and Initial D inspired lighting, crisp ink linework, strictly anime illustration (NO photorealistic live action)"
                 } else {
-                    "${src.visualPromptEn}. ${genre.styleLockTokens}"
+                    genre.styleLockTokens
                 }
-                val finalVisual = if (totalScenes <= MAX_UNIQUE_KEYFRAME_SLOTS) {
-                    "$baseVisualWithGenre, $shotVariation, ${act.lightingShift}, ${act.cameraHint}".take(1_600)
+                val masterBibleAnchor = "Consistent hero subject bible across all shots: identical main subject design, color, body silhouette, environment, and lighting continuity matching '$storyTitle'."
+                val baseVisualWithGenre = if (src.visualPromptEn.contains(genre.displayLabel, ignoreCase = true) ||
+                    (genre == ChronosGenre.ANIME_SAKUGA && src.visualPromptEn.contains("cel-shaded", ignoreCase = true))
+                ) {
+                    "${src.visualPromptEn}. $masterBibleAnchor"
                 } else {
-                    baseVisualWithGenre.take(1_600)
+                    "$animeDirective. $masterBibleAnchor ${src.visualPromptEn}"
                 }
+                val finalVisual = "$baseVisualWithGenre, $shotVariation, ${act.lightingShift}, ${act.cameraHint}".take(4_000)
 
-                val wordBudget = ((sceneDurMs / 1_000.0) * 2.1).toInt().coerceIn(5, 22)
-                val candidateNarration = if (voiceoverMuted || scenicSilence) {
+                val isExplicitVoiceScript = explicitScript || src.audioMode in setOf(
+                    ChronosAudioMode.VOICE_ACTING_SCRIPT,
+                    ChronosAudioMode.DIALOGUE
+                )
+                val wordBudget = if (isExplicitVoiceScript) {
+                    ((sceneDurMs / 1_000.0) * 3.0).toInt().coerceIn(24, 90)
+                } else {
+                    ((sceneDurMs / 1_000.0) * 2.1).toInt().coerceIn(5, 30)
+                }
+                val srcNonSpoken = src.audioMode in setOf(
+                    ChronosAudioMode.SCENIC_AMBIENT,
+                    ChronosAudioMode.PURE_SFX_AMBIENT,
+                    ChronosAudioMode.SILENT
+                )
+                val candidateNarration = if (voiceoverMuted || scenicSilence || (srcNonSpoken && !isExplicitVoiceScript)) {
                     ""
                 } else {
                     val cleaned = NarrationSanitizer.cleanNarrationForSpeech(src.narrationText)
-                    if (cleaned.isBlank() || looksLikeCameraDirectionOnly(cleaned)) {
+                    if (cleaned.isBlank() ||
+                        looksLikeCameraDirectionOnly(cleaned) ||
+                        looksLikeRawPromptEcho(cleaned, rawPrompt)
+                    ) {
                         ""
                     } else {
                         trimToWordBudget(cleaned, wordBudget)
@@ -315,10 +390,11 @@ class ChronosSuperMixedFusionDirector(
                     NarrationSanitizer.sanitizeForSubtitle(trimToWordBudget(subSource, wordBudget), MAX_SUBTITLE_CHARS)
                 }
 
-                val resolvedShotAudioMode = if (voiceoverMuted || scenicSilence || uniqueNarration.isBlank()) {
-                    ChronosAudioMode.SCENIC_AMBIENT
-                } else {
-                    src.audioMode
+                val resolvedShotAudioMode = when {
+                    voiceoverMuted -> ChronosAudioMode.SCENIC_AMBIENT
+                    scenicSilence -> if (src.audioMode in setOf(ChronosAudioMode.PURE_SFX_AMBIENT, ChronosAudioMode.SILENT)) src.audioMode else ChronosAudioMode.SCENIC_AMBIENT
+                    uniqueNarration.isBlank() -> if (src.audioMode in setOf(ChronosAudioMode.PURE_SFX_AMBIENT, ChronosAudioMode.SILENT)) src.audioMode else ChronosAudioMode.SCENIC_AMBIENT
+                    else -> src.audioMode
                 }
 
                 CinemaScene(

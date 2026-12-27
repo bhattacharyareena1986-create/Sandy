@@ -26,7 +26,8 @@ import {
   type ChatCompletionRequestBody,
   type GatewayEnv
 } from "./providers.js";
-import { DEFAULT_PRIORITY_ORDER, DEPRECATION_ALIASES, FREE_MODEL_REGISTRY } from "./registry.js";
+import { discoverLiveModels, sharedDeadModelStore } from "./discovery.js";
+import { DEFAULT_PRIORITY_ORDER, DEPRECATION_ALIASES } from "./registry.js";
 import { buildCorsHeaders, jsonResponse } from "./security.js";
 import {
   buildVerificationHeaders,
@@ -71,6 +72,14 @@ import {
   handlePostFusionRoute
 } from "./fusion/handlers.js";
 import type { FusionHandoffRequestBody, OmniRouteRequestBody } from "./fusion/types.js";
+import { handlePostQaAudit, type QaAuditRequestBody } from "./qa_audit.js";
+import {
+  handleGetQaAutoFixStatus,
+  handlePostQaAutoFix,
+  handlePostQaAutoFixStep,
+  type AutoFixRequestBody,
+  type AutoFixStepRequestBody
+} from "./github_autofix.js";
 
 export interface WorkerHandleOptions extends FailoverRuntimeOptions {
   jwksCache?: JwksCache;
@@ -152,6 +161,11 @@ export async function handleGatewayRequest(
     path === "/v1/fusion/models" ||
     path === "/v1/fusion/route" ||
     path === "/v1/fusion/handoff" ||
+    path === "/v1/qa/audit" ||
+    path === "/v1/qa/autofix" ||
+    path === "/v1/qa/autofix/start" ||
+    path === "/v1/qa/autofix/step" ||
+    path === "/v1/qa/autofix/status" ||
     isVideoJobRoute;
 
   if (!isProtectedRoute) {
@@ -177,6 +191,10 @@ export async function handleGatewayRequest(
       path === "/v1/image/evaluate" ||
       path === "/v1/fusion/route" ||
       path === "/v1/fusion/handoff" ||
+      path === "/v1/qa/audit" ||
+      path === "/v1/qa/autofix" ||
+      path === "/v1/qa/autofix/start" ||
+      path === "/v1/qa/autofix/step" ||
       isVideoJobRoute);
 
   const authResult = await runVerificationPipeline(request, env, {
@@ -294,16 +312,34 @@ export async function handleGatewayRequest(
   }
 
   if (method === "GET" && path === "/v1/models") {
+    const forceRefresh = url.searchParams.get("refresh") === "true";
+    const includeDead = url.searchParams.get("include_dead") === "true";
     const configuredSet = new Set(listConfiguredProviders(env));
+    const nowMs = (options.nowFn ?? Date.now)();
+    const discovery = await discoverLiveModels(env, {
+      forceRefresh,
+      fetchFn: options.fetchFn,
+      nowFn: options.nowFn
+    });
+    const visibleModels = includeDead
+      ? discovery.models
+      : discovery.models.filter((entry) => !sharedDeadModelStore.isDead(entry.provider, entry.id, nowMs));
     return jsonResponse(
       {
         object: "list",
         free_tier_only: true,
         unlimited_free_access: true,
-        updated_at: new Date().toISOString(),
+        updated_at: discovery.updatedAt,
+        discovery_mode: discovery.cacheHit ? "cached_live" : "live_merged",
+        cache_hit: discovery.cacheHit,
+        cache_ttl_seconds: discovery.cacheTtlSeconds,
+        added_models: discovery.addedModels,
+        pruned_models: discovery.prunedModels,
+        dead_cooldown_models: discovery.deadCooldownModels,
+        provider_discovery: discovery.providerStatuses,
         failover_chain: DEFAULT_PRIORITY_ORDER,
         deprecation_aliases: DEPRECATION_ALIASES,
-        data: FREE_MODEL_REGISTRY.map((entry) => ({
+        data: visibleModels.map((entry) => ({
           id: entry.id,
           object: "model",
           owned_by: entry.provider,
@@ -314,6 +350,7 @@ export async function handleGatewayRequest(
           context_window: entry.contextWindow,
           free_tier: true,
           available: configuredSet.has(entry.provider),
+          dead_cooldown: sharedDeadModelStore.isDead(entry.provider, entry.id, nowMs),
           aliases: entry.aliases ?? []
         }))
       },
@@ -586,6 +623,70 @@ export async function handleGatewayRequest(
       );
     }
     return handlePostImageEvaluate(body, env, authHeaders, options);
+  }
+
+  if (method === "POST" && path === "/v1/qa/audit") {
+    let body: QaAuditRequestBody;
+    try {
+      body = (await request.json()) as QaAuditRequestBody;
+    } catch {
+      return jsonResponse(
+        { error: { message: "Request body must be valid JSON.", type: "invalid_request_error" } },
+        400,
+        authHeaders
+      );
+    }
+    return handlePostQaAudit(body, env, authHeaders, options);
+  }
+
+  if (method === "POST" && (path === "/v1/qa/autofix" || path === "/v1/qa/autofix/start")) {
+    let body: AutoFixRequestBody;
+    try {
+      body = (await request.json()) as AutoFixRequestBody;
+    } catch {
+      return jsonResponse(
+        { error: { message: "Request body must be valid JSON.", type: "invalid_request_error" } },
+        400,
+        authHeaders
+      );
+    }
+    return handlePostQaAutoFix(
+      body,
+      env,
+      request.headers.get("X-GitHub-Token"),
+      authHeaders,
+      options
+    );
+  }
+
+  if (method === "POST" && path === "/v1/qa/autofix/step") {
+    let body: AutoFixStepRequestBody;
+    try {
+      body = (await request.json()) as AutoFixStepRequestBody;
+    } catch {
+      return jsonResponse(
+        { error: { message: "Request body must be valid JSON.", type: "invalid_request_error" } },
+        400,
+        authHeaders
+      );
+    }
+    return handlePostQaAutoFixStep(
+      body,
+      env,
+      request.headers.get("X-GitHub-Token"),
+      authHeaders,
+      options
+    );
+  }
+
+  if (method === "GET" && path === "/v1/qa/autofix/status") {
+    return handleGetQaAutoFixStatus(
+      url,
+      env,
+      request.headers.get("X-GitHub-Token"),
+      authHeaders,
+      options
+    );
   }
 
   return jsonResponse(

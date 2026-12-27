@@ -2,7 +2,6 @@ package com.example.multimodal.image
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import com.example.di.AppContainer
 import com.example.models.HostingProvider
 import com.example.multimodal.DirectorJsonRepair
@@ -47,9 +46,10 @@ class VisionQualityRefiner(
         originalPrompt: String,
         qualityRubric: String? = null
     ): VisionAuditCritique = withContext(Dispatchers.IO) {
+        val pbrBase = LuminaSuperMixedFusionDirector.enrichPhysicalMaterialPbr(originalPrompt)
         val fallback = VisionAuditCritique(
-            detectedDefects = "General micro-contrast and lighting refinement",
-            upgradedPrompt = "$originalPrompt, enhanced micro-detail sharpness, balanced studio rim lighting, corrected anatomy and crisp typography, photorealistic editorial grade",
+            detectedDefects = "Micro-contrast, surface PBR relief, lighting separation, and artifact cleanup",
+            upgradedPrompt = "$pbrBase, enhanced micro-detail sharpness, balanced studio rim lighting, corrected anatomy and crisp typography, photorealistic editorial grade",
             auditorUsed = "Local Refiner",
             qualityScore = 8,
             passesRubric = true
@@ -81,7 +81,7 @@ class VisionQualityRefiner(
                     val reply = adapter.generateChat(
                         ProviderRequest(
                             model = model,
-                            prompt = "Original prompt: \"$originalPrompt\".$rubricClause Audit this image for visual defects, anatomy, text spelling, lighting, and framing, score it 1-10, and return a stronger corrective image prompt.",
+                            prompt = "Original prompt: \"$originalPrompt\".$rubricClause Audit this image strictly across 5 points: (1) subject fidelity & tactile PBR material grain, (2) anatomy/geometry & crisp edges, (3) text spelling & legibility, (4) studio lighting/shadows & depth-of-field, (5) composition & clean high-entropy detail. Score 1-10 and return a stronger corrective prompt.",
                             imageBitmap = bitmap,
                             systemInstruction = AUDITOR_SYSTEM_PROMPT,
                             timeoutMs = 12_000L,
@@ -94,7 +94,37 @@ class VisionQualityRefiner(
             }
             if (geminiCritique != null) return@withContext geminiCritique
 
-            // 2) Try direct Cloudflare Workers AI Llama 3.2 11B Vision if configured
+            // 2) Try Smart Gateway vision-capable model when configured
+            val gatewayCritique = withTimeoutOrNull(14_000L) {
+                runCatching {
+                    val container = AppContainer.getInstance(context)
+                    if (!container.providerManager.isSmartGatewayActive()) return@runCatching null
+                    val adapter = container.smartGatewayAdapter
+                    val visionModel = container.modelRegistry
+                        .getAllModels()
+                        .firstOrNull {
+                            !it.isRetired &&
+                                it.supportedModalities.contains(com.example.models.ModelModality.VISION) &&
+                                container.providerManager.isProviderConfirmedOnGateway(it.hostingProvider)
+                        } ?: return@runCatching null
+
+                    val reply = adapter.generateChat(
+                        ProviderRequest(
+                            model = visionModel,
+                            prompt = "Original prompt: \"$originalPrompt\".$rubricClause Audit this image strictly across 5 points: (1) subject fidelity & tactile PBR material grain, (2) anatomy/geometry & crisp edges, (3) text spelling & legibility, (4) studio lighting/shadows & depth-of-field, (5) composition & clean high-entropy detail. Score 1-10 and return a stronger corrective prompt.",
+                            imageBitmap = bitmap,
+                            systemInstruction = AUDITOR_SYSTEM_PROMPT,
+                            timeoutMs = 12_000L,
+                            maxOutputTokens = 768,
+                            jsonOutputMode = true
+                        )
+                    ).text
+                    parseCritique(reply, "Gateway Vision (${visionModel.modelName.take(24)})", fallback)
+                }.getOrNull()
+            }
+            if (gatewayCritique != null) return@withContext gatewayCritique
+
+            // 3) Try direct Cloudflare Workers AI Llama 3.2 11B Vision if configured
             val container = AppContainer.getInstance(context)
             val accountId = container.credentialStore.getCloudflareAccountId()?.trim().orEmpty()
             val cfToken = container.credentialStore.getCloudflareAiToken()?.trim().orEmpty()
@@ -170,26 +200,24 @@ class VisionQualityRefiner(
         )
     }
 
-    private fun decodeScaledBitmap(file: File, maxDim: Int): Bitmap? = runCatching {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(file.absolutePath, bounds)
-        var sample = 1
-        while (bounds.outWidth / sample > maxDim || bounds.outHeight / sample > maxDim) sample *= 2
-        BitmapFactory.decodeFile(file.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample })
-    }.getOrNull()
+    private fun decodeScaledBitmap(file: File, maxDim: Int): Bitmap? =
+        BoundedBitmapDecoder.decodeBoundedFile(file, maxEdgePx = maxDim)
 
     companion object {
         const val CF_VISION_MODEL = "@cf/meta/llama-3.2-11b-vision-instruct"
         const val AUTO_RETRY_SCORE_THRESHOLD = 7
         const val MAX_AUTO_RETRIES = 1
+        const val FIVE_POINT_CRITIQUE_RUBRIC =
+            "5-point audit: (1) subject & PBR material realism, (2) anatomy & crisp edges, (3) text spelling, (4) studio lighting & contact shadows, (5) composition & exposure clarity."
 
         private val AUDITOR_SYSTEM_PROMPT = """
-            You are the Stage-3 Vision Quality Auditor inside LUMINA APEX-X.
-            Inspect the generated image and respond with ONLY a raw JSON object:
+            You are the Stage-3 5-Point Vision Quality Auditor inside LUMINA APEX-X.
+            Evaluate: (1) Subject & tactile PBR materials, (2) Anatomy/edges, (3) Text spelling, (4) Lighting/shadows, (5) Composition & zero compression blur.
+            Respond with ONLY a raw JSON object:
             {
               "quality_score": 8,
               "passes_rubric": true,
-              "detected_defects": "Concise 1-line summary of issues (anatomy, text, lighting, composition)",
+              "detected_defects": "Concise 1-line 5-point defect summary (materials, anatomy, text, lighting, composition)",
               "upgraded_prompt": "Improved, ultra-detailed English prompt fixing every defect while preserving the user's intent"
             }
         """.trimIndent()

@@ -163,21 +163,53 @@ class LuminaSuperMixedFusionDirector(
                 .joinToString(", ")
         }
 
+        private val MATERIAL_SURFACE_REGEX = Regex(
+            """(?i)\b(?:paper|cardstock|parchment|vellum|cotton\s+rag|origami|watercolor\s+sheet|ultramarine|ultra\s+marine|cobalt|pigment|matte\s+sheet|linen|silk|velvet|leather|ceramic|porcelain|brushed\s+metal|metallic\s+foil|woodgrain|marble|granite|stone\s+slab|canvas\s+texture|fabric\s+swatch)\b"""
+        )
+        private val ULTRAMARINE_PIGMENT_REGEX = Regex(
+            """(?i)\b(?:ultramarine|ultra\s*marine)\b"""
+        )
+
+        fun hasPhysicalMaterialIntent(prompt: String): Boolean =
+            MATERIAL_SURFACE_REGEX.containsMatchIn(prompt)
+
+        fun enrichPhysicalMaterialPbr(prompt: String): String {
+            val clean = prompt.trim()
+            if (clean.isEmpty() || !hasPhysicalMaterialIntent(clean)) return clean
+            if (clean.contains("raking 35-degree softbox", ignoreCase = true) ||
+                clean.contains("cellulose fiber", ignoreCase = true)
+            ) {
+                return clean.take(MAX_USER_PROMPT_CHARS)
+            }
+            val pigmentClause = if (ULTRAMARINE_PIGMENT_REGEX.containsMatchIn(clean)) {
+                "rich deep Lapis Ultramarine pigment dispersion (#120A8F to #1D39C4), tactile 300gsm heavyweight cotton-rag cellulose fiber micro-texture, subtle natural sheet edge curl and organic deckled bevel"
+            } else {
+                "authentic tactile PBR micro-surface grain, crisp physical material bevels and natural surface roughness"
+            }
+            return "$clean, 85mm macro studio product photography, $pigmentClause, angled raking 35-degree softbox key light with gentle ambient occlusion tabletop contact shadow, crisp unclipped highlights, zero flat solid CGI color fill"
+                .take(MAX_USER_PROMPT_CHARS)
+        }
+
         fun buildEnrichedPrompt(
             baseMasterPrompt: String,
             rawPrompt: String,
             styleHint: String?,
             genre: LuminaAestheticGenre
         ): String {
+            val chosen = baseMasterPrompt.trim().ifBlank { rawPrompt.trim() }
             if (isAutoExactMode(styleHint)) {
-                val chosen = baseMasterPrompt.trim().ifBlank { rawPrompt.trim() }
-                return chosen.take(MAX_USER_PROMPT_CHARS)
+                val withPbr = if (hasPhysicalMaterialIntent(chosen) || hasPhysicalMaterialIntent(rawPrompt)) {
+                    enrichPhysicalMaterialPbr(chosen)
+                } else {
+                    chosen
+                }
+                return withPbr.take(MAX_USER_PROMPT_CHARS)
             }
             if (genre == LuminaAestheticGenre.AUTO || genre.styleLockTokens.isBlank()) {
-                return baseMasterPrompt.trim().ifBlank { rawPrompt.trim() }.take(MAX_USER_PROMPT_CHARS)
+                return enrichPhysicalMaterialPbr(chosen).take(MAX_USER_PROMPT_CHARS)
             }
             // Keep user subject details FIRST in masterPromptEn
-            val base = baseMasterPrompt.trim().ifBlank { rawPrompt.trim() }
+            val base = enrichPhysicalMaterialPbr(chosen)
             return if (base.contains(genre.displayLabel.take(6), ignoreCase = true)) {
                 base
             } else {
@@ -264,12 +296,13 @@ class LuminaSuperMixedFusionDirector(
                 )
             }
 
-            // Auto / Thinking balances genre strength and speed
+            // Auto / Thinking prioritizes FLUX.2-dev flagship and genre strength
             return listOf(
                 genre.preferredCloudflareModel,
+                ImageProviderRouter.CF_FLUX_2_DEV,
                 ImageProviderRouter.CF_FLUX_KLEIN_9B,
-                ImageProviderRouter.CF_FLUX_KLEIN,
                 ImageProviderRouter.CF_LUCID_ORIGIN,
+                ImageProviderRouter.CF_FLUX_KLEIN,
                 ImageProviderRouter.CF_PHOENIX,
                 ImageProviderRouter.CF_FLUX_SCHNELL
             ).distinct()

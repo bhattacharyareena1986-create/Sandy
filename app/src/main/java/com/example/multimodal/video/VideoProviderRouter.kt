@@ -1,9 +1,13 @@
 package com.example.multimodal.video
 
 import android.content.Context
+import com.example.media.MediaExportHelper
 import com.example.media.NeuralVideoClient
+import com.example.providers.GatewayAuthCredential
+import com.example.providers.SmartGatewayAdapter
 import com.example.security.SecureCredentialStore
 import java.io.File
+import java.util.UUID
 
 data class RoutedVideoOutput(
     val file: File,
@@ -17,19 +21,35 @@ data class RoutedVideoOutput(
 /**
  * Stage 2: Unified Multi-Engine Video Router behind CHRONOS APEX-V.
  *
- *  - Path A1 (Native Google `gemini-omni-1.2-flash` Interactions API, <=15s or Extend via `previousInteractionId`):
- *    Used when a paid Gemini API key is configured. On Free Tier / 403 / 400 / 429 billing-required errors,
- *    surfaces an honest badge and seamlessly falls back to Path B.
- *  - Path A2 (BYOK Neural Video Endpoint, <=15s): Used when custom BYOK endpoint + key are configured
- *    (Replicate / fal.ai / Runway / Kling).
- *  - Path B ($0.00 Free 24fps Chronos Super-Mixed Cinema Engine): Default for $0.00 free mode,
- *    fallback on billing/quota rejection, and mandatory for 1 min – 10 min videos.
+ *  - Path A1 (Smart Gateway `/v1/video/jobs`, multi-clip neural chaining up to 60s):
+ *    Routes through Cloudflare Smart Gateway (free Hugging Face `Lightricks/LTX-2.5` / `Wan2.2`,
+ *    GA `veo-3.1-generate-001`, or `gemini-omni-1.2-flash`), chaining sequential segments using
+ *    extracted last-frame PNG + hero reference continuity and stitching via [VideoRenderPipeline.appendMp4FilesSequential].
+ *  - Path A2 (Native Google `gemini-omni-1.2-flash` Interactions API, multi-clip chaining up to 60s):
+ *    Chains `previousInteractionId` + last-frame PNG when a paid Gemini API key is configured.
+ *  - Path A3 (BYOK Neural Video Endpoint, multi-clip chaining up to 60s):
+ *    Chains custom BYOK endpoints (Replicate / fal.ai / Runway / Kling) with I2V last-frame continuity.
+ *  - Path B ($0.00 Free 24fps Chronos Super-Mixed Cinema Engine): Honest fallback when no live neural
+ *    provider succeeds or for >60s (up to 10 min) long-form productions.
  */
 class VideoProviderRouter(
     private val context: Context,
     private val credentialStore: SecureCredentialStore,
-    private val storyboardRenderer: StoryboardMp4Renderer
+    private val storyboardRenderer: StoryboardMp4Renderer,
+    private val gatewayBaseUrlProvider: () -> String = { "" },
+    private val authCredentialProvider: (suspend (forceRefresh: Boolean) -> GatewayAuthCredential?)? = null
 ) {
+
+    private suspend fun resolveGatewayCredential(forceRefresh: Boolean = false): GatewayAuthCredential? {
+        val masterToken = credentialStore.getGatewayClientToken()?.trim().orEmpty()
+        if (masterToken.isNotEmpty()) {
+            return GatewayAuthCredential(
+                token = masterToken,
+                authMode = SmartGatewayAdapter.AUTH_MODE_MASTER_TOKEN
+            )
+        }
+        return authCredentialProvider?.invoke(forceRefresh)?.takeIf { it.token.isNotBlank() }
+    }
 
     suspend fun routeAndRender(
         plan: CinemaProductionPlan,
@@ -44,13 +64,6 @@ class VideoProviderRouter(
         voiceoverMuted: Boolean = false,
         onStage: suspend (status: String, progress: Int, message: String) -> Unit
     ): Result<RoutedVideoOutput> {
-        val neuralPrompt = buildString {
-            append(plan.scenes.firstOrNull()?.visualPromptEn ?: plan.title)
-            append(" | Camera: ")
-            append(plan.scenes.firstOrNull()?.cameraMotion?.wireName ?: "PUSH_IN")
-            append(" | Style: ")
-            append(plan.visualStyleLock)
-        }
         val refs = buildList {
             if (!referenceImagePath.isNullOrBlank()) add(referenceImagePath)
             referenceImagePaths.forEach { if (it.isNotBlank() && it !in this) add(it) }
@@ -58,40 +71,111 @@ class VideoProviderRouter(
         var fellBackFromNeural = false
         var fallbackBanner: String? = null
 
-        // Path A1: Native Google gemini-omni-1.2-flash Interactions API (<=15s or Extend up to 30s)
+        val segmentPlan = buildNeuralSegmentPlan(
+            plan = plan,
+            totalDurationSec = durationSeconds,
+            maxClipSec = MAX_NEURAL_CLIP_SEC
+        )
+
+        // Path A1: Smart Gateway Neural Video Routing (HF LTX-2.5 / Wan2.2 / Veo 3.1 GA / Gemini Omni, up to 60s chained)
+        val gatewayBase = gatewayBaseUrlProvider().trim().trimEnd('/')
+        val canTryGateway = durationSeconds <= MAX_NEURAL_CHAIN_DURATION_SEC &&
+            gatewayBase.startsWith("https://", ignoreCase = true) &&
+            resolveGatewayCredential(false) != null
+        if (canTryGateway) {
+            onStage("RENDERING_MP4", 16, "Routing ${durationSeconds}s across ${segmentPlan.size} Smart Gateway neural segment(s)...")
+            val gwClient = NeuralVideoClient(context, { null }, { null })
+            val chainRes = runChainedNeuralSegments(
+                segments = segmentPlan,
+                heroRefs = refs,
+                initialInteractionId = previousInteractionId,
+                engineLabel = "Smart Gateway Neural Video"
+            ) { segIdx, seg, segRefs, prevId ->
+                val basePct = 16 + (segIdx * 70) / segmentPlan.size.coerceAtLeast(1)
+                val res = gwClient.generateGatewayVideoClip(
+                    gatewayBaseUrl = gatewayBase,
+                    credentialProvider = { force -> resolveGatewayCredential(force) },
+                    prompt = seg.prompt,
+                    aspectRatio = aspectRatio,
+                    durationSeconds = seg.durationSec,
+                    freePlanMode = true,
+                    referenceImagePaths = segRefs,
+                    previousInteractionId = prevId,
+                    onProgress = { pct, msg ->
+                        val scaled = (basePct + ((pct - 15) * 0.7f / segmentPlan.size.coerceAtLeast(1)).toInt()).coerceIn(16, 94)
+                        onStage("RENDERING_MP4", scaled, "Clip ${segIdx + 1}/${segmentPlan.size}: $msg")
+                    }
+                )
+                res.map { out -> ChainedClipOutput(out.file, out.interactionId, "${out.provider} (${out.modelId})") }
+            }
+            if (chainRes.isSuccess) {
+                val out = chainRes.getOrThrow()
+                return Result.success(
+                    RoutedVideoOutput(
+                        file = out.file,
+                        backendLabel = out.backendLabel,
+                        usedSilentFallbackToStoryboard = false,
+                        usedSingleKeyframeFallback = false,
+                        omniInteractionId = out.interactionId
+                    )
+                )
+            } else {
+                val errMsg = chainRes.exceptionOrNull()?.localizedMessage.orEmpty()
+                fellBackFromNeural = true
+                fallbackBanner = if (NeuralVideoClient.isBillingOrAccessRejection(errMsg)) {
+                    NeuralVideoClient.BILLING_FALLBACK_BADGE
+                } else {
+                    "Smart Gateway neural render unavailable ($errMsg) — using 24fps Chronos Cinema Engine"
+                }
+                onStage("GENERATING_FRAMES", 16, fallbackBanner)
+            }
+        }
+
+        // Path A2: Direct Native Google gemini-omni-1.2-flash Interactions API (multi-clip chaining up to 60s)
         val paidGeminiKey = credentialStore.getPaidGeminiKey()?.trim().orEmpty()
             .ifEmpty { credentialStore.getApiKey(com.example.models.HostingProvider.GEMINI_PLATFORM_DIRECT)?.trim().orEmpty() }
-        val maxOmniDuration = if (!previousInteractionId.isNullOrBlank()) 30 else 15
-        if (durationSeconds <= maxOmniDuration && paidGeminiKey.isNotEmpty()) {
-            onStage("RENDERING_MP4", 16, "Routing to Gemini Omni 1.2 Flash...")
+        if (durationSeconds <= MAX_NEURAL_CHAIN_DURATION_SEC && paidGeminiKey.isNotEmpty()) {
+            onStage("RENDERING_MP4", 16, "Routing ${durationSeconds}s across ${segmentPlan.size} Gemini Omni 1.2 Flash clip(s)...")
             val omniClient = NeuralVideoClient(
                 context = context,
                 endpointProvider = { null },
                 apiKeyProvider = { null }
             )
-            val omniRes = omniClient.generateGeminiOmniClip(
-                prompt = neuralPrompt,
-                aspectRatio = aspectRatio,
-                durationSeconds = durationSeconds.coerceIn(3, 15),
-                geminiApiKey = paidGeminiKey,
-                resolution = "720p",
-                referenceImagePaths = refs.take(6),
-                previousInteractionId = previousInteractionId,
-                onProgress = { pct, msg -> onStage("RENDERING_MP4", pct, msg) }
-            )
-            if (omniRes.isSuccess) {
-                val out = omniRes.getOrThrow()
+            val chainRes = runChainedNeuralSegments(
+                segments = segmentPlan,
+                heroRefs = refs,
+                initialInteractionId = previousInteractionId,
+                engineLabel = "Gemini Omni 1.2 Flash"
+            ) { segIdx, seg, segRefs, prevId ->
+                val basePct = 16 + (segIdx * 70) / segmentPlan.size.coerceAtLeast(1)
+                val res = omniClient.generateGeminiOmniClip(
+                    prompt = seg.prompt,
+                    aspectRatio = aspectRatio,
+                    durationSeconds = seg.durationSec.coerceIn(3, MAX_NEURAL_CLIP_SEC),
+                    geminiApiKey = paidGeminiKey,
+                    resolution = "720p",
+                    referenceImagePaths = segRefs.take(6),
+                    previousInteractionId = prevId,
+                    onProgress = { pct, msg ->
+                        val scaled = (basePct + ((pct - 15) * 0.7f / segmentPlan.size.coerceAtLeast(1)).toInt()).coerceIn(16, 94)
+                        onStage("RENDERING_MP4", scaled, "Clip ${segIdx + 1}/${segmentPlan.size}: $msg")
+                    }
+                )
+                res.map { out -> ChainedClipOutput(out.file, out.interactionId.ifBlank { null }, "Gemini Omni 1.2 Flash") }
+            }
+            if (chainRes.isSuccess) {
+                val out = chainRes.getOrThrow()
                 return Result.success(
                     RoutedVideoOutput(
                         file = out.file,
-                        backendLabel = "Gemini Omni 1.2 Flash",
+                        backendLabel = out.backendLabel,
                         usedSilentFallbackToStoryboard = false,
                         usedSingleKeyframeFallback = false,
-                        omniInteractionId = out.interactionId.ifBlank { null }
+                        omniInteractionId = out.interactionId
                     )
                 )
             } else {
-                val errMsg = omniRes.exceptionOrNull()?.localizedMessage.orEmpty()
+                val errMsg = chainRes.exceptionOrNull()?.localizedMessage.orEmpty()
                 fellBackFromNeural = true
                 fallbackBanner = if (NeuralVideoClient.isBillingOrAccessRejection(errMsg)) {
                     NeuralVideoClient.BILLING_FALLBACK_BADGE
@@ -102,26 +186,40 @@ class VideoProviderRouter(
             }
         }
 
-        // Path A2: BYOK Neural Video Endpoint
-        val canUseNeuralByok = durationSeconds <= 15 && credentialStore.hasByokVideoConfig()
+        // Path A3: BYOK Neural Video Endpoint (multi-clip chaining up to 60s)
+        val canUseNeuralByok = durationSeconds <= MAX_NEURAL_CHAIN_DURATION_SEC && credentialStore.hasByokVideoConfig()
         if (canUseNeuralByok) {
-            onStage("RENDERING_MP4", 18, "Routing to BYOK Neural Video engine...")
+            onStage("RENDERING_MP4", 18, "Routing ${durationSeconds}s to BYOK Neural Video engine (${segmentPlan.size} clip(s))...")
             val client = NeuralVideoClient(
                 context = context,
                 endpointProvider = { credentialStore.getByokVideoEndpoint() },
                 apiKeyProvider = { credentialStore.getByokVideoKey() }
             )
-            val res = client.generateClip(
-                prompt = neuralPrompt,
-                aspectRatio = aspectRatio,
-                durationSeconds = durationSeconds.coerceIn(5, 15),
-                onProgress = { pct, msg -> onStage("RENDERING_MP4", pct, msg) }
-            )
-            if (res.isSuccess) {
+            val chainRes = runChainedNeuralSegments(
+                segments = segmentPlan,
+                heroRefs = refs,
+                initialInteractionId = previousInteractionId,
+                engineLabel = "Neural Video (BYOK)"
+            ) { segIdx, seg, segRefs, _ ->
+                val basePct = 18 + (segIdx * 68) / segmentPlan.size.coerceAtLeast(1)
+                val res = client.generateClip(
+                    prompt = seg.prompt,
+                    aspectRatio = aspectRatio,
+                    durationSeconds = seg.durationSec.coerceIn(4, MAX_NEURAL_CLIP_SEC),
+                    referenceImagePath = segRefs.firstOrNull(),
+                    onProgress = { pct, msg ->
+                        val scaled = (basePct + ((pct - 15) * 0.7f / segmentPlan.size.coerceAtLeast(1)).toInt()).coerceIn(18, 94)
+                        onStage("RENDERING_MP4", scaled, "Clip ${segIdx + 1}/${segmentPlan.size}: $msg")
+                    }
+                )
+                res.map { f -> ChainedClipOutput(f, null, "Neural Video (BYOK)") }
+            }
+            if (chainRes.isSuccess) {
+                val out = chainRes.getOrThrow()
                 return Result.success(
                     RoutedVideoOutput(
-                        file = res.getOrThrow(),
-                        backendLabel = "Neural Video (BYOK)",
+                        file = out.file,
+                        backendLabel = out.backendLabel,
                         usedSilentFallbackToStoryboard = false,
                         usedSingleKeyframeFallback = false
                     )
@@ -133,6 +231,7 @@ class VideoProviderRouter(
             }
         }
 
+        // Path B: $0.00 Chronos Super-Mixed Storyboard-to-Cinema Fallback
         val mp4Res = storyboardRenderer.render(
             plan = plan,
             aspectRatio = aspectRatio,
@@ -153,4 +252,140 @@ class VideoProviderRouter(
             )
         }
     }
+
+    private data class ChainedClipOutput(
+        val file: File,
+        val interactionId: String? = null,
+        val backendLabel: String
+    )
+
+    private suspend fun runChainedNeuralSegments(
+        segments: List<NeuralSegmentSpec>,
+        heroRefs: List<String>,
+        initialInteractionId: String?,
+        engineLabel: String,
+        generator: suspend (index: Int, seg: NeuralSegmentSpec, refs: List<String>, prevId: String?) -> Result<ChainedClipOutput>
+    ): Result<ChainedClipOutput> {
+        val clipFiles = mutableListOf<File>()
+        val tempFrameFiles = mutableListOf<File>()
+        var lastInteractionId = initialInteractionId
+        var lastFramePath: String? = null
+        var lastBackendLabel = engineLabel
+
+        try {
+            for ((idx, seg) in segments.withIndex()) {
+                val segRefs = buildList {
+                    lastFramePath?.takeIf { it.isNotBlank() }?.let { add(it) }
+                    heroRefs.forEach { if (it !in this) add(it) }
+                }.take(6)
+
+                val res = generator(idx, seg, segRefs, lastInteractionId)
+                if (res.isFailure) {
+                    clipFiles.forEach { runCatching { it.delete() } }
+                    return Result.failure(res.exceptionOrNull() ?: IllegalStateException("Neural clip $idx failed"))
+                }
+                val out = res.getOrThrow()
+                clipFiles.add(out.file)
+                if (!out.interactionId.isNullOrBlank()) lastInteractionId = out.interactionId
+                if (out.backendLabel.isNotBlank()) lastBackendLabel = out.backendLabel
+
+                if (idx + 1 < segments.size) {
+                    val frameOut = File(context.cacheDir, "chain_frame_${UUID.randomUUID()}.png")
+                    val extracted = NeuralVideoClient.extractLastFramePngFile(out.file, frameOut)
+                    if (extracted != null) {
+                        tempFrameFiles.add(extracted)
+                        lastFramePath = extracted.absolutePath
+                    }
+                }
+            }
+
+            if (clipFiles.isEmpty()) {
+                return Result.failure(IllegalStateException("No neural clips produced."))
+            }
+            if (clipFiles.size == 1) {
+                return Result.success(
+                    ChainedClipOutput(
+                        file = clipFiles.first(),
+                        interactionId = lastInteractionId,
+                        backendLabel = lastBackendLabel
+                    )
+                )
+            }
+
+            val mergedOut = File(
+                MediaExportHelper.videosDir(context),
+                "chronos_neural_chain_${UUID.randomUUID()}.mp4"
+            )
+            VideoRenderPipeline.appendMp4FilesSequential(clipFiles, mergedOut)
+            val validation = StoryboardMp4Renderer.validateMp4Integrity(mergedOut)
+            if (!validation.isValid) {
+                runCatching { mergedOut.delete() }
+                error(validation.reason ?: "Chained neural MP4 stitch failed validation.")
+            }
+            clipFiles.forEach { runCatching { it.delete() } }
+            return Result.success(
+                ChainedClipOutput(
+                    file = mergedOut,
+                    interactionId = lastInteractionId,
+                    backendLabel = "$lastBackendLabel (${segments.size}x Chained)"
+                )
+            )
+        } catch (t: Throwable) {
+            clipFiles.forEach { runCatching { it.delete() } }
+            return Result.failure(t)
+        } finally {
+            tempFrameFiles.forEach { runCatching { it.delete() } }
+        }
+    }
+
+    companion object {
+        const val MAX_NEURAL_CLIP_SEC = 15
+        const val MAX_NEURAL_CHAIN_DURATION_SEC = 60
+
+        data class NeuralSegmentSpec(
+            val segmentIndex: Int,
+            val durationSec: Int,
+            val prompt: String
+        )
+
+        /**
+         * Splits any 5s–60s video request into sequential <=15s neural segments preserving the full
+         * scene & camera arc across clip boundaries for seamless I2V + interaction chaining.
+         */
+        fun buildNeuralSegmentPlan(
+            plan: CinemaProductionPlan,
+            totalDurationSec: Int,
+            maxClipSec: Int = MAX_NEURAL_CLIP_SEC
+        ): List<NeuralSegmentSpec> {
+            val safeTotal = totalDurationSec.coerceIn(5, MAX_NEURAL_CHAIN_DURATION_SEC)
+            val safeMaxClip = maxClipSec.coerceIn(5, 15)
+            val clipCount = ((safeTotal + safeMaxClip - 1) / safeMaxClip).coerceAtLeast(1)
+            val baseClipSec = safeTotal / clipCount
+            val remainder = safeTotal % clipCount
+
+            return (0 until clipCount).map { idx ->
+                val dur = (baseClipSec + if (idx < remainder) 1 else 0).coerceIn(3, safeMaxClip)
+                val matchingScene = plan.scenes.getOrNull(idx % plan.scenes.size.coerceAtLeast(1))
+                val continuityDirective = if (idx == 0) {
+                    "Opening segment"
+                } else {
+                    "Seamless motion continuation from exact final frame of segment $idx"
+                }
+                val segPrompt = buildString {
+                    append(matchingScene?.visualPromptEn ?: plan.title)
+                    append(" | Camera: ").append(matchingScene?.cameraMotion?.wireName ?: "PUSH_IN")
+                    if (plan.visualStyleLock.isNotBlank()) {
+                        append(" | Style: ").append(plan.visualStyleLock)
+                    }
+                    append(" | ").append(continuityDirective)
+                }.take(NeuralVideoClient.MAX_NEURAL_PROMPT_CHARS)
+                NeuralSegmentSpec(
+                    segmentIndex = idx + 1,
+                    durationSec = dur,
+                    prompt = segPrompt
+                )
+            }
+        }
+    }
 }
+

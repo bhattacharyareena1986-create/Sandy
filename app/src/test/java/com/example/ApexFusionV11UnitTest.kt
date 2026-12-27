@@ -70,7 +70,7 @@ class ApexFusionV11UnitTest {
     }
 
     @Test
-    fun `chronos audio mixer decodes 22050hz mono wav resamples to 44100hz stereo and outputs exact 176400 bytes per sec`() {
+    fun `chronos audio mixer decodes 22050hz mono wav resamples to 48000hz stereo and outputs exact 192000 bytes per sec`() {
         // Generate 1.0 second of 22,050 Hz mono 16-bit PCM sine wave WAV
         val srcSampleRate = 22_050
         val srcFrames = srcSampleRate
@@ -105,8 +105,8 @@ class ApexFusionV11UnitTest {
         assertEquals(1, decoded.channels)
         assertEquals(srcFrames, decoded.samples.size)
 
-        val resampled = ChronosAudioMixer.resampleTo44100Stereo(decoded)
-        // 1.0 sec at 44,100 Hz stereo = 44,100 * 2 shorts
+        val resampled = ChronosAudioMixer.resampleTo48000Stereo(decoded)
+        // 1.0 sec at 48,000 Hz stereo = 48,000 * 2 shorts
         assertEquals(ChronosAudioMixer.STANDARD_SAMPLE_RATE * ChronosAudioMixer.STANDARD_CHANNELS, resampled.size)
 
         val sceneDurationsMs = listOf(1_000L, 1_500L, 500L) // 3.0 seconds total
@@ -116,7 +116,7 @@ class ApexFusionV11UnitTest {
             genre = ChronosGenre.ANIME_SAKUGA
         )
         assertEquals(ChronosAudioMixer.BYTES_PER_SECOND * 3, mixedBytes.size)
-        assertEquals(176_400 * 3, mixedBytes.size)
+        assertEquals(192_000 * 3, mixedBytes.size)
     }
 
     @Test

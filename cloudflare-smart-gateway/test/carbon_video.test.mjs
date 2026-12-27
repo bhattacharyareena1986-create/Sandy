@@ -1,7 +1,15 @@
 import assert from "node:assert/strict";
 import { beforeEach, describe, it } from "node:test";
 import { handleGatewayRequest } from "../.test-dist/index.js";
-import { clearVideoJobStoreForTest } from "../.test-dist/video/jobHandler.js";
+import {
+  MAX_IN_ISOLATE_JOBS,
+  clearInIsolateVideoJobStoreOnlyForTest,
+  clearVideoJobStoreForTest,
+  getVideoJobStoreEntryForTest,
+  getVideoJobStoreSizeForTest,
+  setVideoCancelCacheForTest,
+  setVideoJobStoreEntryForTest
+} from "../.test-dist/video/jobHandler.js";
 
 describe("Carbon Fusion Video Intelligence Engine (Worker Gateway Contract)", () => {
   beforeEach(() => {
@@ -654,5 +662,120 @@ describe("Carbon Fusion Video Intelligence Engine (Worker Gateway Contract)", ()
     const planVerifiedJson = await planVerifiedResp.json();
     assert.equal(planVerifiedJson.mode, "LIVE_VIDEO_RENDER");
     assert.equal(planVerifiedJson.recommended_provider, "kling");
+  });
+
+  it("cross-isolate cancel survives cold isolate via caches.default without re-polling upstream", async () => {
+    const edgeCacheMap = new Map();
+    setVideoCancelCacheForTest({
+      async match(key) {
+        const stored = edgeCacheMap.get(String(key));
+        return stored ? stored.clone() : undefined;
+      },
+      async put(key, resp) {
+        edgeCacheMap.set(String(key), resp.clone());
+      }
+    });
+
+    let upstreamPollCount = 0;
+    const env = {
+      ...baseEnv,
+      KLING_API_KEY: "kling_test_secret_123"
+    };
+    const fakeFetch = async (url, init) => {
+      const u = String(url);
+      if (init?.method === "POST" && u.includes("kling")) {
+        return new Response(JSON.stringify({ data: { task_id: "kling_iso_001", task_status: "submitted" } }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" }
+        });
+      }
+      upstreamPollCount += 1;
+      return new Response(JSON.stringify({ data: { task_id: "kling_iso_001", task_status: "processing" } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+    };
+
+    const createResp = await handleGatewayRequest(
+      new Request("https://sandy.workers.dev/v1/video/jobs", {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer test-master-token",
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          prompt: "Slow drone pan over neon rain alley",
+          provider: "kling",
+          duration_sec: 5,
+          aspect_ratio: "16:9",
+          resolution: "720p",
+          confirmPaidRender: true,
+          maxApprovedCostUsd: 5.0
+        })
+      }),
+      env,
+      { fetchFn: fakeFetch }
+    );
+    assert.equal(createResp.status, 202);
+    const created = await createResp.json();
+    assert.ok(created.job_id.startsWith("cfj1_"));
+
+    const cancelResp = await handleGatewayRequest(
+      new Request(`https://sandy.workers.dev/v1/video/jobs/${encodeURIComponent(created.job_id)}/cancel`, {
+        method: "POST",
+        headers: {
+          Authorization: "Bearer test-master-token",
+          "Content-Type": "application/json"
+        },
+        body: "{}"
+      }),
+      env,
+      { fetchFn: fakeFetch }
+    );
+    assert.equal(cancelResp.status, 200);
+    const cancelled = await cancelResp.json();
+    assert.equal(cancelled.status, "CANCELLED");
+    assert.ok(cancelled.cancelled_job_token && cancelled.cancelled_job_token.startsWith("cjtx_"));
+    assert.equal(edgeCacheMap.size, 1);
+
+    // Simulate cold Isolate B where in-isolate RAM Map is completely empty.
+    clearInIsolateVideoJobStoreOnlyForTest();
+    assert.equal(getVideoJobStoreSizeForTest(), 0);
+
+    const pollResp = await handleGatewayRequest(
+      new Request(`https://sandy.workers.dev/v1/video/jobs/${encodeURIComponent(created.job_id)}`, {
+        method: "GET",
+        headers: { Authorization: "Bearer test-master-token" }
+      }),
+      env,
+      { fetchFn: fakeFetch }
+    );
+    assert.equal(pollResp.status, 200);
+    const polled = await pollResp.json();
+    assert.equal(polled.status, "CANCELLED");
+    assert.equal(upstreamPollCount, 0, "Cold isolate MUST NOT re-poll upstream after cancel marker exists");
+  });
+
+  it("inIsolateJobStore enforces bounded 256-entry LRU eviction cap", () => {
+    const total = MAX_IN_ISOLATE_JOBS + 40;
+    for (let i = 0; i < total; i++) {
+      setVideoJobStoreEntryForTest({
+        job_id: `lru_job_${i}`,
+        provider: "carbon_storyboard",
+        model_id: "4d-director-blueprint-v1",
+        mode: "FREE_DIRECTOR_STORYBOARD_MODE",
+        status: "COMPLETED",
+        estimated_cost_usd: 0,
+        resolution: "720p",
+        duration_sec: 8,
+        aspect_ratio: "16:9",
+        created_at: new Date(1_700_000_000_000 + i).toISOString(),
+        updated_at: new Date(1_700_000_000_000 + i).toISOString()
+      });
+    }
+    assert.equal(getVideoJobStoreSizeForTest(), MAX_IN_ISOLATE_JOBS);
+    assert.equal(getVideoJobStoreEntryForTest("lru_job_0"), undefined, "Oldest entry must be evicted");
+    assert.equal(getVideoJobStoreEntryForTest("lru_job_39"), undefined, "Entries 0..39 must be evicted");
+    assert.ok(getVideoJobStoreEntryForTest(`lru_job_${total - 1}`), "Newest entry must remain cached");
   });
 });

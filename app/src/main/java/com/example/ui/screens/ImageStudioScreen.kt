@@ -3,7 +3,6 @@ package com.example.ui.screens
 import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Paint as AndroidPaint
 import android.graphics.Path as AndroidPath
@@ -1584,7 +1583,11 @@ private fun FullScreenImageViewerDialog(
                             .clickable(enabled = !isAuditing) {
                                 isAuditing = true
                                 scope.launch {
-                                    val critique = VisionQualityRefiner(context).critiqueAndUpgrade(file, job.prompt)
+                                    val critique = VisionQualityRefiner(context).critiqueAndUpgrade(
+                                        imageFile = file,
+                                        originalPrompt = job.prompt,
+                                        qualityRubric = VisionQualityRefiner.FIVE_POINT_CRITIQUE_RUBRIC
+                                    )
                                     isAuditing = false
                                     Toast.makeText(
                                         context,
@@ -1742,7 +1745,7 @@ private fun ViewerActionItem(
 }
 
 private fun cropBitmapToRatio(file: File, targetRatio: Float): Bitmap? = runCatching {
-    val src = BitmapFactory.decodeFile(file.absolutePath) ?: return null
+    val src = com.example.multimodal.image.BoundedBitmapDecoder.decodeBoundedFile(file, maxEdgePx = 2048) ?: return null
     val srcRatio = src.width.toFloat() / src.height.toFloat()
     val cropW: Int
     val cropH: Int
@@ -1761,7 +1764,10 @@ private fun cropBitmapToRatio(file: File, targetRatio: Float): Bitmap? = runCatc
 }.getOrNull()
 
 private fun flattenMarkupToBitmap(file: File, strokes: List<List<Offset>>): Bitmap? = runCatching {
-    val src = BitmapFactory.decodeFile(file.absolutePath)?.copy(Bitmap.Config.ARGB_8888, true) ?: return null
+    val decoded = com.example.multimodal.image.BoundedBitmapDecoder.decodeBoundedFile(file, maxEdgePx = 2048) ?: return null
+    val src = decoded.copy(Bitmap.Config.ARGB_8888, true)
+    if (src !== decoded) decoded.recycle()
+    src ?: return null
     val canvas = AndroidCanvas(src)
     val paint = AndroidPaint(AndroidPaint.ANTI_ALIAS_FLAG).apply {
         color = android.graphics.Color.parseColor("#FF1744")

@@ -9,21 +9,22 @@
  * Neurons/429/upstream error/empty bytes and surface `fallback_model_used` in metadata.
  */
 
-import { buildFlux2MultipartInput, detectImageMimeFromBytes, sanitizePromptForModel } from "../../images.js";
+import { buildFlux2MultipartInput, detectImageMimeFromBytes, readImageDimensionsFromBytes, sanitizePromptForModel } from "../../images.js";
 import type { GatewayEnv } from "../../providers.js";
 import type { GeneratedImageArtifact } from "../types.js";
 import { bytesToB64, resolveDimensionsForAspect, stripDataUri, type ImageAdapterGenerateParams, type ImageAdapterResult } from "./adapterTypes.js";
 
 const SCHNELL_FALLBACK_MODEL = "@cf/black-forest-labs/flux-1-schnell";
 
-function extractBytesAndB64(result: unknown): { b64: string; mime: string } | null {
+function extractBytesAndB64(result: unknown): { b64: string; mime: string; width?: number; height?: number } | null {
   if (typeof result === "string" && result.trim().length > 0) {
     const clean = stripDataUri(result);
     try {
       const bin = atob(clean);
       const bytes = new Uint8Array(bin.length);
       for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-      return { b64: clean, mime: detectImageMimeFromBytes(bytes) };
+      const dims = readImageDimensionsFromBytes(bytes);
+      return { b64: clean, mime: detectImageMimeFromBytes(bytes), width: dims?.width, height: dims?.height };
     } catch {
       return null;
     }
@@ -37,7 +38,8 @@ function extractBytesAndB64(result: unknown): { b64: string; mime: string } | nu
   if (result instanceof Uint8Array || result instanceof ArrayBuffer) {
     const bytes = result instanceof Uint8Array ? result : new Uint8Array(result);
     if (bytes.byteLength === 0) return null;
-    return { b64: bytesToB64(bytes), mime: detectImageMimeFromBytes(bytes) };
+    const dims = readImageDimensionsFromBytes(bytes);
+    return { b64: bytesToB64(bytes), mime: detectImageMimeFromBytes(bytes), width: dims?.width, height: dims?.height };
   }
   return null;
 }
@@ -54,7 +56,7 @@ function buildPayloadForModel(
 
   if (modelId.includes("flux-2")) {
     const isKlein = modelId.includes("klein");
-    const steps = Math.max(4, Math.min(28, params.steps ?? (isKlein ? 4 : 20)));
+    const steps = Math.max(4, Math.min(28, params.steps ?? (isKlein ? 4 : 26)));
     return buildFlux2MultipartInput({
       prompt: sanitizedPrompt,
       width,
@@ -107,7 +109,7 @@ export async function generateWithCloudflareFlux(
 
   for (let i = 0; i < count; i++) {
     const iterSeed = ((params.seed ?? (Date.now() & 0x7fffffff)) + i * 7919) & 0x7fffffff || 1;
-    let decoded: { b64: string; mime: string } | null = null;
+    let decoded: { b64: string; mime: string; width?: number; height?: number } | null = null;
 
     try {
       const payload = buildPayloadForModel(activeModel, params, width, height, iterSeed, refs);
@@ -135,8 +137,8 @@ export async function generateWithCloudflareFlux(
       index: i,
       mime_type: decoded.mime,
       b64_json: decoded.b64,
-      width: activeModel.includes("flux-1-schnell") ? undefined : width,
-      height: activeModel.includes("flux-1-schnell") ? undefined : height
+      width: decoded.width ?? (activeModel.includes("flux-1-schnell") ? undefined : width),
+      height: decoded.height ?? (activeModel.includes("flux-1-schnell") ? undefined : height)
     });
   }
 

@@ -64,7 +64,7 @@ import kotlin.math.roundToInt
  *
  *  Step 1) Generates cohesive HD keyframes per distinct visual beat via LUMINA APEX-X ImageProviderRouter.
  *  Step 2) Synthesizes natural EN/BN/HI voiceover audio + standardizes via [ChronosAudioMixer]
- *          to 44,100 Hz stereo PCM mixed with a soft genre-matched ducking ambient bed.
+ *          to 48,000 Hz stereo PCM mixed with a soft genre-matched ducking ambient bed.
  *  Step 3) Renders chunked <=60s chapters using a streaming 2-bitmap sliding window and exact
  *          millisecond constant-frame-rate PTS timestamps (`KEY_MAX_B_FRAMES = 0`).
  *  Step 4) Stitches chapters and applies [ChronosGlVfxEffect] via Media3 [VideoRenderPipeline.stitchChaptersWithMedia3]
@@ -115,7 +115,8 @@ class StoryboardMp4Renderer(
         VideoRenderPipeline.withExclusiveRenderSession {
             lastRenderUsedSingleKeyframeFallback = false
             runCatching {
-                val (videoW, videoH) = VideoRenderPipeline.resolveAlignedDimensions(aspectRatio)
+                val (baseW, baseH) = VideoRenderPipeline.resolveAlignedDimensions(aspectRatio)
+                val (videoW, videoH) = resolveMemorySafeExportDimensions(context, baseW, baseH)
                 val aspectSpec = when (aspectRatio.trim()) {
                     "9:16" -> LuminaAspectSpec.PORTRAIT
                     "1:1" -> LuminaAspectSpec.SQUARE
@@ -215,91 +216,103 @@ class StoryboardMp4Renderer(
                             }
                         }
 
-                        val fetchJobs = uniqueIndicesToFetch.map { idx ->
-                            async {
-                                val scene = plan.scenes[idx]
-                                keyframeSemaphore.withPermit {
-                                    val doneNow = completedCounter.incrementAndGet()
-                                    val pct = 14 + ((doneNow.toFloat() / uniqueIndicesToFetch.size.coerceAtLeast(1)) * 44f).toInt()
-                                    onStage("GENERATING_FRAMES", pct.coerceIn(14, 58), "Generating AI visuals ($doneNow/${uniqueIndicesToFetch.size})...")
-                                    val sceneSeed = ((baseSeed + idx * 7919) and 0x7FFFFFFF).let { if (it <= 0) 1 else it }
-                                    val blueprint = VisualBlueprint(
-                                        detectedLanguage = "English",
-                                        intentMode = if (idx == 0 && !referenceImagePath.isNullOrBlank()) {
-                                            VisualIntentMode.EDIT_REFERENCE
-                                        } else {
-                                            VisualIntentMode.GENERATE
-                                        },
-                                        masterPromptEn = scene.visualPromptEn,
-                                        negativePrompt = VisualPromptArchitect.DEFAULT_NEGATIVE_PROMPT,
-                                        recommendedSteps = 4,
-                                        thinkingSummary = NarrationSanitizer.sanitizeForSubtitle(plan.title, 80)
-                                    )
-                                    val backoffMs = longArrayOf(1_500L, 3_000L)
-                                    var res: Result<File> = Result.failure(IllegalStateException("Not started"))
-                                    val hasDirectCf = !credentialStore.getCloudflareAccountId().isNullOrBlank() &&
-                                        !credentialStore.getCloudflareAiToken().isNullOrBlank()
-                                    val useSuperMixPool = (hasGatewayAuth || hasDirectCf) &&
-                                        (idx == 0 || uniqueIndicesToFetch.size <= 3)
-                                    for (attempt in 0..backoffMs.size) {
-                                        res = when {
-                                            keyframeGenerator != null ->
-                                                keyframeGenerator.invoke(blueprint, aspectSpec, if (idx == 0) referenceImagePath else null)
-                                            useSuperMixPool ->
-                                                imageRouter.routeAndGenerateSuperMix(
-                                                    blueprint = blueprint,
-                                                    aspect = aspectSpec,
-                                                    referenceImagePath = if (idx == 0) referenceImagePath else null,
-                                                    preferredModelOrder = genrePreferredModels,
-                                                    seed = sceneSeed,
-                                                    includeByokBranch = false
-                                                ).map { it.winner.file }
-                                            else ->
-                                                imageRouter.routeAndGenerate(
-                                                    blueprint = blueprint,
-                                                    aspect = aspectSpec,
-                                                    referenceImagePath = if (idx == 0) referenceImagePath else null,
-                                                    preferredModelOrder = genrePreferredModels,
-                                                    seed = sceneSeed
-                                                ).map { it.file }
-                                        }
-                                        if (res.isSuccess) break
-                                        // 1 fast-lane retry via FLUX.1-Schnell before sleeping/giving up
-                                        if (keyframeGenerator == null && useSuperMixPool && attempt == 0) {
-                                            val fastRetry = imageRouter.routeAndGenerate(
+                        suspend fun fetchSingleKeyframe(idx: Int, activeRefPath: String?): Pair<Int, Result<File>> {
+                            val scene = plan.scenes[idx]
+                            return keyframeSemaphore.withPermit {
+                                val doneNow = completedCounter.incrementAndGet()
+                                val pct = 14 + ((doneNow.toFloat() / uniqueIndicesToFetch.size.coerceAtLeast(1)) * 44f).toInt()
+                                onStage("GENERATING_FRAMES", pct.coerceIn(14, 58), "Generating AI visuals ($doneNow/${uniqueIndicesToFetch.size})...")
+                                // Keep tight base-seed coherence across shots so hero subject, palette & style stay consistent
+                                val sceneSeed = ((baseSeed + (idx % 3) * 17) and 0x7FFFFFFF).let { if (it <= 0) 1 else it }
+                                val blueprint = VisualBlueprint(
+                                    detectedLanguage = "English",
+                                    intentMode = if (!activeRefPath.isNullOrBlank()) {
+                                        VisualIntentMode.EDIT_REFERENCE
+                                    } else {
+                                        VisualIntentMode.GENERATE
+                                    },
+                                    masterPromptEn = scene.visualPromptEn,
+                                    negativePrompt = VisualPromptArchitect.DEFAULT_NEGATIVE_PROMPT,
+                                    recommendedSteps = 24,
+                                    thinkingSummary = NarrationSanitizer.sanitizeForSubtitle(plan.title, 80)
+                                )
+                                val backoffMs = longArrayOf(1_500L, 3_000L)
+                                var res: Result<File> = Result.failure(IllegalStateException("Not started"))
+                                val hasDirectCf = !credentialStore.getCloudflareAccountId().isNullOrBlank() &&
+                                    !credentialStore.getCloudflareAiToken().isNullOrBlank()
+                                val useSuperMixPool = (hasGatewayAuth || hasDirectCf) &&
+                                    (idx == 0 || uniqueIndicesToFetch.size <= 3)
+                                for (attempt in 0..backoffMs.size) {
+                                    res = when {
+                                        keyframeGenerator != null ->
+                                            keyframeGenerator.invoke(blueprint, aspectSpec, activeRefPath)
+                                        useSuperMixPool ->
+                                            imageRouter.routeAndGenerateSuperMix(
                                                 blueprint = blueprint,
                                                 aspect = aspectSpec,
-                                                referenceImagePath = if (idx == 0) referenceImagePath else null,
-                                                preferredModelOrder = listOf(ImageProviderRouter.CF_FLUX_SCHNELL),
+                                                referenceImagePath = activeRefPath,
+                                                preferredModelOrder = genrePreferredModels,
                                                 seed = sceneSeed,
-                                                selectedModelId = ImageProviderRouter.CF_FLUX_SCHNELL,
-                                                strictSelectedModel = false
+                                                includeByokBranch = false
+                                            ).map { it.winner.file }
+                                        else ->
+                                            imageRouter.routeAndGenerate(
+                                                blueprint = blueprint,
+                                                aspect = aspectSpec,
+                                                referenceImagePath = activeRefPath,
+                                                preferredModelOrder = genrePreferredModels,
+                                                seed = sceneSeed
                                             ).map { it.file }
-                                            if (fastRetry.isSuccess) {
-                                                res = fastRetry
-                                                break
-                                            }
-                                        }
-                                        val errText = res.exceptionOrNull()?.localizedMessage.orEmpty()
-                                        if (errText.contains("429") && !hasCloudImageKey && uniqueIndicesToFetch.size > 1) {
-                                            onStage("GENERATING_FRAMES", pct.coerceIn(14, 58), "Free limit hit — using distinct crop-pan framing...")
+                                    }
+                                    if (res.isSuccess) break
+                                    // 1 fast-lane retry via FLUX.1-Schnell before sleeping/giving up
+                                    if (keyframeGenerator == null && useSuperMixPool && attempt == 0) {
+                                        val fastRetry = imageRouter.routeAndGenerate(
+                                            blueprint = blueprint,
+                                            aspect = aspectSpec,
+                                            referenceImagePath = activeRefPath,
+                                            preferredModelOrder = listOf(ImageProviderRouter.CF_FLUX_SCHNELL),
+                                            seed = sceneSeed,
+                                            selectedModelId = ImageProviderRouter.CF_FLUX_SCHNELL,
+                                            strictSelectedModel = false
+                                        ).map { it.file }
+                                        if (fastRetry.isSuccess) {
+                                            res = fastRetry
                                             break
                                         }
-                                        if (attempt < backoffMs.size && keyframeGenerator == null) {
-                                            delay(backoffMs[attempt])
-                                        } else if (attempt < backoffMs.size && keyframeGenerator != null) {
-                                            delay(1L)
-                                        }
                                     }
-                                    if (keyframeGenerator == null && !hasCloudImageKey && idx < uniqueIndicesToFetch.last()) {
-                                        delay(1_200L)
+                                    val errText = res.exceptionOrNull()?.localizedMessage.orEmpty()
+                                    if (errText.contains("429") && !hasCloudImageKey && uniqueIndicesToFetch.size > 1) {
+                                        onStage("GENERATING_FRAMES", pct.coerceIn(14, 58), "Free limit hit — using distinct crop-pan framing...")
+                                        break
                                     }
-                                    idx to res
+                                    if (attempt < backoffMs.size && keyframeGenerator == null) {
+                                        delay(backoffMs[attempt])
+                                    } else if (attempt < backoffMs.size && keyframeGenerator != null) {
+                                        delay(1L)
+                                    }
                                 }
+                                if (keyframeGenerator == null && !hasCloudImageKey && idx < uniqueIndicesToFetch.last()) {
+                                    delay(1_200L)
+                                }
+                                idx to res
                             }
                         }
 
-                        val fetchedPairs = fetchJobs.awaitAll()
+                        // Generate anchor shot first when multiple shots exist so Shot 0 anchors subject identity across Shots 1..N (V2 fix)
+                        val anchorPair = uniqueIndicesToFetch.firstOrNull()?.let { firstIdx ->
+                            fetchSingleKeyframe(firstIdx, referenceImagePath)
+                        }
+                        val shot0HeroPath = anchorPair?.second?.getOrNull()?.absolutePath ?: referenceImagePath
+                        val remainingIndices = uniqueIndicesToFetch.drop(1)
+                        val remainingJobs = remainingIndices.map { idx ->
+                            async { fetchSingleKeyframe(idx, shot0HeroPath) }
+                        }
+
+                        val fetchedPairs = buildList {
+                            if (anchorPair != null) add(anchorPair)
+                            addAll(remainingJobs.awaitAll())
+                        }
                         val anyRealSuccess = fetchedPairs.any { it.second.isSuccess }
                         if (!anyRealSuccess && !debugAllowTitleCardFallback) {
                             audioDeferred.cancel()
@@ -311,7 +324,7 @@ class StoryboardMp4Renderer(
                                 val msg = if (voiceoverMuted) "Voiceover muted — clean silent audio bed..." else "Scenic visuals — clean silent audio bed..."
                                 onStage("SYNTHESIZING_AUDIO", 64, msg)
                             } else {
-                                onStage("SYNTHESIZING_AUDIO", 64, "Finalizing 44.1kHz stereo narration...")
+                                onStage("SYNTHESIZING_AUDIO", 64, "Finalizing 48kHz stereo narration...")
                             }
                             audioDeferred.await()
                         }
@@ -1040,7 +1053,7 @@ class StoryboardMp4Renderer(
             setShadowLayer(4f, 0f, 2f, Color.BLACK)
         }
         val subBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(145, 0, 0, 0) }
-        val framePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        val framePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG or Paint.DITHER_FLAG)
 
         val sceneFrameCounts = sceneDurationsMs.map { durMs ->
             ((durMs * fps) / 1_000.0).roundToInt().coerceAtLeast(fps * 2)
@@ -1050,6 +1063,8 @@ class StoryboardMp4Renderer(
 
         var currentBmp: Bitmap? = null
         var nextBmp: Bitmap? = null
+        var currentBounds: Rect? = null
+        var nextBounds: Rect? = null
 
         try {
             var globalFrame = 0
@@ -1057,12 +1072,14 @@ class StoryboardMp4Renderer(
                 val bmp = nextBmp ?: decodeBitmapScaled(frameFiles[sceneIdx], encWidth, encHeight)
                     ?: createNeutralCharcoalCard(encWidth, encHeight)
                 currentBmp = bmp
+                currentBounds = nextBounds ?: detectActiveContentBounds(bmp)
                 nextBmp = if (sceneIdx + 1 < scenes.size) {
                     decodeBitmapScaled(frameFiles[sceneIdx + 1], encWidth, encHeight)
                         ?: createNeutralCharcoalCard(encWidth, encHeight)
                 } else {
                     null
                 }
+                nextBounds = nextBmp?.let { detectActiveContentBounds(it) }
 
                 // Time-of-day color progression when reusing keyframes so cuts feel cinematic & distinct
                 val isReused = frameReusedFlags.getOrElse(sceneIdx) { false } || singleKeyframeCropMode
@@ -1089,7 +1106,7 @@ class StoryboardMp4Renderer(
                     try {
                         canvas.drawColor(Color.BLACK)
                         framePaint.colorFilter = colorGradeShift
-                        drawKenBurnsFrame(canvas, bmp, encWidth, encHeight, scene.cameraMotion, t, framePaint, 255, cropVariant)
+                        drawKenBurnsFrame(canvas, bmp, encWidth, encHeight, scene.cameraMotion, t, framePaint, 255, cropVariant, currentBounds)
                         val upcoming = nextBmp
                         if (upcoming != null && f >= sceneFrames - fadeFrames) {
                             val alpha = (((f - (sceneFrames - fadeFrames)).toFloat() / fadeFrames) * 255f)
@@ -1100,12 +1117,14 @@ class StoryboardMp4Renderer(
                             } else {
                                 -1
                             }
-                            drawKenBurnsFrame(canvas, upcoming, encWidth, encHeight, scenes[sceneIdx + 1].cameraMotion, 0f, framePaint, alpha, nextCropVariant)
+                            drawKenBurnsFrame(canvas, upcoming, encWidth, encHeight, scenes[sceneIdx + 1].cameraMotion, 0f, framePaint, alpha, nextCropVariant, nextBounds)
                         }
                         framePaint.colorFilter = null
                         if (!voiceoverMuted && scene.narrationText.isNotBlank()) {
                             val cleanSubtitle = NarrationSanitizer.sanitizeForSubtitle(scene.subtitleText, ChronosSuperMixedFusionDirector.MAX_SUBTITLE_CHARS)
-                            if (cleanSubtitle.isNotBlank()) {
+                            if (cleanSubtitle.isNotBlank() &&
+                                !ChronosSuperMixedFusionDirector.looksLikeRawPromptEcho(cleanSubtitle, scene.visualPromptEn)
+                            ) {
                                 drawSubtitleBar(canvas, encWidth, encHeight, cleanSubtitle, subPaint, subBgPaint)
                             }
                         }
@@ -1285,57 +1304,35 @@ class StoryboardMp4Renderer(
         rawT: Float,
         paint: Paint,
         alpha: Int,
-        cropVariant: Int = -1
+        cropVariant: Int = -1,
+        activeContentBounds: Rect? = null
     ) {
-        val tClamped = rawT.coerceIn(0f, 1f)
-        // Smoothstep cubic ease-in-out for cinema-grade camera glide
-        val t = tClamped * tClamped * (3f - 2f * tClamped)
-        val extraZoom = if (cropVariant >= 0) 0.14f else 0f
-        val zoom = when (motion) {
-            CameraMotion.ZOOM_IN_SLOW, CameraMotion.PUSH_IN -> 1.0f + extraZoom + 0.14f * t
-            CameraMotion.ZOOM_OUT_SLOW, CameraMotion.PULL_OUT -> 1.14f + extraZoom - 0.14f * t
-            CameraMotion.ORBIT_DRIFT -> 1.10f + extraZoom + 0.05f * kotlin.math.sin(t * Math.PI).toFloat()
-            CameraMotion.LOCKED_CINEMA -> 1.02f + extraZoom + 0.02f * t
-            else -> 1.12f + extraZoom
-        }
-        val baseScale = maxOf(width.toFloat() / bmp.width, height.toFloat() / bmp.height)
-        val drawW = bmp.width * baseScale * zoom
-        val drawH = bmp.height * baseScale * zoom
-        val extraX = (drawW - width).coerceAtLeast(0f)
-        val extraY = (drawH - height).coerceAtLeast(0f)
-
-        val anchorX = when (cropVariant) {
-            0 -> 0.15f
-            1 -> 0.85f
-            2 -> 0.50f
-            3 -> 0.28f
-            else -> 0.50f
-        }
-        val anchorY = when (cropVariant) {
-            0 -> 0.22f
-            1 -> 0.72f
-            2 -> 0.18f
-            3 -> 0.68f
-            else -> 0.50f
-        }
-
-        val offsetX = when (motion) {
-            CameraMotion.PAN_LEFT_TO_RIGHT, CameraMotion.PAN_RIGHT -> -extraX * t
-            CameraMotion.PAN_RIGHT_TO_LEFT, CameraMotion.PAN_LEFT -> -extraX * (1f - t)
-            CameraMotion.ORBIT_DRIFT -> -extraX * (0.5f + 0.35f * kotlin.math.sin(t * Math.PI * 2.0).toFloat()).coerceIn(0f, 1f)
-            else -> -extraX * anchorX
-        }
-        val offsetY = when (motion) {
-            CameraMotion.DRIFT_UP, CameraMotion.TILT_UP -> -extraY * (1f - t)
-            CameraMotion.ORBIT_DRIFT -> -extraY * (0.5f + 0.22f * kotlin.math.cos(t * Math.PI * 2.0).toFloat()).coerceIn(0f, 1f)
-            else -> -extraY * anchorY
-        }
-
+        val rects = computeBorderSafeCropRects(
+            srcWidth = bmp.width,
+            srcHeight = bmp.height,
+            dstWidth = width,
+            dstHeight = height,
+            motion = motion,
+            rawT = rawT,
+            cropVariant = cropVariant,
+            activeContentBounds = activeContentBounds
+        )
         paint.alpha = alpha
-        val src = Rect(0, 0, bmp.width, bmp.height)
-        val dst = RectF(offsetX, offsetY, offsetX + drawW, offsetY + drawH)
+        val src = Rect(rects.srcLeft, rects.srcTop, rects.srcRight, rects.srcBottom)
+        val dst = RectF(rects.dstLeft, rects.dstTop, rects.dstRight, rects.dstBottom)
         canvas.drawBitmap(bmp, src, dst, paint)
     }
+
+    internal data class BorderSafeCropRects(
+        val srcLeft: Int,
+        val srcTop: Int,
+        val srcRight: Int,
+        val srcBottom: Int,
+        val dstLeft: Float,
+        val dstTop: Float,
+        val dstRight: Float,
+        val dstBottom: Float
+    )
 
     private fun drawSubtitleBar(
         canvas: Canvas,
@@ -1485,9 +1482,219 @@ class StoryboardMp4Renderer(
     )
 
     companion object {
+        internal const val BORDER_TRIM_FRACTION = 0.025f
+        internal const val LOW_MEM_THRESHOLD_BYTES = 600L * 1024L * 1024L
+
         /** Caps unique AI keyframe generations per long video to protect Cloudflare 10k neurons/day free quota. */
         const val MAX_UNIQUE_KEYFRAMES: Int = 12
         const val MIN_VALID_MP4_BYTES: Long = 10_000L
+
+        /**
+         * Scans outer margins (up to 12% on each edge) for uniform dark/bright letterbox bars
+         * or repeating striped edge-smear artifacts and returns the clean interior content [Rect].
+         */
+        internal fun detectActiveContentBounds(bitmap: Bitmap): Rect {
+            val w = bitmap.width
+            val h = bitmap.height
+            if (w < 64 || h < 64) return Rect(0, 0, w, h)
+
+            val maxCropX = (w * 0.12f).toInt().coerceAtLeast(1)
+            val maxCropY = (h * 0.12f).toInt().coerceAtLeast(1)
+            val samples = 16
+
+            fun luma(px: Int): Int {
+                val r = (px shr 16) and 0xFF
+                val g = (px shr 8) and 0xFF
+                val b = px and 0xFF
+                return (r * 299 + g * 587 + b * 114) / 1000
+            }
+
+            fun colorDiff(a: Int, b: Int): Int {
+                val dr = kotlin.math.abs(((a shr 16) and 0xFF) - ((b shr 16) and 0xFF))
+                val dg = kotlin.math.abs(((a shr 8) and 0xFF) - ((b shr 8) and 0xFF))
+                val db = kotlin.math.abs((a and 0xFF) - (b and 0xFF))
+                return maxOf(dr, maxOf(dg, db))
+            }
+
+            fun isBorderRow(y: Int, refY: Int): Boolean {
+                var minL = 255
+                var maxL = 0
+                var maxRefDiff = 0
+                for (s in 0 until samples) {
+                    val x = ((w - 1) * s) / (samples - 1)
+                    val px = bitmap.getPixel(x, y)
+                    val l = luma(px)
+                    if (l < minL) minL = l
+                    if (l > maxL) maxL = l
+                    val refPx = bitmap.getPixel(x, refY)
+                    val d = colorDiff(px, refPx)
+                    if (d > maxRefDiff) maxRefDiff = d
+                }
+                val spread = maxL - minL
+                val uniformBar = spread <= 14 && (maxL <= 28 || minL >= 240)
+                val repeatingSmear = y != refY && maxRefDiff <= 12 && spread <= 40
+                return uniformBar || repeatingSmear
+            }
+
+            fun isBorderCol(x: Int, refX: Int): Boolean {
+                var minL = 255
+                var maxL = 0
+                var maxRefDiff = 0
+                for (s in 0 until samples) {
+                    val y = ((h - 1) * s) / (samples - 1)
+                    val px = bitmap.getPixel(x, y)
+                    val l = luma(px)
+                    if (l < minL) minL = l
+                    if (l > maxL) maxL = l
+                    val refPx = bitmap.getPixel(refX, y)
+                    val d = colorDiff(px, refPx)
+                    if (d > maxRefDiff) maxRefDiff = d
+                }
+                val spread = maxL - minL
+                val uniformBar = spread <= 14 && (maxL <= 28 || minL >= 240)
+                val repeatingSmear = x != refX && maxRefDiff <= 12 && spread <= 40
+                return uniformBar || repeatingSmear
+            }
+
+            var top = 0
+            while (top < maxCropY && isBorderRow(top, 0)) top++
+
+            var bottom = h
+            while (bottom > h - maxCropY && isBorderRow(bottom - 1, h - 1)) bottom--
+
+            var left = 0
+            while (left < maxCropX && isBorderCol(left, 0)) left++
+
+            var right = w
+            while (right > w - maxCropX && isBorderCol(right - 1, w - 1)) right--
+
+            if (right - left < (w * 0.65f).toInt()) {
+                left = 0
+                right = w
+            }
+            if (bottom - top < (h * 0.65f).toInt()) {
+                top = 0
+                bottom = h
+            }
+            return Rect(left, top, right, bottom)
+        }
+
+        /**
+         * Pure, unit-testable aspect-fill crop calculator that:
+         *  - Trims a 2.5% outer margin on source bitmaps >= 64px AND any detected [activeContentBounds]
+         *    letterbox/striped edge smear.
+         *  - Computes true aspect-fill scale (`maxOf`) against the trimmed rect.
+         *  - Strictly clamps `dst` so it ALWAYS covers `[0..dstWidth, 0..dstHeight]` with zero exposed edges.
+         */
+        internal fun computeBorderSafeCropRects(
+            srcWidth: Int,
+            srcHeight: Int,
+            dstWidth: Int,
+            dstHeight: Int,
+            motion: CameraMotion,
+            rawT: Float,
+            cropVariant: Int = -1,
+            activeContentBounds: Rect? = null
+        ): BorderSafeCropRects {
+            val safeSrcW = srcWidth.coerceAtLeast(1)
+            val safeSrcH = srcHeight.coerceAtLeast(1)
+            val trimX = if (safeSrcW >= 64) (safeSrcW * BORDER_TRIM_FRACTION).toInt() else 0
+            val trimY = if (safeSrcH >= 64) (safeSrcH * BORDER_TRIM_FRACTION).toInt() else 0
+            val detectedLeft = activeContentBounds?.left?.coerceIn(0, safeSrcW - 2) ?: 0
+            val detectedTop = activeContentBounds?.top?.coerceIn(0, safeSrcH - 2) ?: 0
+            val detectedRight = activeContentBounds?.right?.coerceIn(detectedLeft + 1, safeSrcW) ?: safeSrcW
+            val detectedBottom = activeContentBounds?.bottom?.coerceIn(detectedTop + 1, safeSrcH) ?: safeSrcH
+
+            val srcLeft = maxOf(trimX, detectedLeft).coerceIn(0, safeSrcW - 2)
+            val srcTop = maxOf(trimY, detectedTop).coerceIn(0, safeSrcH - 2)
+            val srcRight = minOf(safeSrcW - trimX, detectedRight).coerceAtLeast(srcLeft + 1)
+            val srcBottom = minOf(safeSrcH - trimY, detectedBottom).coerceAtLeast(srcTop + 1)
+            val trimmedW = (srcRight - srcLeft).toFloat()
+            val trimmedH = (srcBottom - srcTop).toFloat()
+
+            val tClamped = rawT.coerceIn(0f, 1f)
+            val t = tClamped * tClamped * (3f - 2f * tClamped)
+            val extraZoom = if (cropVariant >= 0) 0.14f else 0.02f
+            val zoom = when (motion) {
+                CameraMotion.ZOOM_IN_SLOW, CameraMotion.PUSH_IN -> 1.0f + extraZoom + 0.15f * t
+                CameraMotion.ZOOM_OUT_SLOW, CameraMotion.PULL_OUT -> 1.15f + extraZoom - 0.15f * t
+                CameraMotion.ORBIT_DRIFT -> 1.10f + extraZoom + 0.05f * kotlin.math.sin(t * Math.PI).toFloat()
+                CameraMotion.LOCKED_CINEMA -> 1.02f + extraZoom + 0.02f * t
+                else -> 1.12f + extraZoom
+            }.coerceAtLeast(1.0f)
+
+            val baseScale = maxOf(dstWidth.toFloat() / trimmedW, dstHeight.toFloat() / trimmedH)
+            val drawW = maxOf(dstWidth.toFloat(), trimmedW * baseScale * zoom)
+            val drawH = maxOf(dstHeight.toFloat(), trimmedH * baseScale * zoom)
+            val extraX = (drawW - dstWidth).coerceAtLeast(0f)
+            val extraY = (drawH - dstHeight).coerceAtLeast(0f)
+
+            val anchorX = when (cropVariant) {
+                0 -> 0.15f
+                1 -> 0.85f
+                2 -> 0.50f
+                3 -> 0.28f
+                else -> 0.50f
+            }
+            val anchorY = when (cropVariant) {
+                0 -> 0.22f
+                1 -> 0.72f
+                2 -> 0.18f
+                3 -> 0.68f
+                else -> 0.50f
+            }
+
+            val rawOffsetX = when (motion) {
+                CameraMotion.PAN_LEFT_TO_RIGHT, CameraMotion.PAN_RIGHT -> -extraX * t
+                CameraMotion.PAN_RIGHT_TO_LEFT, CameraMotion.PAN_LEFT -> -extraX * (1f - t)
+                CameraMotion.ORBIT_DRIFT -> -extraX * (0.5f + 0.35f * kotlin.math.sin(t * Math.PI * 2.0).toFloat()).coerceIn(0f, 1f)
+                else -> -extraX * anchorX
+            }
+            val rawOffsetY = when (motion) {
+                CameraMotion.DRIFT_UP, CameraMotion.TILT_UP -> -extraY * (1f - t)
+                CameraMotion.ORBIT_DRIFT -> -extraY * (0.5f + 0.22f * kotlin.math.cos(t * Math.PI * 2.0).toFloat()).coerceIn(0f, 1f)
+                else -> -extraY * anchorY
+            }
+
+            val offsetX = rawOffsetX.coerceIn(-extraX, 0f)
+            val offsetY = rawOffsetY.coerceIn(-extraY, 0f)
+            return BorderSafeCropRects(
+                srcLeft = srcLeft,
+                srcTop = srcTop,
+                srcRight = srcRight,
+                srcBottom = srcBottom,
+                dstLeft = offsetX,
+                dstTop = offsetY,
+                dstRight = maxOf(dstWidth.toFloat(), offsetX + drawW),
+                dstBottom = maxOf(dstHeight.toFloat(), offsetY + drawH)
+            )
+        }
+
+        /**
+         * Hardware RAM budget cap tailored for 4 GB RAM devices (e.g., vivo Y21 5G / Android 16):
+         * caps export at 1080p normally, or 720p under low-RAM / < 600 MB availMem.
+         */
+        internal fun resolveMemorySafeExportDimensions(
+            context: Context,
+            requestedW: Int,
+            requestedH: Int
+        ): Pair<Int, Int> {
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+            val memInfo = android.app.ActivityManager.MemoryInfo()
+            val isLowRam = if (am != null) {
+                am.getMemoryInfo(memInfo)
+                am.isLowRamDevice || memInfo.lowMemory || memInfo.availMem < LOW_MEM_THRESHOLD_BYTES
+            } else {
+                false
+            }
+            val maxLongEdge = if (isLowRam) 1280 else 1920
+            val longEdge = maxOf(requestedW, requestedH).coerceAtLeast(1)
+            if (longEdge <= maxLongEdge) return requestedW to requestedH
+            val scale = maxLongEdge.toFloat() / longEdge.toFloat()
+            val scaledW = (((requestedW * scale).toInt() + 8) / 16 * 16).coerceAtLeast(256)
+            val scaledH = (((requestedH * scale).toInt() + 8) / 16 * 16).coerceAtLeast(256)
+            return scaledW to scaledH
+        }
 
         /** Rounds a video dimension to the nearest positive multiple of 16 (prevents GPU AVC codec crashes). */
         internal fun align16(v: Int): Int = (((v.coerceAtLeast(16) + 8) / 16) * 16).coerceAtLeast(16)

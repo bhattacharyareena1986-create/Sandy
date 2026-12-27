@@ -11,12 +11,19 @@ export interface GatewayEnv {
   FIREBASE_PROJECT_ID?: string;
   ALLOWED_APP_PACKAGES?: string;
   GROQ_API_KEYS?: string;
+  GROQ_API_KEY?: string;
   GEMINI_API_KEYS?: string;
+  GEMINI_API_KEY?: string;
   OPENROUTER_API_KEYS?: string;
+  OPENROUTER_API_KEY?: string;
   MISTRAL_API_KEYS?: string;
+  MISTRAL_API_KEY?: string;
   CEREBRAS_API_KEYS?: string;
+  CEREBRAS_API_KEY?: string;
   NVIDIA_NIM_API_KEYS?: string;
+  NVIDIA_NIM_API_KEY?: string;
   NVIDIA_API_KEYS?: string;
+  NVIDIA_API_KEY?: string;
   CF_ACCOUNT_ID?: string;
   CF_GATEWAY_ID?: string;
   // Optional Carbon Fusion Video Provider Secrets (wrangler secret put)
@@ -35,8 +42,11 @@ export interface GatewayEnv {
   VEO_BASE_URL?: string;
   RUNWAY_API_KEY?: string;
   RUNWAY_BASE_URL?: string;
+  HF_TOKEN?: string;
+  HF_VIDEO_BASE_URL?: string;
   // Optional Video Model-ID Overrides (prevent hard-404 breakages when upstream IDs rotate)
   VEO_MODEL_ID?: string;
+  HF_VIDEO_MODEL_ID?: string;
   KLING_MODEL_ID?: string;
   SORA_MODEL_ID?: string;
   RUNWAY_MODEL_ID?: string;
@@ -87,13 +97,7 @@ interface ProviderDefinition {
   directBaseUrl: string;
   cfGatewaySlug?: string;
   chatPath: string;
-  secretField:
-    | "GROQ_API_KEYS"
-    | "GEMINI_API_KEYS"
-    | "OPENROUTER_API_KEYS"
-    | "MISTRAL_API_KEYS"
-    | "CEREBRAS_API_KEYS"
-    | "NVIDIA_NIM_API_KEYS";
+  secretFields: Array<keyof GatewayEnv>;
   extraHeaders?: (apiKey: string) => Record<string, string>;
 }
 
@@ -102,25 +106,25 @@ const PROVIDER_DEFS: Record<ProviderKey, ProviderDefinition> = {
     directBaseUrl: "https://api.groq.com/openai/v1",
     cfGatewaySlug: "groq",
     chatPath: "/chat/completions",
-    secretField: "GROQ_API_KEYS"
+    secretFields: ["GROQ_API_KEYS", "GROQ_API_KEY"]
   },
   gemini: {
     // Official Google AI Studio OpenAI-compatible endpoint (preserves streaming & vision)
     directBaseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
     cfGatewaySlug: "google-ai-studio",
     chatPath: "/chat/completions",
-    secretField: "GEMINI_API_KEYS"
+    secretFields: ["GEMINI_API_KEYS", "GEMINI_API_KEY"]
   },
   cerebras: {
     directBaseUrl: "https://api.cerebras.ai/v1",
     chatPath: "/chat/completions",
-    secretField: "CEREBRAS_API_KEYS"
+    secretFields: ["CEREBRAS_API_KEYS", "CEREBRAS_API_KEY"]
   },
   openrouter: {
     directBaseUrl: "https://openrouter.ai/api/v1",
     cfGatewaySlug: "openrouter",
     chatPath: "/chat/completions",
-    secretField: "OPENROUTER_API_KEYS",
+    secretFields: ["OPENROUTER_API_KEYS", "OPENROUTER_API_KEY"],
     extraHeaders: () => ({
       "HTTP-Referer": "https://super-mixed-multi-model.local",
       "X-Title": "SUPER MIXED MULTI MODEL"
@@ -130,14 +134,23 @@ const PROVIDER_DEFS: Record<ProviderKey, ProviderDefinition> = {
     directBaseUrl: "https://api.mistral.ai/v1",
     cfGatewaySlug: "mistral",
     chatPath: "/chat/completions",
-    secretField: "MISTRAL_API_KEYS"
+    secretFields: ["MISTRAL_API_KEYS", "MISTRAL_API_KEY"]
   },
   nvidia_nim: {
     directBaseUrl: "https://integrate.api.nvidia.com/v1",
     chatPath: "/chat/completions",
-    secretField: "NVIDIA_NIM_API_KEYS"
+    secretFields: ["NVIDIA_NIM_API_KEYS", "NVIDIA_NIM_API_KEY", "NVIDIA_API_KEYS", "NVIDIA_API_KEY"]
   }
 };
+
+export function getProviderDirectBaseUrl(provider: ProviderKey): string {
+  return PROVIDER_DEFS[provider].directBaseUrl;
+}
+
+export function getProviderExtraHeaders(provider: ProviderKey, apiKey: string): Record<string, string> {
+  const def = PROVIDER_DEFS[provider];
+  return def.extraHeaders ? def.extraHeaders(apiKey) : {};
+}
 
 /**
  * Parses comma-separated backup API keys from a Wrangler secret value.
@@ -152,13 +165,14 @@ export function parseKeyPool(rawCsv: string | undefined): string[] {
 
 export function getProviderKeyPool(env: GatewayEnv, provider: ProviderKey): string[] {
   const def = PROVIDER_DEFS[provider];
-  const primary = parseKeyPool(env[def.secretField]);
-  if (provider !== "nvidia_nim") {
-    return primary;
+  const merged: string[] = [];
+  for (const field of def.secretFields) {
+    const raw = env[field];
+    if (typeof raw === "string") {
+      merged.push(...parseKeyPool(raw));
+    }
   }
-  const aliasKeys = parseKeyPool(env.NVIDIA_API_KEYS);
-  if (aliasKeys.length === 0) return primary;
-  return Array.from(new Set([...primary, ...aliasKeys]));
+  return Array.from(new Set(merged));
 }
 
 export function listConfiguredProviders(env: GatewayEnv): ProviderKey[] {
@@ -183,6 +197,7 @@ export function collectAllConfiguredSecrets(env: GatewayEnv): string[] {
     env.VEO_API_KEY,
     env.GEMINI_VEO_API_KEY,
     env.RUNWAY_API_KEY,
+    env.HF_TOKEN,
     env.OPENAI_API_KEY,
     env.GEMINI_NANO_BANANA_KEY,
     env.IDEOGRAM_API_KEY,

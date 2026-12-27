@@ -7,7 +7,11 @@ import com.example.orchestration.ModelRegistry
 import com.example.orchestration.ModelUpdateManager
 import com.example.orchestration.QuotaManager
 import com.example.repositories.ConnectionMode
+import com.example.diagnostics.ForensicErrorStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
@@ -54,15 +58,22 @@ class ProviderManager(
         }
     }
 
+    private val _configurationRevision = MutableStateFlow(0)
+    val configurationRevision: StateFlow<Int> = _configurationRevision.asStateFlow()
+
     fun refreshConfigurationStates() {
         val gatewayActive = isSmartGatewayActive()
         val gatewayMap = smartGatewayAdapter?.verifiedGatewayProviders.orEmpty()
         val geminiDirectFallback = isDirectGeminiFallbackAvailable()
+        val configuredProviders = linkedSetOf<HostingProvider>()
         adapters.forEach { (provider, adapter) ->
             val fallbackOk = provider == HostingProvider.FIREBASE_AI_LOGIC && geminiDirectFallback
             val gatewayOk = gatewayActive && !provider.isCommercialProvider &&
                 isProviderConfirmedOnGateway(provider, gatewayMap)
             val configured = adapter.isConfigured() || fallbackOk || gatewayOk
+            if (configured && !provider.isCommercialProvider) {
+                configuredProviders.add(provider)
+            }
             quotaManager.setProviderConfigured(provider, configured)
             if (!provider.isCommercialProvider) {
                 val status = if (configured) {
@@ -73,6 +84,9 @@ class ProviderManager(
                 modelRegistry.updateProviderAvailability(provider, status)
             }
         }
+        val activeModelCount = modelRegistry.getActiveSelectableModelCount(configuredProviders)
+        ForensicErrorStore.updateRuntimeContext(activeModelCount = activeModelCount)
+        _configurationRevision.value += 1
     }
 
     fun isSmartGatewayActive(): Boolean =
@@ -311,7 +325,7 @@ class GatewayRoutingAdapter(
         }
 
     companion object {
-        private val FALLBACK_HTTP_CODES = setOf(401, 403, 408, 424, 429)
+        private val FALLBACK_HTTP_CODES = setOf(401, 403, 404, 408, 410, 424, 429)
 
         fun isEligibleGatewayFallbackError(err: Throwable): Boolean {
             if (err is ProviderException) {

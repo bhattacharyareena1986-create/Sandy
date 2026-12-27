@@ -122,6 +122,14 @@ class ModelRegistry {
         val syncedProviderKeys: Set<String>
     )
 
+    fun getActiveSelectableModelCount(configuredProviders: Set<HostingProvider>): Int =
+        models.values.count { model ->
+            model.isStrictlyZeroCost &&
+                !model.isRetired &&
+                model.hostingProvider in configuredProviders &&
+                model.availabilityStatus == ModelAvailabilityStatus.FREE_API_AVAILABLE
+        }
+
     fun syncFromRemoteGateway(
         entries: List<RemoteGatewayModel>,
         hasExplicitCerebrasKey: Boolean = false
@@ -154,13 +162,67 @@ class ModelRegistry {
             }
             if (existing != null) {
                 if (existing.freeTierEligibility != FreeTierEligibility.PAID_ONLY) {
+                    val updatedModalities = buildSet {
+                        addAll(existing.supportedModalities)
+                        if (entry.supportsVision) add(ModelModality.VISION)
+                        if (entry.supportsJson) add(ModelModality.JSON_MODE)
+                    }
                     models[existing.internalId] = existing.copy(
                         availabilityStatus = ModelAvailabilityStatus.FREE_API_AVAILABLE,
                         isRetired = false,
-                        contextWindow = maxOf(existing.contextWindow, entry.contextWindow)
+                        contextWindow = maxOf(existing.contextWindow, entry.contextWindow),
+                        supportedModalities = updatedModalities
                     )
                     updated++
                 }
+            } else {
+                // Dynamically register newly discovered live free model without requiring an APK rebuild.
+                val slug = entry.modelId.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_')
+                val internalId = "${hosting.id}_gw_$slug"
+                val modalities = buildSet {
+                    add(ModelModality.TEXT)
+                    add(ModelModality.CODE)
+                    if (entry.supportsVision) add(ModelModality.VISION)
+                    if (entry.supportsJson) add(ModelModality.JSON_MODE)
+                }
+                models[internalId] = ModelMetadata(
+                    internalId = internalId,
+                    modelName = entry.displayName.ifBlank { entry.modelId },
+                    originCompany = inferOriginForGatewayModel(entry.modelId),
+                    hostingProvider = hosting,
+                    officialModelId = entry.modelId,
+                    apiEndpoint = when (hosting) {
+                        HostingProvider.GROQ -> "https://api.groq.com/openai/v1/chat/completions"
+                        HostingProvider.NVIDIA_NIM -> "https://integrate.api.nvidia.com/v1/chat/completions"
+                        HostingProvider.OPENROUTER_FREE -> "https://openrouter.ai/api/v1/chat/completions"
+                        HostingProvider.MISTRAL_DIRECT -> "https://api.mistral.ai/v1/chat/completions"
+                        HostingProvider.CEREBRAS -> "https://api.cerebras.ai/v1/chat/completions"
+                        else -> "firebase-ai-logic://app-check-sdk"
+                    },
+                    inputPricePer1M = 0.0,
+                    outputPricePer1M = 0.0,
+                    freeTierEligibility = FreeTierEligibility.PERMANENT_FREE,
+                    rateLimits = "${hosting.displayName} (live-discovered)",
+                    contextWindow = entry.contextWindow.coerceAtLeast(8_192),
+                    supportedModalities = modalities,
+                    availabilityStatus = ModelAvailabilityStatus.FREE_API_AVAILABLE,
+                    lastVerifiedTimestamp = VERIFIED_TS,
+                    officialDocsUrl = "",
+                    version = "live-discovered",
+                    capabilityProfile = ModelCapabilityProfile(
+                        reasoningScore = 82,
+                        codingScore = 82,
+                        mathScore = 79,
+                        multilingualScore = 82,
+                        speedScore = 86,
+                        synthesisScore = 81,
+                        accuracyScore = 82,
+                        instructionScore = 82,
+                        reliabilityScore = 84,
+                        researchToolsScore = 78
+                    )
+                )
+                updated++
             }
         }
         return GatewayModelSyncResult(
@@ -168,6 +230,21 @@ class ModelRegistry {
             rejectedPaidCount = rejectedPaid,
             syncedProviderKeys = syncedProviders
         )
+    }
+
+    private fun inferOriginForGatewayModel(modelId: String): OriginCompany {
+        val lower = modelId.lowercase()
+        return when {
+            lower.contains("gemini") || lower.contains("gemma") || lower.startsWith("google/") -> OriginCompany.GOOGLE
+            lower.contains("llama") || lower.startsWith("meta") -> OriginCompany.META
+            lower.contains("deepseek") -> OriginCompany.DEEPSEEK
+            lower.contains("mistral") || lower.contains("codestral") || lower.contains("devstral") -> OriginCompany.MISTRAL_AI
+            lower.contains("nvidia") || lower.contains("nemotron") -> OriginCompany.NVIDIA
+            lower.contains("qwen") || lower.contains("alibaba") -> OriginCompany.ALIBABA
+            lower.contains("openai") || lower.contains("gpt") -> OriginCompany.OPENAI
+            lower.contains("moonshot") || lower.contains("kimi") -> OriginCompany.MOONSHOT_AI
+            else -> OriginCompany.RECURSIVE
+        }
     }
 
     companion object {

@@ -24,6 +24,7 @@ import com.example.multimodal.video.CarbonVideoQaReport
 import com.example.multimodal.video.CarbonVideoRepository
 import com.example.multimodal.video.ChronosApexVEngine
 import com.example.multimodal.video.ChronosGenre
+import com.example.multimodal.video.ChronosSuperMixedFusionDirector
 import com.example.fusion.CarbonThinkingTier
 import com.example.fusion.CarbonThinkingTrace
 import kotlinx.coroutines.CoroutineScope
@@ -277,7 +278,7 @@ class CarbonVideoController(
         val clean = prompt.trim()
         if (clean.isEmpty() || _uiState.value.isPlanning) return
         val mode = _uiState.value.selectedProviderMode
-        val freeForced = mode == CarbonVideoUiState.PROVIDER_FREE_STORYBOARD || durationSec > 45
+        val freeForced = mode == CarbonVideoUiState.PROVIDER_FREE_STORYBOARD || durationSec > 60
         val preferred = if (mode != CarbonVideoUiState.PROVIDER_AUTO && mode != CarbonVideoUiState.PROVIDER_FREE_STORYBOARD) mode else null
         val autoTier = CarbonThinkingTier.resolveAutoTier(
             prompt = clean,
@@ -343,7 +344,7 @@ class CarbonVideoController(
         val snap = _uiState.value.providersSnapshot
         val forceFreeMode =
             mode == CarbonVideoUiState.PROVIDER_FREE_STORYBOARD ||
-                durationSec > 45 ||
+                durationSec > 60 ||
                 (snap != null && !snap.hasPaidVideoProvider)
 
         if (forceFreeMode) {
@@ -368,7 +369,7 @@ class CarbonVideoController(
             val dualPlan = repository.planVideoDualFusion(
                 prompt = clean,
                 preferredProvider = preferred,
-                durationSec = durationSec.coerceIn(3, 45),
+                durationSec = durationSec.coerceIn(3, 60),
                 aspectRatio = aspectRatio,
                 resolution = resolution,
                 includeAudio = includeAudio,
@@ -524,7 +525,7 @@ class CarbonVideoController(
     }
 
     fun requestPromoteDraftApproval(job: CarbonVideoJob, targetResolution: String = "1080p") {
-        val dur = job.durationSec.coerceIn(3, 45)
+        val dur = job.durationSec.coerceIn(3, 60)
         val rate = if (targetResolution == "4k") 0.35 else 0.14
         val estCost = Math.round(rate * dur * 1000.0) / 1000.0
         val dummyPlan = CarbonVideoPlanResult(
@@ -725,7 +726,7 @@ class CarbonVideoController(
             val activeTier = _uiState.value.carbonThinkingTier
             val planResult = precomputedPlan ?: repository.planVideoDualFusion(
                 prompt = prompt,
-                durationSec = durationSec.coerceIn(3, 45),
+                durationSec = durationSec.coerceIn(3, ChronosSuperMixedFusionDirector.MAX_DURATION_SEC),
                 aspectRatio = aspectRatio,
                 resolution = resolution,
                 includeAudio = includeAudio,

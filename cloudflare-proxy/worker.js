@@ -193,13 +193,18 @@ async function handleImageGeneration(request, env) {
           }
         });
       } else {
-        const inputs = { prompt, width: Math.min(width, 1280), height: Math.min(height, 1280) };
-        if (model.includes("flux-1-schnell")) {
-          inputs.num_steps = steps;
-        } else {
-          inputs.num_steps = Math.min(steps * 3, 25);
-          if (negativePrompt) inputs.negative_prompt = negativePrompt;
-        }
+        const inputs = model.includes("flux-1-schnell")
+          ? {
+              prompt: prompt.slice(0, 2048),
+              num_steps: Math.max(1, Math.min(steps, 8))
+            }
+          : {
+              prompt,
+              width: Math.min(width, 1280),
+              height: Math.min(height, 1280),
+              num_steps: Math.min(steps * 3, 25),
+              ...(negativePrompt ? { negative_prompt: negativePrompt } : {})
+            };
         result = await env.AI.run(model, inputs);
       }
       const b64 = toBase64(result);

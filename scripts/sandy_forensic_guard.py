@@ -332,6 +332,210 @@ def main() -> int:
         "build-apk.yml keeps upload-artifact strictly opt-in (default: false) and off legacy majors"
     )
 
+    # 12. Build #15 Regression Guard: GFM Clickable Links, Primary Release & Safe Optional Artifact
+    broken_unbracketed = re.findall(r"\)\s*\(https://", build_apk_yml)
+    check(
+        len(broken_unbracketed) == 0,
+        "build-apk.yml contains ZERO unbracketed ')(https://' patterns",
+        str(broken_unbracketed)
+    )
+    check(
+        "gh release create" in build_apk_yml
+        and "continue-on-error: false" in build_apk_yml
+        and "retention-days: 1" in build_apk_yml
+        and "compression-level: 6" in build_apk_yml
+        and "continue-on-error: true" in build_apk_yml
+        and "Prune previous app-debug artifacts" in build_apk_yml,
+        "build-apk.yml keeps GitHub Releases primary (continue-on-error: false) and guards opt-in artifact upload"
+    )
+    check(
+        "python3 - <<'PY'" in build_apk_yml
+        and "def gfm_link(" in build_apk_yml
+        and "releases/download/{release_tag}/app-debug.apk" in build_apk_yml
+        and "releases/latest/download/app-debug.apk" in build_apk_yml
+        and "releases/tag/{release_tag}" in build_apk_yml
+        and "Sandy OS APK Ready — Tap Blue Link Below to Download" in build_apk_yml,
+        "build-apk.yml generates self-checked GFM clickable download table via inline python3"
+    )
+
+    # Simulated execution check on the embedded Python Job Summary block
+    summary_py_match = re.search(
+        r"python3 - <<'PY'\n(.*?)\n\s+PY",
+        build_apk_yml,
+        re.S
+    )
+    summary_sim_ok = False
+    summary_sim_detail = "Python summary block not found"
+    if summary_py_match:
+        import subprocess
+        import tempfile
+        raw_py = summary_py_match.group(1)
+        py_lines = raw_py.splitlines()
+        min_ind = min((len(ln) - len(ln.lstrip()) for ln in py_lines if ln.strip()), default=0)
+        dedented_py = "\n".join(ln[min_ind:] if len(ln) >= min_ind else ln for ln in py_lines)
+        with tempfile.TemporaryDirectory(prefix="sandy_summary_guard_") as td:
+            sum_path = Path(td) / "summary.md"
+            sim_env = os.environ.copy()
+            sim_env.update({
+                "GITHUB_REPOSITORY": "bhattacharyareena1986-create/Sandy",
+                "GITHUB_RUN_NUMBER": "16",
+                "GITHUB_RUN_ATTEMPT": "1",
+                "GITHUB_SHA": "0123456789abcdef0123456789abcdef01234567",
+                "RELEASE_TAG": "debug-apk-build-16-1",
+                "KEYSTORE_SOURCE": "fixed DEBUG_KEYSTORE_BASE64 keystore",
+                "FIREBASE_STATUS": "Verified Active (com.sandyos.supermixed.app, source: secret (GOOGLE_SERVICES_JSON))",
+                "APK_SIZE_HUMAN": "34.8M",
+                "APK_SHA256": "deadbeef" * 8,
+                "GITHUB_STEP_SUMMARY": str(sum_path),
+            })
+            proc = subprocess.run([sys.executable, "-c", dedented_py], env=sim_env, text=True, capture_output=True)
+            if proc.returncode != 0 or not sum_path.exists():
+                summary_sim_detail = f"rc={proc.returncode} stderr={proc.stderr.strip()}"
+            else:
+                rendered = sum_path.read_text(encoding="utf-8")
+                links = re.findall(r"\[[^\]]+\]\(https://github\.com/[^)\s]+\)", rendered)
+                bad = re.findall(r"\)\s*\(https://", rendered)
+                summary_sim_ok = len(links) == 3 and len(bad) == 0
+                summary_sim_detail = f"links={len(links)} broken={len(bad)}"
+    check(summary_sim_ok, "Simulated build-apk.yml Job Summary produces exactly 3 valid clickable GFM links", summary_sim_detail)
+
+    # 13. Permanent Hardening Checks (Fixes 1–8)
+    stray_gs_files: list[str] = []
+    skip_dirs = {".git", "node_modules", "build", ".gradle", ".kotlin", ".cxx"}
+    for dirpath, dirnames, filenames in os.walk(ROOT):
+        dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+        for fname in filenames:
+            if "google-services" in fname.lower() and fname.lower().endswith(".json"):
+                rel = (Path(dirpath) / fname).relative_to(ROOT).as_posix()
+                if rel != "app/google-services.json":
+                    stray_gs_files.append(rel)
+    public_gs_files = [p for p in stray_gs_files if p.startswith("public/")]
+    check(
+        len(public_gs_files) == 0 and len(stray_gs_files) == 0,
+        "Zero stray *google-services*.json files exist under public/ or outside app/google-services.json",
+        str(stray_gs_files),
+    )
+
+    gitignore = read_text(".gitignore")
+    check(
+        "app/google-services.json" in gitignore
+        and "**/google-services*.json" in gitignore
+        and "*.jks" in gitignore
+        and "*.keystore" in gitignore,
+        ".gitignore ignores google-services.json snapshots and keystore files",
+    )
+
+    check(
+        "debugImplementation(libs.firebase.appcheck.debug)" in gradle
+        and re.search(r"(?<!debug)implementation\(libs\.firebase\.appcheck\.debug\)", gradle) is None,
+        "app/build.gradle.kts scopes firebase-appcheck-debug strictly to debugImplementation",
+    )
+
+    app_check_main = read_text("app/src/main/java/com/example/security/AppCheckInitializer.kt")
+    app_check_debug = read_text("app/src/debug/java/com/example/security/AppCheckProviderInstaller.kt")
+    app_check_release = read_text("app/src/release/java/com/example/security/AppCheckProviderInstaller.kt")
+    check(
+        "DebugAppCheckProviderFactory" not in app_check_main
+        and "AppCheckProviderInstaller.install" in app_check_main
+        and "DebugAppCheckProviderFactory" in app_check_debug
+        and "RecaptchaAppCheckProviderFactory" in app_check_release
+        and "DebugAppCheckProviderFactory" not in app_check_release,
+        "App Check isolates DebugAppCheckProviderFactory strictly to src/debug source set",
+    )
+
+    main_activity_src = read_text("app/src/main/java/com/example/MainActivity.kt")
+    settings_vm_src = read_text("app/src/main/java/com/example/ui/state/SettingsViewModel.kt")
+    check(
+        "catch (ce: CancellationException)" in main_activity_src
+        and "catch (ce: kotlinx.coroutines.CancellationException)" in settings_vm_src,
+        "MainActivity.kt and SettingsViewModel.kt rethrow CancellationException cleanly",
+    )
+
+    cred_store_src = read_text("app/src/main/java/com/example/security/SecureCredentialStore.kt")
+    check(
+        "fun hasDegradedSecrets()" in cred_store_src
+        and "fun isUsingFallbackCipher()" in cred_store_src
+        and "private fun readAndMigrateSecret(" in cred_store_src,
+        "SecureCredentialStore.kt exposes degraded-secret checks and opportunistic fb1:->ks1: migration",
+    )
+
+    apk_builder_src = read_text("app/src/main/java/com/example/workspace/GitHubApkBuilderService.kt")
+    check(
+        "actions/checkout@v7" in apk_builder_src
+        and "actions/setup-java@v6" in apk_builder_src
+        and "gradle/actions/setup-gradle@v6" in apk_builder_src
+        and "gradle-version: '8.11.1'" in apk_builder_src
+        and "cache-disabled: true" in apk_builder_src
+        and "actions/upload-artifact@v7" in apk_builder_src
+        and "retention-days: 1" in apk_builder_src
+        and "GITHUB_STEP_SUMMARY" in apk_builder_src
+        and re.search(r"uses: .*@v4\b", apk_builder_src) is None,
+        "GitHubApkBuilderService.kt template uses Node 24 actions with cache-disabled, retention-days: 1, and step summary",
+    )
+
+    proxy_worker_src = read_text("cloudflare-proxy/worker.js")
+    proxy_schnell_match = re.search(
+        r'model\.includes\("flux-1-schnell"\)\s*\?\s*\{([^}]*)\}',
+        proxy_worker_src,
+    )
+    proxy_schnell_ok = (
+        proxy_schnell_match is not None
+        and "prompt.slice(0, 2048)" in proxy_schnell_match.group(1)
+        and "width" not in proxy_schnell_match.group(1)
+        and "height" not in proxy_schnell_match.group(1)
+        and "seed" not in proxy_schnell_match.group(1)
+    )
+    check(
+        proxy_schnell_ok,
+        "cloudflare-proxy/worker.js omits width/height/seed and clamps flux-1-schnell prompt <= 2048",
+    )
+
+    # 14. Dual-Twin Hardening Checks (Points 1–3 & explicit Point 11 verification)
+    check(
+        "MAX_IN_ISOLATE_JOBS = 256" in video_job_handler
+        and "caches" in video_job_handler
+        and "sandy-cancel-cache.internal" in video_job_handler
+        and "cancelled_job_token" in video_job_handler
+        and "readCancellationMarker(" in video_job_handler
+        and "persistCancellationMarker(" in video_job_handler,
+        "video/jobHandler.ts enforces 256-entry LRU cap and caches.default cross-isolate cancel markers",
+    )
+
+    carbon_job_store = read_text("app/src/main/java/com/example/multimodal/video/CarbonVideoJobStore.kt")
+    carbon_video_repo = read_text("app/src/main/java/com/example/multimodal/video/CarbonVideoRepository.kt")
+    check(
+        "fun isCancelled(" in carbon_job_store
+        and "fun markCancelled(" in carbon_job_store
+        and "jobStore.markCancelled(" in carbon_video_repo
+        and "jobStore.isCancelled(" in carbon_video_repo,
+        "CarbonVideoJobStore & CarbonVideoRepository persist CANCELLED immediately and halt racing polls",
+    )
+
+    img_worker = read_text("app/src/main/java/com/example/media/ImageGenerationWorker.kt")
+    vid_worker = read_text("app/src/main/java/com/example/media/VideoGenerationWorker.kt")
+    check(
+        "override suspend fun getForegroundInfo(): ForegroundInfo" in img_worker
+        and "internal suspend fun safeSetForeground(" in img_worker
+        and "runCatching { setForeground(" not in img_worker
+        and "override suspend fun getForegroundInfo(): ForegroundInfo" in vid_worker
+        and "internal suspend fun safeSetForeground(" in vid_worker
+        and "runCatching { setForeground(" not in vid_worker,
+        "ImageGenerationWorker & VideoGenerationWorker override getForegroundInfo() and rethrow CancellationException in safeSetForeground()",
+    )
+
+    bounded_decoder = read_text("app/src/main/java/com/example/multimodal/image/BoundedBitmapDecoder.kt")
+    img_router_full = read_text("app/src/main/java/com/example/multimodal/image/ImageProviderRouter.kt")
+    carbon_img_repo = read_text("app/src/main/java/com/example/multimodal/image/CarbonImageRepository.kt")
+    check(
+        "DEFAULT_MAX_EDGE_PX = 2048" in bounded_decoder
+        and "BitmapFactory.decode" not in img_router_full
+        and "BitmapFactory.decode" not in carbon_img_repo
+        and "BoundedBitmapDecoder." in img_router_full
+        and "BoundedBitmapDecoder." in carbon_img_repo
+        and "recycleIfIntermediate(" in carbon_img_repo,
+        "ImageProviderRouter & CarbonImageRepository route all BitmapFactory decodes through BoundedBitmapDecoder with deterministic recycling",
+    )
+
     print(f"Sandy OS Forensic Guard: {len(passes)} passed, {len(failures)} failed")
     for p in passes:
         print(f"  [OK] {p}")

@@ -259,6 +259,10 @@ class AppContainer(context: Context) {
         }
         runCatching { providerManager.refreshConfigurationStates() }
         runCatching { quotaRecoveryManager.recomputeUnifiedAvailability(providerManager.getConfiguredProviders()) }
+        runCatching {
+            val activeCount = modelRegistry.getActiveSelectableModelCount(providerManager.getConfiguredProviders())
+            com.example.diagnostics.ForensicErrorStore.updateRuntimeContext(activeModelCount = activeCount)
+        }
         return@withLock verify
     }
 
@@ -463,6 +467,19 @@ class AppContainer(context: Context) {
         )
     }
 
+    val qaAuditRepository: com.example.multimodal.testing.QaAuditRepository by lazy {
+        com.example.multimodal.testing.QaAuditRepository(
+            context = appContext,
+            gatewayBaseUrlProvider = {
+                com.example.repositories.AppPreferences.effectiveGatewayBaseUrl(latestPreferences)
+            },
+            authCredentialProvider = { forceRefresh ->
+                smartGatewayAdapter.resolveCredential(forceRefresh)
+            },
+            credentialStore = credentialStore
+        )
+    }
+
     init {
         runCatching { credentialStore.seedFromBuildConfigIfEmpty() }
             .onFailure { android.util.Log.w("AppContainer", "BuildConfig key auto-seed skipped", it) }
@@ -538,8 +555,22 @@ class AppContainer(context: Context) {
             runCatching {
                 if (activeModelHealthManager.shouldRefreshOpenRouterDiscovery()) {
                     activeModelHealthManager.discoverOpenRouterFreeModels()
+                    val byokKeys = buildMap<com.example.models.HostingProvider, String> {
+                        credentialStore.getApiKey(com.example.models.HostingProvider.GROQ)?.let { put(com.example.models.HostingProvider.GROQ, it) }
+                        credentialStore.getApiKey(com.example.models.HostingProvider.NVIDIA_NIM)?.let { put(com.example.models.HostingProvider.NVIDIA_NIM, it) }
+                        credentialStore.getApiKey(com.example.models.HostingProvider.MISTRAL_DIRECT)?.let { put(com.example.models.HostingProvider.MISTRAL_DIRECT, it) }
+                        credentialStore.getApiKey(com.example.models.HostingProvider.CEREBRAS)?.let { put(com.example.models.HostingProvider.CEREBRAS, it) }
+                        credentialStore.getApiKey(com.example.models.HostingProvider.GEMINI_PLATFORM_DIRECT)?.let { put(com.example.models.HostingProvider.GEMINI_PLATFORM_DIRECT, it) }
+                    }
+                    if (byokKeys.isNotEmpty()) {
+                        activeModelHealthManager.discoverByokProviderModels(byokKeys)
+                    }
+                    if (providerManager.isSmartGatewayActive()) {
+                        providerManager.syncGatewayModels()
+                    }
+                    providerManager.refreshConfigurationStates()
                 }
-            }.onFailure { android.util.Log.w("AppContainer", "OpenRouter :free discovery skipped", it) }
+            }.onFailure { android.util.Log.w("AppContainer", "Live multi-provider discovery skipped", it) }
         }
     }
 

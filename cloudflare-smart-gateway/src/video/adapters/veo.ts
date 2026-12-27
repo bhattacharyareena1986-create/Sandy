@@ -33,14 +33,19 @@ export async function submitVeoJob(
   }
   const baseUrl = (env.VEO_BASE_URL?.trim() || DEFAULT_VEO_BASE).replace(/\/+$/, "");
   const envOverride = env.VEO_MODEL_ID?.trim();
+  const normalizedRequested =
+    params.modelId === "veo-3.1-fast-generate-preview"
+      ? "veo-3.1-fast-generate-001"
+      : params.modelId === "veo-3.1-generate-preview"
+        ? "veo-3.1-generate-001"
+        : params.modelId;
   const modelId =
     envOverride ||
-    (params.modelId === "veo-3.1-fast-generate-preview" ||
-    params.modelId === "veo-3.1-fast-generate-001" ||
-    params.modelId === "veo-3.1-lite-generate-001" ||
-    params.modelId === "veo-3.1-generate-001"
-      ? params.modelId
-      : "veo-3.1-generate-preview");
+    (normalizedRequested === "veo-3.1-fast-generate-001" ||
+    normalizedRequested === "veo-3.1-lite-generate-001" ||
+    normalizedRequested === "veo-3.1-generate-001"
+      ? normalizedRequested
+      : "veo-3.1-generate-001");
 
   const durationSeconds = normalizeVeoDuration(params.durationSec);
   const aspectRatio = params.aspectRatio === "9:16" || params.aspectRatio === "3:4" ? "9:16" : "16:9";

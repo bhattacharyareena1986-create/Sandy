@@ -55,7 +55,7 @@ export function classifyVideoIntent(req: VideoPlanRequestBody): {
       : hasFirstFrame && hasLastFrame
         ? 6
         : 10;
-  const durationSec = Math.max(3, Math.min(45, rawDuration));
+  const durationSec = Math.max(3, Math.min(60, rawDuration));
 
   const rawAspect = (req.aspect_ratio ?? "16:9").trim() as VideoAspectRatio;
   const aspectRatio: VideoAspectRatio = VALID_ASPECTS.includes(rawAspect) ? rawAspect : "16:9";
@@ -98,7 +98,7 @@ export function compileProviderPrompts(params: {
   includeAudio: boolean;
   isPreviousVideoContinuation: boolean;
 }): CompiledProviderPrompts {
-  const cleanPrompt = sanitizeNaturalLanguagePrompt(params.rawPrompt);
+  const cleanPrompt = sanitizeNaturalLanguagePrompt(params.rawPrompt).slice(0, 12_000);
   const shotSummary = params.shots
     .map(
       (s) =>
@@ -110,7 +110,7 @@ export function compileProviderPrompts(params: {
 
   const bibleNote = `Continuity: ${params.bible.character_sheets.concat(params.bible.creature_or_object_anatomy).join("; ")}. Lighting: ${params.bible.environment_lighting}. Palette: ${params.bible.color_palette}. Lens: ${params.bible.lens_and_film_look}.`;
 
-  // 1. Gemini Omni 1.2 Flash — PURE natural language (NO <FIRST_FRAME> / <IMAGE_REF_*> tags!)
+  // 1. Gemini Omni 1.2 Flash — PURE natural language up to 12,000 chars (NO <FIRST_FRAME> / <IMAGE_REF_*> tags!)
   const hasFirstLast =
     params.references.some((r) => r.role === "first_frame") &&
     params.references.some((r) => r.role === "last_frame");
@@ -119,7 +119,7 @@ export function compileProviderPrompts(params: {
     : params.references.some((r) => r.type === "image")
       ? "Use the attached reference images naturally to keep character identity, textures, and wardrobe locked. "
       : "";
-  const gemini_omni = sanitizeNaturalLanguagePrompt(`${omniTransitionLead}${cleanPrompt}. ${bibleNote} ${shotSummary}`);
+  const gemini_omni = sanitizeNaturalLanguagePrompt(`${omniTransitionLead}${cleanPrompt}. ${bibleNote} ${shotSummary}`).slice(0, 12_000);
 
   // 2. Kling 4.5 Preview — Rich multi-beat script up to 52,000 English characters
   const kling = sanitizeNaturalLanguagePrompt(
@@ -167,12 +167,17 @@ export function compileProviderPrompts(params: {
     `${cleanPrompt}. ${bibleNote} ${shotSummary}`
   ).slice(0, 3_000);
 
-  // 6. Google Veo 3.1 — Concise high-precision 4/6/8s prompt
+  // 6. Google Veo 3.1 GA — High-precision 4/6/8s clip prompt
   const veo = sanitizeNaturalLanguagePrompt(
     `${cleanPrompt}. ${params.bible.lens_and_film_look}, ${params.bible.environment_lighting}. ${params.shots[0]?.camera_movement ?? "Cinematic dolly"}: ${params.shots[0]?.subject_action ?? cleanPrompt}.`
-  ).slice(0, 2_000);
+  ).slice(0, 4_000);
 
-  // 7. OpenAI Sora 2 / Sora 2 Pro — Beat-aligned camera, lighting & synced sound cues
+  // 7. Hugging Face LTX-2.5 / Wan2.2 — Native audio + temporal continuity
+  const huggingface = sanitizeNaturalLanguagePrompt(
+    `${cleanPrompt}. ${params.bible.lens_and_film_look}. ${params.bible.environment_lighting}. ${shotSummary}`
+  ).slice(0, 12_000);
+
+  // 8. OpenAI Sora 2 / Sora 2 Pro — Beat-aligned camera, lighting & synced sound cues
   const sora = sanitizeNaturalLanguagePrompt(
     `${cleanPrompt}. ${params.bible.lens_and_film_look}. ${params.bible.environment_lighting}. ${shotSummary}`
   ).slice(0, 4_000);
@@ -184,6 +189,7 @@ export function compileProviderPrompts(params: {
     seedance,
     wan,
     veo,
+    huggingface,
     sora
   };
 }

@@ -57,6 +57,8 @@ export function hasConfiguredPaidVideoSecret(env: GatewayEnv, provider: VideoPro
       return Boolean(env.DASHSCOPE_API_KEY?.trim());
     case "veo":
       return Boolean(env.GEMINI_VEO_API_KEY?.trim() || env.VEO_API_KEY?.trim());
+    case "huggingface":
+      return Boolean(env.HF_TOKEN?.trim());
     case "runway":
       return Boolean(env.RUNWAY_API_KEY?.trim());
     case "sora":
@@ -67,11 +69,12 @@ export function hasConfiguredPaidVideoSecret(env: GatewayEnv, provider: VideoPro
 export function listConfiguredPaidVideoProviders(env: GatewayEnv): VideoProviderId[] {
   const order: VideoProviderId[] = [
     "gemini_omni",
+    "veo",
+    "huggingface",
     "kling",
     "meta_muse",
     "seedance",
     "wan",
-    "veo",
     "sora",
     "runway"
   ];
@@ -187,8 +190,8 @@ export function buildVideoProviderCatalog(env: GatewayEnv): VideoProviderCatalog
     },
     {
       provider: "veo",
-      display_name: "Google Veo 3.1",
-      model_id: "veo-3.1-generate-preview",
+      display_name: "Google Veo 3.1 GA",
+      model_id: "veo-3.1-generate-001",
       secret_env_name: "GEMINI_VEO_API_KEY",
       configured: hasConfiguredPaidVideoSecret(env, "veo"),
       min_duration_sec: 4,
@@ -204,7 +207,28 @@ export function buildVideoProviderCatalog(env: GatewayEnv): VideoProviderCatalog
       supports_first_last_frame: true,
       first_last_frame_max_sec: 8,
       retention_hours: 48,
-      notes: "4/6/8s clips at 24fps with SynthID watermark, 3 reference images, first/last frame, and 48h retention."
+      notes: "GA veo-3.1-generate-001 / fast / lite. 4/6/8s clips (multi-clip chained up to 60s) at 24fps with SynthID watermark and 48h retention."
+    },
+    {
+      provider: "huggingface",
+      display_name: "Hugging Face LTX-2.5 / Wan2.2 Neural Video (Free HF_TOKEN)",
+      model_id: "Lightricks/LTX-2.5",
+      secret_env_name: "HF_TOKEN",
+      configured: hasConfiguredPaidVideoSecret(env, "huggingface"),
+      min_duration_sec: 4,
+      max_duration_sec: 10,
+      resolutions: ["480p", "720p", "1080p"],
+      aspect_ratios: ["16:9", "9:16", "1:1", "4:3", "3:4"],
+      max_reference_images: 1,
+      max_reference_videos: 0,
+      max_reference_audios: 0,
+      supports_draft_first: false,
+      supports_conversational_edit: false,
+      supports_native_audio: true,
+      supports_first_last_frame: true,
+      first_last_frame_max_sec: 10,
+      retention_hours: 1,
+      notes: "Zero-billing Hugging Face Inference (Lightricks/LTX-2.5 with native audio + Wan2.2 I2V fallback). Chains cleanly up to 60s."
     },
     {
       provider: "sora",
@@ -251,7 +275,6 @@ export function buildVideoProviderCatalog(env: GatewayEnv): VideoProviderCatalog
   ];
 
   const unverifiedPreviewSlugs = new Set([
-    "gemini-omni-1.2-flash",
     "muse-video-2.0",
     "kling-4.5-preview",
     "wan-3.0"
@@ -263,6 +286,7 @@ export function buildVideoProviderCatalog(env: GatewayEnv): VideoProviderCatalog
     seedance: env.SEEDANCE_MODEL_ID?.trim(),
     wan: env.WAN_MODEL_ID?.trim(),
     veo: env.VEO_MODEL_ID?.trim(),
+    huggingface: env.HF_VIDEO_MODEL_ID?.trim(),
     sora: env.SORA_MODEL_ID?.trim(),
     runway: env.RUNWAY_MODEL_ID?.trim()
   };
@@ -318,11 +342,15 @@ export function scoreVideoProviders(params: {
         eligible = false;
         ineligibleReason = `${entry.display_name} does not support aspect ratio ${params.aspectRatio}.`;
       }
-      if (eligible && params.durationSec > entry.max_duration_sec) {
+      const supportsChainingUpTo60s =
+        entry.provider === "gemini_omni" || entry.provider === "veo" || entry.provider === "huggingface";
+      const effectiveMaxDuration = supportsChainingUpTo60s ? Math.max(entry.max_duration_sec, 60) : entry.max_duration_sec;
+
+      if (eligible && params.durationSec > effectiveMaxDuration) {
         eligible = false;
-        ineligibleReason = `${entry.display_name} max single-clip duration is ${entry.max_duration_sec}s (requested ${params.durationSec}s).`;
+        ineligibleReason = `${entry.display_name} max duration is ${effectiveMaxDuration}s (requested ${params.durationSec}s).`;
       }
-      if (eligible && hasFirstLast && entry.first_last_frame_max_sec !== null && params.durationSec > entry.first_last_frame_max_sec) {
+      if (eligible && hasFirstLast && entry.first_last_frame_max_sec !== null && params.durationSec > entry.first_last_frame_max_sec && !supportsChainingUpTo60s) {
         eligible = false;
         ineligibleReason = `${entry.display_name} first+last frame mode requires duration <= ${entry.first_last_frame_max_sec}s.`;
       }

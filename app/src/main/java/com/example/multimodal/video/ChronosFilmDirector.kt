@@ -37,13 +37,17 @@ class ChronosFilmDirector(
         val cleanPrompt = rawPrompt.trim()
         val sceneCount = (durationSeconds / 5).coerceIn(3, 12)
         val secPerScene = (durationSeconds / sceneCount).coerceAtLeast(3)
-        val isScenicOnly = ChronosSuperMixedFusionDirector.isVisualScenicPromptWithoutStory(cleanPrompt)
-        val defaultAudioMode = if (isScenicOnly) ChronosAudioMode.SCENIC_AMBIENT else ChronosAudioMode.NARRATED
-        val fallback = baseBrain.buildDeterministicPlan(cleanPrompt, aspectRatio, sceneCount, secPerScene).copy(
+        val explicitScriptMode = ChronosSuperMixedFusionDirector.hasExplicitSpokenScript(cleanPrompt)
+        val isScenicOnly = !explicitScriptMode && ChronosSuperMixedFusionDirector.isVisualScenicPromptWithoutStory(cleanPrompt)
+        val defaultAudioMode = when {
+            explicitScriptMode -> ChronosAudioMode.VOICE_ACTING_SCRIPT
+            isScenicOnly -> ChronosAudioMode.SCENIC_AMBIENT
+            else -> ChronosAudioMode.NARRATED
+        }
+        val baseFallback = baseBrain.buildDeterministicPlan(cleanPrompt, aspectRatio, sceneCount, secPerScene)
+        val fallback = baseFallback.copy(
             audioMode = defaultAudioMode,
-            scenes = baseBrain.buildDeterministicPlan(cleanPrompt, aspectRatio, sceneCount, secPerScene).scenes.map {
-                it.copy(audioMode = defaultAudioMode)
-            }
+            scenes = baseFallback.scenes.map { it.copy(audioMode = defaultAudioMode) }
         )
         if (cleanPrompt.isBlank() || !thinkingLevel.enablePromptDirector) {
             return fallback
@@ -56,7 +60,7 @@ class ChronosFilmDirector(
             ThinkingLevelOption.HIGH -> 34_000L
             ThinkingLevelOption.EXTREME_SUPER_POWERFUL -> 42_000L
         }
-        val dynamicMaxTokens = maxOf(MIN_DIRECTOR_MAX_TOKENS, thinkingLevel.directorMaxTokens, sceneCount * 360)
+        val dynamicMaxTokens = maxOf(MIN_DIRECTOR_MAX_TOKENS, thinkingLevel.directorMaxTokens, sceneCount * 420)
             .coerceIn(MIN_DIRECTOR_MAX_TOKENS, 8_192)
 
         val userBrief = buildString {
@@ -67,10 +71,10 @@ class ChronosFilmDirector(
             appendLine("EXACT Scene Count: $sceneCount")
             appendLine("Duration per scene: ~${secPerScene}s")
             appendLine("Every scene MUST describe a genuinely distinct visual shot (different angle, distance, lighting moment, or subject action).")
-            if (isScenicOnly) {
-                appendLine("Purely scenic visual prompt: set audio_mode to SCENIC_AMBIENT, set narration_text and subtitle_text to empty string \"\", and provide a rich soundscape_cue.")
-            } else {
-                appendLine("Set audio_mode to NARRATED (or DIALOGUE if spoken dialogue fits). Each narration_text must be 8-14 natural spoken words fitting ~5s. Never repeat identical narration across consecutive scenes. Never read camera directions aloud.")
+            when {
+                isScenicOnly -> appendLine("Purely scenic visual prompt: set audio_mode to SCENIC_AMBIENT (or PURE_SFX_AMBIENT / SILENT), set narration_text and subtitle_text to empty string \"\", and provide a rich soundscape_cue.")
+                explicitScriptMode -> appendLine("Explicit spoken script / voice acting detected: set audio_mode to VOICE_ACTING_SCRIPT (or DIALOGUE), preserve the full spoken character lines in narration_line without summarizing or truncating them, and never read camera directions aloud.")
+                else -> appendLine("Set audio_mode to NARRATED (or DIALOGUE if spoken dialogue fits). Each narration_text must be 8-14 natural spoken words fitting ~5s. Never repeat identical narration across consecutive scenes. Never read camera directions aloud.")
             }
             appendLine("Maintain consistent characterAndWorldLock, lighting, and color grade continuity across every scene.")
         }
@@ -155,9 +159,14 @@ class ChronosFilmDirector(
         val styleLock = json.optString("character_and_world_lock")
             .ifBlank { json.optString("visual_style_lock") }
             .ifBlank { fallback.visualStyleLock }
-            .take(360)
+            .take(2_400)
         val planAudioMode = if (isScenicOnly) {
-            ChronosAudioMode.SCENIC_AMBIENT
+            val parsed = ChronosAudioMode.parse(json.optString("audio_mode"), ChronosAudioMode.SCENIC_AMBIENT)
+            if (parsed in setOf(ChronosAudioMode.SCENIC_AMBIENT, ChronosAudioMode.PURE_SFX_AMBIENT, ChronosAudioMode.SILENT)) {
+                parsed
+            } else {
+                ChronosAudioMode.SCENIC_AMBIENT
+            }
         } else {
             ChronosAudioMode.parse(json.optString("audio_mode"), defaultAudioMode)
         }
@@ -176,18 +185,29 @@ class ChronosFilmDirector(
                 "$rawVisual. Style lock: $styleLock"
             }
             val shotAudioMode = if (isScenicOnly) {
-                ChronosAudioMode.SCENIC_AMBIENT
+                val parsed = ChronosAudioMode.parse(item.optString("audio_mode"), planAudioMode)
+                if (parsed in setOf(ChronosAudioMode.SCENIC_AMBIENT, ChronosAudioMode.PURE_SFX_AMBIENT, ChronosAudioMode.SILENT)) {
+                    parsed
+                } else {
+                    ChronosAudioMode.SCENIC_AMBIENT
+                }
             } else {
                 ChronosAudioMode.parse(item.optString("audio_mode"), planAudioMode)
             }
-            val rawNarration = if (shotAudioMode == ChronosAudioMode.SCENIC_AMBIENT) {
+            val isNonSpokenMode = shotAudioMode in setOf(
+                ChronosAudioMode.SCENIC_AMBIENT,
+                ChronosAudioMode.PURE_SFX_AMBIENT,
+                ChronosAudioMode.SILENT
+            )
+            val rawNarration = if (isNonSpokenMode) {
                 ""
             } else {
                 item.optString("narration_line")
                     .ifBlank { item.optString("narration_text") }
                     .trim()
             }
-            val cleanedNarration = NarrationSanitizer.cleanNarrationForSpeech(rawNarration).take(220)
+            val maxNarrationChars = if (explicitScriptMode || shotAudioMode == ChronosAudioMode.VOICE_ACTING_SCRIPT) 1_200 else 360
+            val cleanedNarration = NarrationSanitizer.cleanNarrationForSpeech(rawNarration).take(maxNarrationChars)
             val narration = if (cleanedNarration.equals(prevNarration, ignoreCase = true)) {
                 ""
             } else {
@@ -206,14 +226,14 @@ class ChronosFilmDirector(
             CinemaScene(
                 sceneIndex = idx + 1,
                 durationSec = item.optInt("duration_sec", secPerScene).coerceIn(3, 30),
-                visualPromptEn = lockedVisual.take(1_400),
+                visualPromptEn = lockedVisual.take(4_000),
                 cameraMotion = CameraMotion.parse(item.optString("camera_motion"), idx),
                 narrationText = narration,
                 subtitleText = subtitle,
-                lightingMood = item.optString("lighting_mood").take(120),
+                lightingMood = item.optString("lighting_mood").take(180),
                 colorGradePreset = item.optString("color_grade_preset").take(80),
                 audioMode = shotAudioMode,
-                soundscapeCue = item.optString("soundscape_cue").take(120)
+                soundscapeCue = item.optString("soundscape_cue").take(180)
             )
         }
 
@@ -238,7 +258,7 @@ class ChronosFilmDirector(
               "title": "Short film title",
               "detected_language": "en-US | bn-IN | hi-IN",
               "character_and_world_lock": "Shared color grade, protagonist look, wardrobe, lighting anchor matching the user's requested realism or medium.",
-              "audio_mode": "SCENIC_AMBIENT | NARRATED | DIALOGUE",
+              "audio_mode": "SCENIC_AMBIENT | PURE_SFX_AMBIENT | SILENT | NARRATED | DIALOGUE | VOICE_ACTING_SCRIPT",
               "scenes": [
                 {
                   "scene_index": 1,
@@ -247,8 +267,8 @@ class ChronosFilmDirector(
                   "camera_motion": "PUSH_IN | PULL_OUT | PAN_LEFT | PAN_RIGHT | TILT_UP | ORBIT_DRIFT | LOCKED_CINEMA",
                   "lighting_mood": "Short lighting descriptor",
                   "color_grade_preset": "CINEMATIC_WARM | COOL_TWILIGHT | GOLDEN_HOUR | NATURAL_DOC | NEON_NOIR",
-                  "audio_mode": "SCENIC_AMBIENT | NARRATED | DIALOGUE",
-                  "narration_line": "8-14 natural spoken words matching user language with ZERO scene labels, ZERO filler clichés, ZERO camera directions. Empty string \"\" for SCENIC_AMBIENT.",
+                  "audio_mode": "SCENIC_AMBIENT | PURE_SFX_AMBIENT | SILENT | NARRATED | DIALOGUE | VOICE_ACTING_SCRIPT",
+                  "narration_line": "Natural spoken line matching user language with ZERO scene labels, ZERO filler clichés, ZERO camera directions. Empty string \"\" for SCENIC_AMBIENT / PURE_SFX_AMBIENT / SILENT.",
                   "subtitle_text": "Short clean caption (<=90 chars) matching narration_line, or empty string \"\" if silent.",
                   "soundscape_cue": "e.g. ocean waves, distant wind, soft rain, quiet forest breeze"
                 }

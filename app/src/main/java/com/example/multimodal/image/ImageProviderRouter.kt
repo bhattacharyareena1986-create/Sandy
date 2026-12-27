@@ -2,7 +2,6 @@ package com.example.multimodal.image
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.util.Base64
 import com.example.data.models.ThinkingLevelOption
 import com.example.media.MediaExportHelper
@@ -241,11 +240,11 @@ class ImageProviderRouter(
             var proxyError: String? = null
 
             if (isReachableGatewayUrl(gatewayUrl) && initialProxyCredential != null) {
-                val proxyLadder = when {
-                    thinkingLevel == ThinkingLevelOption.HIGH || thinkingLevel == ThinkingLevelOption.EXTREME_SUPER_POWERFUL ->
-                        listOf(CF_FLUX_2_DEV, CF_FLUX_KLEIN_9B, CF_FLUX_KLEIN, CF_LUCID_ORIGIN, CF_PHOENIX, CF_FLUX_SCHNELL)
+                val proxyLadder = when (thinkingLevel) {
+                    ThinkingLevelOption.NORMAL ->
+                        listOf(CF_FLUX_KLEIN, CF_FLUX_2_DEV, CF_FLUX_KLEIN_9B, CF_LUCID_ORIGIN, CF_PHOENIX, CF_FLUX_SCHNELL)
                     else ->
-                        listOf(CF_FLUX_KLEIN, CF_FLUX_KLEIN_9B, CF_FLUX_2_DEV, CF_LUCID_ORIGIN, CF_PHOENIX, CF_FLUX_SCHNELL)
+                        listOf(CF_FLUX_2_DEV, CF_FLUX_KLEIN_9B, CF_LUCID_ORIGIN, CF_FLUX_KLEIN, CF_PHOENIX, CF_FLUX_SCHNELL)
                 }
                 val preferredModel = if (isExplicitCfModel) {
                     normalizedSelection
@@ -588,10 +587,10 @@ class ImageProviderRouter(
 
         val highFidelityModel = preferredModelOrder?.firstOrNull {
             it == CF_FLUX_2_DEV || it == CF_LUCID_ORIGIN || it == CF_FLUX_KLEIN_9B || it == CF_FLUX_KLEIN
-        } ?: if (thinkingLevel == ThinkingLevelOption.HIGH || thinkingLevel == ThinkingLevelOption.EXTREME_SUPER_POWERFUL) {
-            CF_FLUX_2_DEV
-        } else {
+        } ?: if (thinkingLevel == ThinkingLevelOption.NORMAL) {
             CF_FLUX_KLEIN
+        } else {
+            CF_FLUX_2_DEV
         }
 
         val paidGeminiKey = credentialStore.getPaidGeminiKey()?.trim().orEmpty()
@@ -790,8 +789,7 @@ class ImageProviderRouter(
         var w = requestedAspect.width
         var h = requestedAspect.height
         if (!skipBoundsCheckForUnitTest) {
-            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeFile(file.absolutePath, opts)
+            val opts = BoundedBitmapDecoder.readBounds(file)
             if (opts.outWidth <= 0 || opts.outHeight <= 0) {
                 return CandidateScore(isValid = false, score = 0, width = opts.outWidth, height = opts.outHeight)
             }
@@ -807,19 +805,21 @@ class ImageProviderRouter(
             else -> 14
         }
         val modelBonus = when {
+            modelId == GEMINI_NANO_BANANA_3_MODEL -> 30
             modelId == GEMINI_BYOK_MODEL_SELECTION || modelId.startsWith("gemini-") -> 28
-            modelId == CF_FLUX_2_DEV -> 26
+            modelId == CF_FLUX_2_DEV -> 28
             modelId == CF_LUCID_ORIGIN || modelId == CF_FLUX_KLEIN_9B -> 24
-            modelId == CF_FLUX_KLEIN -> 20
-            modelId == CF_PHOENIX -> 18
-            modelId == CF_FLUX_SCHNELL -> 15
-            else -> 14
+            modelId == CF_FLUX_KLEIN -> 18
+            modelId == CF_PHOENIX -> 16
+            modelId == CF_FLUX_SCHNELL -> 10
+            else -> 12
         }
-        val detailScore = ((file.length() / 16_384L).toInt()).coerceIn(2, 14)
+        val detailScore = ((file.length() / 16_384L).toInt()).coerceIn(2, 18)
+        val lowEntropyPenalty = if (file.length() in 1L..70_000L && modelId == CF_FLUX_SCHNELL) -4 else 0
         val speedBonus = if (latencyMs in 1..4_000L) 2 else 0
         return CandidateScore(
             isValid = true,
-            score = (aspectScore + resScore + modelBonus + detailScore + speedBonus).coerceIn(1, 100),
+            score = (aspectScore + resScore + modelBonus + detailScore + speedBonus + lowEntropyPenalty).coerceIn(1, 100),
             width = w,
             height = h
         )
@@ -988,6 +988,11 @@ class ImageProviderRouter(
     ): Pair<ByteArray, String> {
         val alignedW = alignMultipleOf16(aspect.width.coerceAtMost(1280))
         val alignedH = alignMultipleOf16(aspect.height.coerceAtMost(1280))
+        val requestedSteps = if (preferredModel == CF_FLUX_2_DEV && blueprint.recommendedSteps < 24) {
+            FLUX_2_DEV_DEFAULT_STEPS
+        } else {
+            blueprint.recommendedSteps.coerceIn(4, 28)
+        }
         val payload = JSONObject()
             .put("prompt", blueprint.masterPromptEn)
             .put("negative_prompt", blueprint.negativePrompt)
@@ -996,7 +1001,7 @@ class ImageProviderRouter(
             .put("width", alignedW)
             .put("height", alignedH)
             .put("seed", seed)
-            .put("steps", blueprint.recommendedSteps.coerceIn(4, 28))
+            .put("steps", requestedSteps)
 
         val encodedRefs = JSONArray()
         referenceImagePaths.take(4).forEach { refPath ->
@@ -1092,6 +1097,12 @@ class ImageProviderRouter(
     ): List<ParallelImageComparisonResult> {
         val alignedW = alignMultipleOf16(aspect.width.coerceAtMost(1280))
         val alignedH = alignMultipleOf16(aspect.height.coerceAtMost(1280))
+        val hasFlux2Dev = models.any { it.contains("flux-2-dev") }
+        val requestedSteps = if (hasFlux2Dev && blueprint.recommendedSteps < 24) {
+            FLUX_2_DEV_DEFAULT_STEPS
+        } else {
+            blueprint.recommendedSteps.coerceIn(4, 28)
+        }
         val payload = JSONObject()
             .put("prompt", blueprint.masterPromptEn)
             .put("negative_prompt", blueprint.negativePrompt)
@@ -1099,7 +1110,7 @@ class ImageProviderRouter(
             .put("width", alignedW)
             .put("height", alignedH)
             .put("seed", seed)
-            .put("steps", blueprint.recommendedSteps.coerceIn(4, 28))
+            .put("steps", requestedSteps)
 
         val encodedRefs = JSONArray()
         referenceImagePaths.take(4).forEach { refPath ->
@@ -1210,7 +1221,7 @@ class ImageProviderRouter(
                 prompt = blueprint.masterPromptEn,
                 width = alignedW,
                 height = alignedH,
-                steps = blueprint.recommendedSteps.coerceIn(4, 20),
+                steps = if (blueprint.recommendedSteps < 24) FLUX_2_DEV_DEFAULT_STEPS else blueprint.recommendedSteps.coerceIn(24, 28),
                 guidance = 4.0f,
                 seed = seed,
                 referenceImageFile = referenceImagePath?.let { File(it) }?.takeIf { it.exists() && it.length() in 1..(4 * 1024 * 1024) }
@@ -1222,7 +1233,7 @@ class ImageProviderRouter(
                 width = alignedW,
                 height = alignedH,
                 guidance = 4.5f,
-                numSteps = (blueprint.recommendedSteps * 3).coerceIn(12, 24),
+                numSteps = (blueprint.recommendedSteps * 3).coerceIn(18, 28),
                 seed = seed
             )
             modelId == CF_FLUX_SCHNELL -> buildFlux1SchnellJsonRequest(
@@ -1268,18 +1279,11 @@ class ImageProviderRouter(
     private fun reencodeReferenceImageCleanly(path: String): File? = runCatching {
         val original = File(path)
         if (!original.exists()) return null
-        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(original.absolutePath, opts)
-        val maxDim = 1024
-        var sample = 1
-        while (opts.outWidth / sample > maxDim || opts.outHeight / sample > maxDim) sample *= 2
-        val bmp = BitmapFactory.decodeFile(
-            original.absolutePath,
-            BitmapFactory.Options().apply { inSampleSize = sample }
-        ) ?: return null
+        val bmp = BoundedBitmapDecoder.decodeBoundedFile(original, maxEdgePx = 1024) ?: return null
         val out = File(context.cacheDir, "cf_clean_ref_${System.nanoTime()}.png")
-        FileOutputStream(out).use { bmp.compress(Bitmap.CompressFormat.PNG, 95, it) }
-        bmp.recycle()
+        BoundedBitmapDecoder.withRecycledBitmap(bmp) { safeBmp ->
+            FileOutputStream(out).use { safeBmp.compress(Bitmap.CompressFormat.PNG, 95, it) }
+        }
         out
     }.getOrNull()
 
@@ -1303,6 +1307,7 @@ class ImageProviderRouter(
 
     companion object {
         const val GEMINI_MODELS_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+        const val GEMINI_NANO_BANANA_3_MODEL = "gemini-nano-banana-3"
         const val GEMINI_PRO_IMAGE_MODEL = "gemini-3-pro-image"
         const val GEMINI_FLASH_IMAGE_MODEL = "gemini-3.1-flash-image"
         const val GEMINI_FLASH_LITE_IMAGE_MODEL = "gemini-3.1-flash-lite-image"
@@ -1312,6 +1317,7 @@ class ImageProviderRouter(
         const val FREE_FALLBACK_WARNING =
             "Free zero-key fallback used (rate-limited & watermarked). Sign in to Smart Gateway or add a free Cloudflare Workers AI token (or paid Gemini key) in Settings for HD watermark-free FLUX."
         const val MAX_IMAGE_PROMPT_CHARS = 1_800
+        const val FLUX_2_DEV_DEFAULT_STEPS = 26
 
         const val CF_FLUX_2_DEV = "@cf/black-forest-labs/flux-2-dev"
         const val CF_FLUX_KLEIN_9B = "@cf/black-forest-labs/flux-2-klein-9b"
@@ -1389,6 +1395,7 @@ class ImageProviderRouter(
             when (thinkingLevel) {
                 ThinkingLevelOption.HIGH,
                 ThinkingLevelOption.EXTREME_SUPER_POWERFUL -> listOf(
+                    GEMINI_NANO_BANANA_3_MODEL,
                     GEMINI_PRO_IMAGE_MODEL,
                     GEMINI_FLASH_IMAGE_MODEL,
                     GEMINI_FLASH_LITE_IMAGE_MODEL,
@@ -1397,6 +1404,7 @@ class ImageProviderRouter(
                 ThinkingLevelOption.NORMAL,
                 ThinkingLevelOption.AUTO_3_GEAR,
                 ThinkingLevelOption.THINKING -> listOf(
+                    GEMINI_NANO_BANANA_3_MODEL,
                     GEMINI_FLASH_IMAGE_MODEL,
                     GEMINI_FLASH_LITE_IMAGE_MODEL,
                     GEMINI_25_FLASH_IMAGE_MODEL
@@ -1532,8 +1540,7 @@ class ImageProviderRouter(
             }
             if (imageBytes.isEmpty()) error("Decoded image bytes are empty.")
             if (!skipBoundsCheckForUnitTest) {
-                val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size, opts)
+                val opts = BoundedBitmapDecoder.readBounds(imageBytes)
                 if (opts.outWidth <= 0 || opts.outHeight <= 0) {
                     error("Corrupted or invalid image bytes (dimensions ${opts.outWidth}x${opts.outHeight}).")
                 }
@@ -1589,7 +1596,7 @@ class ImageProviderRouter(
             prompt: String,
             width: Int,
             height: Int,
-            steps: Int = 12,
+            steps: Int = FLUX_2_DEV_DEFAULT_STEPS,
             guidance: Float = 4.0f,
             seed: Int? = null,
             referenceImageFile: File? = null

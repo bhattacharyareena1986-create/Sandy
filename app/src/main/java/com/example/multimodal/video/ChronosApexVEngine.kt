@@ -61,7 +61,13 @@ class ChronosApexVEngine(
                 }.getOrNull()
         }
     )
-    private val videoRouter = VideoProviderRouter(context, credentialStore, storyboardRenderer)
+    private val videoRouter = VideoProviderRouter(
+        context = context,
+        credentialStore = credentialStore,
+        storyboardRenderer = storyboardRenderer,
+        gatewayBaseUrlProvider = gatewayBaseUrlProvider,
+        authCredentialProvider = authCredentialProvider
+    )
 
     suspend fun generate(
         rawPrompt: String,

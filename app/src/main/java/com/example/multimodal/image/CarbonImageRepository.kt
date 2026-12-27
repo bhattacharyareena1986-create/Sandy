@@ -2,7 +2,6 @@ package com.example.multimodal.image
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -420,7 +419,7 @@ class CarbonImageRepository(
                 put("models", JSONArray(parallelModels))
                 put("width", alignedW)
                 put("height", alignedH)
-                put("steps", 6)
+                put("steps", if (highFidelityModel == ImageProviderRouter.CF_FLUX_2_DEV) ImageProviderRouter.FLUX_2_DEV_DEFAULT_STEPS else 18)
                 val firstRefB64 = references.firstOrNull { !it.dataBase64.isNullOrBlank() }?.dataBase64
                 if (!firstRefB64.isNullOrBlank()) {
                     put("image", firstRefB64)
@@ -447,8 +446,7 @@ class CarbonImageRepository(
                 val ext = ImageProviderRouter.detectImageExtension(bytes)
                 val outFile = File(projectStore.assetsDir(), "carbon_sm_${ts}_${i}_${UUID.randomUUID().toString().take(6)}.$ext")
                 outFile.writeBytes(bytes)
-                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeFile(outFile.absolutePath, bounds)
+                val bounds = BoundedBitmapDecoder.readBounds(outFile)
                 val w = if (bounds.outWidth > 0) bounds.outWidth else alignedW
                 val h = if (bounds.outHeight > 0) bounds.outHeight else alignedH
                 val modelScore = when (modelId) {
@@ -483,10 +481,15 @@ class CarbonImageRepository(
             val promotedCandidates = ranked.mapIndexed { idx, pair -> pair.second.copy(isWinner = idx == 0) }
             val winningArtifact = ranked.first().first
             val winningCandidate = promotedCandidates.first()
-            val summary = if (promotedCandidates.size > 1) {
-                "${promotedCandidates.size} engines fused"
+            val dimsLabel = if (winningCandidate.width > 0 && winningCandidate.height > 0) {
+                " • ${winningCandidate.width}x${winningCandidate.height}"
             } else {
-                winningCandidate.backendLabel
+                ""
+            }
+            val summary = if (promotedCandidates.size > 1) {
+                "${promotedCandidates.size} engines fused$dimsLabel"
+            } else {
+                "${winningCandidate.backendLabel}$dimsLabel"
             }
             CarbonImageGenerateResult(
                 provider = "cloudflare_flux",
@@ -564,12 +567,26 @@ class CarbonImageRepository(
      */
     fun renderCrispTextOverlayBitmap(sourceFile: File, exactText: String): File? {
         if (!sourceFile.exists() || exactText.isBlank()) return null
-        val src = BitmapFactory.decodeFile(sourceFile.absolutePath)?.copy(Bitmap.Config.ARGB_8888, true) ?: return null
-        return try {
-            val canvas = Canvas(src)
-            val padX = (src.width * 0.08f)
-            val textWidth = (src.width - padX * 2).toInt().coerceAtLeast(120)
-            val textSizePx = (src.width / 14f).coerceIn(28f, 128f)
+        val decoded = BoundedBitmapDecoder.decodeBoundedFile(
+            sourceFile,
+            maxEdgePx = BoundedBitmapDecoder.DEFAULT_MAX_EDGE_PX
+        ) ?: return null
+        val src = if (decoded.isMutable && decoded.config == Bitmap.Config.ARGB_8888) {
+            decoded
+        } else {
+            var copied: Bitmap? = null
+            try {
+                copied = decoded.copy(Bitmap.Config.ARGB_8888, true)
+                copied
+            } finally {
+                BoundedBitmapDecoder.recycleIfIntermediate(decoded, copied)
+            } ?: return null
+        }
+        return BoundedBitmapDecoder.withRecycledBitmap(src) { mutable ->
+            val canvas = Canvas(mutable)
+            val padX = (mutable.width * 0.08f)
+            val textWidth = (mutable.width - padX * 2).toInt().coerceAtLeast(120)
+            val textSizePx = (mutable.width / 14f).coerceIn(28f, 128f)
             val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.WHITE
                 this.textSize = textSizePx
@@ -580,38 +597,35 @@ class CarbonImageRepository(
                 .obtain(exactText, 0, exactText.length, textPaint, textWidth)
                 .setAlignment(Layout.Alignment.ALIGN_CENTER)
                 .build()
-            val bandHeight = layout.height + src.height * 0.06f
+            val bandHeight = layout.height + mutable.height * 0.06f
             val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.argb(145, 10, 12, 20)
             }
-            canvas.drawRect(0f, 0f, src.width.toFloat(), bandHeight, bgPaint)
+            canvas.drawRect(0f, 0f, mutable.width.toFloat(), bandHeight, bgPaint)
             canvas.save()
-            canvas.translate(padX, src.height * 0.025f)
+            canvas.translate(padX, mutable.height * 0.025f)
             layout.draw(canvas)
             canvas.restore()
 
             val outFile = File(projectStore.assetsDir(), "carbon_overlay_${System.currentTimeMillis()}.png")
             FileOutputStream(outFile).use { fos ->
-                src.compress(Bitmap.CompressFormat.PNG, 100, fos)
+                mutable.compress(Bitmap.CompressFormat.PNG, 100, fos)
             }
             outFile
-        } finally {
-            src.recycle()
         }
     }
 
     fun encodeScaledBase64(file: File, maxDim: Int = 1024): String? = runCatching {
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        val bounds = BoundedBitmapDecoder.readBounds(file)
         if (bounds.outWidth <= 0) return encodeFileToBase64(file)
-        var sample = 1
-        while (bounds.outWidth / sample > maxDim || bounds.outHeight / sample > maxDim) sample *= 2
-        val bmp = BitmapFactory.decodeFile(file.absolutePath, BitmapFactory.Options().apply { inSampleSize = sample })
+        val bmp = BoundedBitmapDecoder.decodeBoundedFile(file, maxEdgePx = maxDim)
             ?: return encodeFileToBase64(file)
-        val baos = ByteArrayOutputStream()
-        bmp.compress(Bitmap.CompressFormat.PNG, 95, baos)
-        bmp.recycle()
-        Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
+        val encodedBytes = BoundedBitmapDecoder.withRecycledBitmap(bmp) { safeBmp ->
+            val baos = ByteArrayOutputStream()
+            safeBmp.compress(Bitmap.CompressFormat.PNG, 95, baos)
+            baos.toByteArray()
+        }
+        Base64.encodeToString(encodedBytes, Base64.NO_WRAP)
     }.getOrNull()
 
     private fun encodeFileToBase64(file: File): String? = runCatching {

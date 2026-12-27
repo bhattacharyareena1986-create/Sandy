@@ -11,11 +11,12 @@ import type {
 
 const DEFAULT_MODEL_BY_PROVIDER: Record<VideoProviderId, string> = {
   gemini_omni: "gemini-omni-1.2-flash",
+  veo: "veo-3.1-generate-001",
+  huggingface: "Lightricks/LTX-2.5",
   kling: "kling-4.5-preview",
   meta_muse: "muse-video-2.0",
   seedance: "dreamina-seedance-2-6-261215",
   wan: "wan-3.0",
-  veo: "veo-3.1-generate-preview",
   runway: "gen-4.5",
   sora: "sora-2"
 };
@@ -26,6 +27,11 @@ const RATES_USD_PER_SEC: Record<VideoProviderId, Partial<Record<VideoResolutionT
     "720p": 0.07,
     "1080p": 0.104,
     "4k": 0.209
+  },
+  huggingface: {
+    "480p": 0,
+    "720p": 0,
+    "1080p": 0
   },
   kling: {
     "480p": 0.045,
@@ -71,6 +77,7 @@ export function normalizeResolutionForProvider(
 ): VideoResolutionTier {
   const rates = RATES_USD_PER_SEC[provider];
   if (rates[requested] !== undefined) return requested;
+  if (provider === "huggingface") return requested === "4k" ? "1080p" : requested === "360p" ? "480p" : "720p";
   if (provider === "meta_muse") return "720p";
   if (provider === "wan") return requested === "4k" ? "1080p" : "720p";
   if (provider === "seedance") return requested === "360p" ? "480p" : requested === "4k" ? "1080p" : "720p";
@@ -124,22 +131,26 @@ export function estimateVideoCost(params: {
   const totalBoth = supportsDraft ? roundUsd(draftCost + finalCost) : finalCost;
 
   const billingWarning =
-    provider === "kling"
-      ? "480p draft and 1080p conversion are billed separately on Kling 4.5 Preview."
-      : supportsDraft
-        ? `Draft (${draftRes}) and final (${finalRes}) are separate paid API renders.`
-        : `${modelId} renders directly at ${finalRes} without a separate low-res draft endpoint.`;
+    provider === "huggingface"
+      ? "Hugging Face Inference serverless ($0.00 with HF_TOKEN) renders true neural motion directly without Gemini/Runway paid billing."
+      : provider === "kling"
+        ? "480p draft and 1080p conversion are billed separately on Kling 4.5 Preview."
+        : supportsDraft
+          ? `Draft (${draftRes}) and final (${finalRes}) are separate paid API renders.`
+          : `${modelId} renders directly at ${finalRes} without a separate low-res draft endpoint.`;
 
   const retentionWarning =
-    provider === "wan"
-      ? "Wan 3.0 signed URLs expire in 24 hours — Android downloads MP4 immediately."
-      : provider === "veo"
-        ? "Veo 3.1 hosted videos expire after 2 days (48h) and carry SynthID watermarking."
-        : provider === "meta_muse"
-          ? "Meta Muse Video 2 assets retain for 30 days at 720p 24fps H.264 + AAC."
-          : provider === "sora"
-            ? "OpenAI Sora 2 download URLs expire in 1 hour — Android downloads MP4 immediately."
-            : "Hosted remote clips should be downloaded to device storage immediately on completion.";
+    provider === "huggingface"
+      ? "Hugging Face LTX-2.5/Wan2.2 returns MP4 stream synchronously via /content proxy — Android saves immediately."
+      : provider === "wan"
+        ? "Wan 3.0 signed URLs expire in 24 hours — Android downloads MP4 immediately."
+        : provider === "veo"
+          ? "Veo 3.1 hosted videos expire after 2 days (48h) and carry SynthID watermarking."
+          : provider === "meta_muse"
+            ? "Meta Muse Video 2 assets retain for 30 days at 720p 24fps H.264 + AAC."
+            : provider === "sora"
+              ? "OpenAI Sora 2 download URLs expire in 1 hour — Android downloads MP4 immediately."
+              : "Hosted remote clips should be downloaded to device storage immediately on completion.";
 
   return {
     provider,

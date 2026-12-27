@@ -28,9 +28,43 @@ import {
   validateFreeOnlyModel
 } from "./security.js";
 
-const RETRYABLE_HTTP_STATUSES = new Set([401, 402, 403, 408, 429, 500, 502, 503, 504]);
+import { sharedDeadModelStore } from "./discovery.js";
+
+const RETRYABLE_HTTP_STATUSES = new Set([401, 402, 403, 404, 408, 410, 429, 500, 502, 503, 504]);
+const MODEL_RETIRED_STATUSES = new Set([404, 410]);
 const PER_ATTEMPT_TIMEOUT_MS = 20_000;
 const REASONING_PER_ATTEMPT_TIMEOUT_MS = 45_000;
+
+interface CandidateFailureDetail {
+  provider: ProviderKey;
+  model: string;
+  status: number;
+  reason: string;
+}
+
+function parseUpstreamErrorReason(rawText: string, status: number, secrets: string[]): string {
+  const trimmed = rawText.trim();
+  let extracted = "";
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(trimmed) as {
+        error?: { message?: unknown } | string;
+        message?: unknown;
+      };
+      if (typeof parsed.error === "string") {
+        extracted = parsed.error;
+      } else if (parsed.error && typeof parsed.error === "object" && typeof parsed.error.message === "string") {
+        extracted = parsed.error.message;
+      } else if (typeof parsed.message === "string") {
+        extracted = parsed.message;
+      }
+    } catch {
+      // Fallback to raw truncated text
+    }
+  }
+  const base = (extracted || trimmed || `HTTP ${status}`).replace(/\s+/g, " ").trim().slice(0, 220);
+  return redactSecrets(base, secrets);
+}
 const REASONING_PARAM_ERROR_PATTERN = /(reasoning(?:_[a-z]+)?|thinking(?:_[a-z]+)?|include_reasoning|\beffort\b)/i;
 
 export interface FailoverRuntimeOptions {
@@ -160,7 +194,8 @@ export async function handleChatCompletionsWithFailover(
     excludeProviders: body.exclude_providers,
     requiresVision,
     configuredProviders,
-    strictProvider
+    strictProvider,
+    isModelDead: (provider, modelId) => sharedDeadModelStore.isDead(provider, modelId, nowFn())
   });
 
   if (plan.length === 0) {
@@ -238,8 +273,12 @@ export async function handleChatCompletionsWithFailover(
 
   let fallbackCount = 0;
   const failureNotes: string[] = [];
+  const candidateFailures: CandidateFailureDetail[] = [];
 
   for (const candidate of safePlan) {
+    if (sharedDeadModelStore.isDead(candidate.provider, candidate.modelId, nowFn())) {
+      continue;
+    }
     const keys = getProviderKeyPool(env, candidate.provider);
     if (keys.length === 0) continue;
 
@@ -356,12 +395,35 @@ export async function handleChatCompletionsWithFailover(
             );
           }
 
+          // Model retired / removed (HTTP 404 or 410): cool down ONLY this provider:modelId for 6 hours.
+          // Do NOT penalize the API key — immediately advance to the next model / provider candidate!
+          if (MODEL_RETIRED_STATUSES.has(errStatus)) {
+            const errBodyText = await upstream.text().catch(() => "");
+            const reason = parseUpstreamErrorReason(errBodyText, errStatus, secrets);
+            sharedDeadModelStore.markDead(candidate.provider, candidate.modelId, errStatus, nowFn(), reason);
+            failureNotes.push(`${candidate.provider}/${candidate.modelId}: HTTP ${errStatus} (${reason})`);
+            candidateFailures.push({
+              provider: candidate.provider,
+              model: candidate.modelId,
+              status: errStatus,
+              reason
+            });
+            fallbackCount += 1;
+            break; // Exit key loop immediately to try next model/provider
+          }
+
           // Cancel failed body immediately to free Cloudflare's 6-connection slot.
           await upstream.body?.cancel().catch(() => {});
 
           if (RETRYABLE_HTTP_STATUSES.has(errStatus)) {
             cooldownStore.markCooldown(candidate.provider, keyIndex, errStatus, nowFn());
             failureNotes.push(`${candidate.provider}[k${keyIndex}]: HTTP ${errStatus}`);
+            candidateFailures.push({
+              provider: candidate.provider,
+              model: candidate.modelId,
+              status: errStatus,
+              reason: `HTTP ${errStatus}`
+            });
             fallbackCount += 1;
             break; // Advance to next key in pool
           }
@@ -398,9 +460,18 @@ export async function handleChatCompletionsWithFailover(
           const safeMsg = redactSecrets(rawMsg, secrets);
           cooldownStore.markCooldown(candidate.provider, keyIndex, 504, nowFn());
           failureNotes.push(`${candidate.provider}[k${keyIndex}]: ${safeMsg}`);
+          candidateFailures.push({
+            provider: candidate.provider,
+            model: candidate.modelId,
+            status: 504,
+            reason: safeMsg.slice(0, 220)
+          });
           fallbackCount += 1;
           break; // Advance to next key in pool
         }
+      }
+      if (sharedDeadModelStore.isDead(candidate.provider, candidate.modelId, nowFn())) {
+        break; // Skip remaining keys for a retired/404 model
       }
     }
   }
@@ -414,7 +485,8 @@ export async function handleChatCompletionsWithFailover(
             secrets
           ),
           type: "provider_unavailable_on_gateway",
-          requested_provider: requestedProvider
+          requested_provider: requestedProvider,
+          candidates: candidateFailures
         }
       },
       424,
@@ -434,7 +506,8 @@ export async function handleChatCompletionsWithFailover(
           `All configured free-tier providers failed (${failureNotes.join("; ")}).`,
           secrets
         ),
-        type: "all_providers_failed"
+        type: "all_providers_failed",
+        candidates: candidateFailures
       }
     },
     502,
@@ -460,11 +533,12 @@ export interface SuperMixedProviderResult {
 function pickParallelModelForProvider(
   provider: ProviderKey,
   requiresVision: boolean,
-  requestedModel?: string
+  requestedModel?: string,
+  nowMs = Date.now()
 ): string | null {
-  const models = FREE_MODEL_REGISTRY.filter((m) => m.provider === provider).sort(
-    (a, b) => a.priority - b.priority
-  );
+  const models = FREE_MODEL_REGISTRY.filter(
+    (m) => m.provider === provider && !sharedDeadModelStore.isDead(provider, m.id, nowMs)
+  ).sort((a, b) => a.priority - b.priority);
   if (models.length === 0) return null;
   if (requiresVision) {
     return models.find((m) => m.capabilities.includes("vision"))?.id ?? null;
@@ -566,7 +640,7 @@ export async function handleSuperMixedParallel(
 
   const candidates: Array<{ provider: ProviderKey; modelId: string }> = [];
   for (const provider of distinctProviders) {
-    const modelId = pickParallelModelForProvider(provider, requiresVision, body.model);
+    const modelId = pickParallelModelForProvider(provider, requiresVision, body.model, nowFn());
     if (!modelId) continue;
     const guard = validateFreeOnlyModel(provider, modelId);
     if (!guard.allowed) continue;

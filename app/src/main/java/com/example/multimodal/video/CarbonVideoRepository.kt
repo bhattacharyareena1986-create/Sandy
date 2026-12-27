@@ -98,7 +98,7 @@ class CarbonVideoRepository(
             val payload = JSONObject().apply {
                 put("prompt", prompt.trim())
                 if (!preferredProvider.isNullOrBlank()) put("preferred_provider", preferredProvider)
-                put("duration_sec", durationSec.coerceIn(3, 45))
+                put("duration_sec", durationSec.coerceIn(ChronosSuperMixedFusionDirector.MIN_DURATION_SEC, ChronosSuperMixedFusionDirector.MAX_DURATION_SEC))
                 put("aspect_ratio", aspectRatio)
                 put("resolution", resolution)
                 if (includeAudio != null) put("include_audio", includeAudio)
@@ -171,7 +171,7 @@ class CarbonVideoRepository(
                             planVideo(
                                 prompt = prompt,
                                 preferredProvider = preferredProvider,
-                                durationSec = durationSec.coerceIn(3, 45),
+                                durationSec = durationSec.coerceIn(ChronosSuperMixedFusionDirector.MIN_DURATION_SEC, ChronosSuperMixedFusionDirector.MAX_DURATION_SEC),
                                 aspectRatio = aspectRatio,
                                 resolution = resolution,
                                 includeAudio = includeAudio,
@@ -304,7 +304,7 @@ class CarbonVideoRepository(
             val payload = JSONObject().apply {
                 put("prompt", prompt.trim())
                 if (!provider.isNullOrBlank()) put("provider", provider)
-                put("duration_sec", durationSec.coerceIn(3, 45))
+                put("duration_sec", durationSec.coerceIn(3, 60))
                 put("aspect_ratio", aspectRatio)
                 put("resolution", resolution)
                 if (includeAudio != null) put("include_audio", includeAudio)
@@ -338,19 +338,39 @@ class CarbonVideoRepository(
             val base = normalizedGatewayBase()
             require(AppPreferences.isValidGatewayUrl(base)) { "Invalid Gateway URL." }
             val existing = jobStore.findByAnyId(jobId)
-            if (existing?.status == CarbonJobStatus.CANCELLED) {
-                return@runCatching existing
+            if (jobStore.isCancelled(jobId) || existing?.status == CarbonJobStatus.CANCELLED) {
+                return@runCatching existing ?: CarbonVideoJob(
+                    jobId = jobId,
+                    localJobId = jobId,
+                    provider = "carbon_storyboard",
+                    modelId = "4d-director-blueprint-v1",
+                    mode = CarbonExecutionMode.FREE_DIRECTOR_STORYBOARD_MODE,
+                    status = CarbonJobStatus.CANCELLED,
+                    errorMessage = "Cancelled by user."
+                )
             }
             val serverId = existing?.jobId ?: jobId
             val encoded = java.net.URLEncoder.encode(serverId, "UTF-8")
             val raw = executeGatewayJson(method = "GET", url = "$base/v1/video/jobs/$encoded", body = null)
+            // Re-check local cancellation in case cancelVideoJob ran while poll GET was in flight.
+            if (jobStore.isCancelled(jobId) || jobStore.isCancelled(serverId)) {
+                return@runCatching jobStore.findByAnyId(serverId) ?: jobStore.findByAnyId(jobId) ?: CarbonVideoJob(
+                    jobId = serverId,
+                    localJobId = existing?.localJobId ?: serverId,
+                    provider = existing?.provider ?: "carbon_storyboard",
+                    modelId = existing?.modelId ?: "4d-director-blueprint-v1",
+                    mode = existing?.mode ?: CarbonExecutionMode.FREE_DIRECTOR_STORYBOARD_MODE,
+                    status = CarbonJobStatus.CANCELLED,
+                    errorMessage = "Cancelled by user."
+                )
+            }
             val updated = CarbonVideoJob.fromJson(
                 JSONObject(raw),
                 promptFallback = existing?.prompt.orEmpty(),
                 localJobIdFallback = existing?.localJobId ?: serverId
             )
             jobStore.upsert(updated)
-            updated
+            jobStore.findByAnyId(updated.jobId) ?: updated
         }.onFailure { if (it is CancellationException) throw it }
     }
 
@@ -358,27 +378,8 @@ class CarbonVideoRepository(
         runCatching {
             val existing = jobStore.findByAnyId(jobId)
             val serverId = existing?.jobId ?: jobId
-            val base = normalizedGatewayBase()
-            if (AppPreferences.isValidGatewayUrl(base) && authCredentialProvider(false) != null && !serverId.startsWith("offline_")) {
-                val encoded = java.net.URLEncoder.encode(serverId, "UTF-8")
-                val remote = try {
-                    val raw = executeGatewayJson(method = "POST", url = "$base/v1/video/jobs/$encoded/cancel", body = "{}")
-                    CarbonVideoJob.fromJson(
-                        JSONObject(raw),
-                        promptFallback = existing?.prompt.orEmpty(),
-                        localJobIdFallback = existing?.localJobId ?: serverId
-                    )
-                } catch (ce: CancellationException) {
-                    throw ce
-                } catch (_: Throwable) {
-                    null
-                }
-                if (remote != null) {
-                    jobStore.upsert(remote)
-                    return@runCatching remote
-                }
-            }
-            val cancelled = (existing ?: CarbonVideoJob(
+            // Immediately mark CANCELLED locally so concurrent poll loops halt without waiting for network I/O.
+            val localCancelled = (existing ?: CarbonVideoJob(
                 jobId = serverId,
                 localJobId = serverId,
                 provider = "carbon_storyboard",
@@ -390,8 +391,30 @@ class CarbonVideoRepository(
                 errorMessage = "Cancelled by user.",
                 updatedAt = java.time.Instant.now().toString()
             )
-            jobStore.upsert(cancelled)
-            cancelled
+            jobStore.markCancelled(jobId)
+            jobStore.upsert(localCancelled)
+
+            val base = normalizedGatewayBase()
+            if (AppPreferences.isValidGatewayUrl(base) && authCredentialProvider(false) != null && !serverId.startsWith("offline_")) {
+                val encoded = java.net.URLEncoder.encode(serverId, "UTF-8")
+                val remote = try {
+                    val raw = executeGatewayJson(method = "POST", url = "$base/v1/video/jobs/$encoded/cancel", body = "{}")
+                    CarbonVideoJob.fromJson(
+                        JSONObject(raw),
+                        promptFallback = existing?.prompt.orEmpty(),
+                        localJobIdFallback = existing?.localJobId ?: serverId
+                    ).copy(status = CarbonJobStatus.CANCELLED)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    null
+                }
+                if (remote != null) {
+                    jobStore.upsert(remote)
+                    return@runCatching remote
+                }
+            }
+            localCancelled
         }.onFailure { if (it is CancellationException) throw it }
     }
 
@@ -714,18 +737,18 @@ class CarbonVideoRepository(
         thinkingTier: CarbonThinkingTier = CarbonThinkingTier.L3_CRITICAL_THINK
     ): CarbonVideoPlanResult {
         val clean = prompt.trim()
-        val shotCount = if (durationSec <= 8) 2 else if (durationSec <= 18) 3 else 4
-        val baseDur = (durationSec / shotCount).coerceAtLeast(2)
-        val shots = (0 until shotCount).map { i ->
+        val sceneDurationsMs = ChronosSuperMixedFusionDirector.computeExactSceneDurationsMs(durationSec * 1_000L)
+        val shotDurationsSec = sceneDurationsMs.map { ((it + 500L) / 1_000L).toInt().coerceAtLeast(1) }
+        val shots = shotDurationsSec.mapIndexed { i, shotDurSec ->
             CarbonShotSpec(
                 shotId = i + 1,
-                durationSec = if (i == shotCount - 1) (durationSec - baseDur * (shotCount - 1)).coerceAtLeast(2) else baseDur,
+                durationSec = shotDurSec,
                 cameraMovement = listOf("24mm establishing dolly push-in", "50mm smooth tracking pan", "85mm close-up orbit", "crane reveal")[i % 4],
                 subjectAction = clean,
                 physicsConstraints = "Coherent lighting, natural gravity, smooth cloth & atmosphere motion",
                 dialogueWithSpeaker = "",
                 sfxAndAmbience = if (includeAudio) "Natural cinematic ambience" else "Silent",
-                transitionToNext = if (i == shotCount - 1) "Hold final frame" else "Seamless match-cut"
+                transitionToNext = if (i == shotDurationsSec.lastIndex) "Hold final frame" else "Seamless match-cut"
             )
         }
         val bible = CarbonContinuityBible(

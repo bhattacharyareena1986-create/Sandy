@@ -274,13 +274,23 @@ export interface PlanOptions {
   requiresVision?: boolean;
   configuredProviders: ProviderKey[];
   strictProvider?: boolean;
+  modelsOverride?: RegistryModelEntry[];
+  isModelDead?: (provider: ProviderKey, modelId: string) => boolean;
 }
+
+const MAX_MODELS_PER_PROVIDER_FALLBACK = 3;
 
 /**
  * Builds an ordered failover candidate chain matching the requested mode
  * ("auto", "coding", "fast", "vision", or explicit "provider/model-id").
+ * Automatically skips dead-cooled models and supplies backup models per provider
+ * so a single HTTP 404/410 retirement never kills the failover chain.
  */
 export function buildFailoverPlan(opts: PlanOptions): RouteCandidate[] {
+  const catalog = opts.modelsOverride && opts.modelsOverride.length > 0
+    ? opts.modelsOverride
+    : FREE_MODEL_REGISTRY;
+  const isDead = opts.isModelDead ?? (() => false);
   const rawModel = (opts.requestedModel ?? "auto").trim();
   const modeLower = rawModel.toLowerCase();
   const strict = Boolean(opts.strictProvider);
@@ -304,6 +314,19 @@ export function buildFailoverPlan(opts: PlanOptions): RouteCandidate[] {
     return base;
   };
 
+  const dedupe = (list: RouteCandidate[]): RouteCandidate[] => {
+    const seen = new Set<string>();
+    const out: RouteCandidate[] = [];
+    for (const item of list) {
+      const k = `${item.provider}:${item.modelId}`;
+      if (!seen.has(k)) {
+        seen.add(k);
+        out.push(item);
+      }
+    }
+    return out;
+  };
+
   // Explicit "provider/model-id" check (only when prefix matches a known provider)
   const slashIdx = rawModel.indexOf("/");
   if (slashIdx > 0 && !["auto", "coding", "fast", "vision"].includes(modeLower)) {
@@ -320,20 +343,37 @@ export function buildFailoverPlan(opts: PlanOptions): RouteCandidate[] {
         if (excluded.has(maybeProvider) || !configuredSet.has(maybeProvider)) {
           return [];
         }
+        // Only swap if the explicitly requested model is already in 404/410 dead-model cooldown.
+        if (isDead(maybeProvider, explicitModel)) {
+          return pickModelsForProvider(maybeProvider, "auto", Boolean(opts.requiresVision), catalog, isDead, 2);
+        }
         return [explicit];
       }
+      const primaryExtras = pickModelsForProvider(
+        maybeProvider,
+        "auto",
+        Boolean(opts.requiresVision),
+        catalog,
+        isDead,
+        MAX_MODELS_PER_PROVIDER_FALLBACK
+      ).filter((c) => c.modelId !== explicitModel);
       const fallbacks = orderProviders()
         .filter((p) => p !== maybeProvider)
-        .map((p) => pickBestModelForProvider(p, "auto", Boolean(opts.requiresVision)))
-        .filter((c): c is RouteCandidate => c !== null);
-      return excluded.has(maybeProvider) ? fallbacks : [explicit, ...fallbacks];
+        .flatMap((p) => pickModelsForProvider(p, "auto", Boolean(opts.requiresVision), catalog, isDead, 2));
+      if (excluded.has(maybeProvider)) {
+        return dedupe(fallbacks);
+      }
+      const primaryList = isDead(maybeProvider, explicitModel)
+        ? primaryExtras
+        : [explicit, ...primaryExtras];
+      return dedupe([...primaryList, ...fallbacks]);
     }
   }
 
   // Exact registry ID match when not a virtual alias
   if (!["auto", "coding", "fast", "vision"].includes(modeLower)) {
     const canonical = DEPRECATION_ALIASES[rawModel] ?? rawModel;
-    const match = FREE_MODEL_REGISTRY.find(
+    const match = catalog.find(
       (m) => m.id === canonical || m.aliases?.includes(rawModel)
     );
     if (match) {
@@ -341,17 +381,27 @@ export function buildFailoverPlan(opts: PlanOptions): RouteCandidate[] {
         if (!configuredSet.has(match.provider) || excluded.has(match.provider)) {
           return [];
         }
+        if (isDead(match.provider, match.id)) {
+          return pickModelsForProvider(match.provider, "auto", Boolean(opts.requiresVision), catalog, isDead, 2);
+        }
         return [{ provider: match.provider, modelId: match.id, displayName: match.displayName }];
       }
       if (configuredSet.has(match.provider) && !excluded.has(match.provider)) {
+        const primaryExtras = pickModelsForProvider(
+          match.provider,
+          "auto",
+          Boolean(opts.requiresVision),
+          catalog,
+          isDead,
+          MAX_MODELS_PER_PROVIDER_FALLBACK
+        ).filter((c) => c.modelId !== match.id);
         const fallbacks = orderProviders()
           .filter((p) => p !== match.provider)
-          .map((p) => pickBestModelForProvider(p, "auto", Boolean(opts.requiresVision)))
-          .filter((c): c is RouteCandidate => c !== null);
-        return [
-          { provider: match.provider, modelId: match.id, displayName: match.displayName },
-          ...fallbacks
-        ];
+          .flatMap((p) => pickModelsForProvider(p, "auto", Boolean(opts.requiresVision), catalog, isDead, 2));
+        const primaryList = isDead(match.provider, match.id)
+          ? primaryExtras
+          : [{ provider: match.provider, modelId: match.id, displayName: match.displayName }, ...primaryExtras];
+        return dedupe([...primaryList, ...fallbacks]);
       }
     }
   }
@@ -361,41 +411,69 @@ export function buildFailoverPlan(opts: PlanOptions): RouteCandidate[] {
       return [];
     }
     const effectiveMode = opts.requiresVision ? "vision" : modeLower;
-    const chosen = pickBestModelForProvider(preferred, effectiveMode, Boolean(opts.requiresVision));
-    return chosen ? [chosen] : [];
+    return pickModelsForProvider(
+      preferred,
+      effectiveMode,
+      Boolean(opts.requiresVision),
+      catalog,
+      isDead,
+      MAX_MODELS_PER_PROVIDER_FALLBACK
+    );
   }
 
   const effectiveMode = opts.requiresVision ? "vision" : modeLower;
-  return orderProviders()
-    .map((p) => pickBestModelForProvider(p, effectiveMode, Boolean(opts.requiresVision)))
-    .filter((c): c is RouteCandidate => c !== null);
+  // First pass: primary healthy model from every configured provider in priority order.
+  // Second pass: backup healthy models from every configured provider (for 404/410 resilience).
+  const ordered = orderProviders();
+  const primaryPass: RouteCandidate[] = [];
+  const backupPass: RouteCandidate[] = [];
+  for (const p of ordered) {
+    const picked = pickModelsForProvider(
+      p,
+      effectiveMode,
+      Boolean(opts.requiresVision),
+      catalog,
+      isDead,
+      MAX_MODELS_PER_PROVIDER_FALLBACK
+    );
+    if (picked.length > 0) primaryPass.push(picked[0]);
+    if (picked.length > 1) backupPass.push(...picked.slice(1));
+  }
+  return dedupe([...primaryPass, ...backupPass]);
 }
 
-function pickBestModelForProvider(
+function pickModelsForProvider(
   provider: ProviderKey,
   mode: string,
-  requiresVision: boolean
-): RouteCandidate | null {
-  const models = FREE_MODEL_REGISTRY.filter((m) => m.provider === provider).sort(
-    (a, b) => a.priority - b.priority
-  );
-  if (models.length === 0) return null;
+  requiresVision: boolean,
+  catalog: RegistryModelEntry[],
+  isDead: (provider: ProviderKey, modelId: string) => boolean,
+  limit: number
+): RouteCandidate[] {
+  const models = catalog
+    .filter((m) => m.provider === provider && !isDead(provider, m.id))
+    .sort((a, b) => a.priority - b.priority);
+  if (models.length === 0) return [];
 
-  let chosen: RegistryModelEntry | undefined;
+  let ordered: RegistryModelEntry[];
   if (requiresVision || mode === "vision") {
-    chosen = models.find((m) => m.capabilities.includes("vision"));
-    if (!chosen) return null;
+    ordered = models.filter((m) => m.capabilities.includes("vision"));
+    if (ordered.length === 0) return [];
   } else if (mode === "coding") {
-    chosen = models.find((m) => m.capabilities.includes("coding")) ?? models[0];
+    const coding = models.filter((m) => m.capabilities.includes("coding"));
+    const rest = models.filter((m) => !m.capabilities.includes("coding"));
+    ordered = [...coding, ...rest];
   } else if (mode === "fast") {
-    chosen = models.find((m) => m.id.includes("instant") || m.id.includes("lite") || m.id.includes("8b")) ?? models[0];
+    const fast = models.filter((m) => m.id.includes("instant") || m.id.includes("lite") || m.id.includes("8b"));
+    const rest = models.filter((m) => !(m.id.includes("instant") || m.id.includes("lite") || m.id.includes("8b")));
+    ordered = [...fast, ...rest];
   } else {
-    chosen = models[0];
+    ordered = models;
   }
 
-  return {
+  return ordered.slice(0, Math.max(1, limit)).map((chosen) => ({
     provider: chosen.provider,
     modelId: chosen.id,
     displayName: chosen.displayName
-  };
+  }));
 }

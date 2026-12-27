@@ -107,8 +107,8 @@ class AndroidKeystoreCipher(
     }.getOrNull()
 
     companion object {
-        private const val KEYSTORE_PREFIX = "ks1:"
-        private const val FALLBACK_PREFIX = "fb1:"
+        internal const val KEYSTORE_PREFIX = "ks1:"
+        internal const val FALLBACK_PREFIX = "fb1:"
     }
 }
 
@@ -146,27 +146,47 @@ class SecureCredentialStore(
     }
 
     fun getApiKey(provider: HostingProvider): String? {
-        val stored = prefs.getString(keyPref(provider), null)
-        val decrypted = stored?.let { cipher.decrypt(it) }?.trim()?.takeIf { it.isNotEmpty() }
+        val decrypted = readAndMigrateSecret(keyPref(provider))
         if (decrypted != null) return decrypted
         if (provider == HostingProvider.FIREBASE_AI_LOGIC || provider == HostingProvider.GEMINI_PLATFORM_DIRECT) {
-            val paid = prefs.getString(PAID_GEMINI_KEY, null)
-                ?.let { cipher.decrypt(it) }
-                ?.trim()
-                ?.takeIf { it.isNotEmpty() }
+            val paid = readAndMigrateSecret(PAID_GEMINI_KEY)
             if (paid != null) return paid
-            val direct = prefs.getString(keyPref(HostingProvider.GEMINI_PLATFORM_DIRECT), null)
-                ?.let { cipher.decrypt(it) }
-                ?.trim()
-                ?.takeIf { it.isNotEmpty() }
+            val direct = readAndMigrateSecret(keyPref(HostingProvider.GEMINI_PLATFORM_DIRECT))
             if (direct != null) return direct
-            val fb = prefs.getString(keyPref(HostingProvider.FIREBASE_AI_LOGIC), null)
-                ?.let { cipher.decrypt(it) }
-                ?.takeIf { it.isNotBlank() }
+            val fb = readAndMigrateSecret(keyPref(HostingProvider.FIREBASE_AI_LOGIC))
             if (fb != null) return fb
             return buildConfigFallbackKey(HostingProvider.GEMINI_PLATFORM_DIRECT)
         }
         return buildConfigFallbackKey(provider)
+    }
+
+    /**
+     * Returns true if any stored credential is currently persisted with the software
+     * fallback (`fb1:`) prefix instead of hardware-backed Keystore (`ks1:`).
+     */
+    fun hasDegradedSecrets(): Boolean {
+        return prefs.all.values.any { value ->
+            value is String && value.startsWith(AndroidKeystoreCipher.FALLBACK_PREFIX)
+        }
+    }
+
+    /**
+     * Read-only indicator for whether any stored secret is currently using the fallback cipher.
+     */
+    fun isUsingFallbackCipher(): Boolean = hasDegradedSecrets()
+
+    private fun readAndMigrateSecret(prefKey: String, trim: Boolean = true): String? {
+        val stored = prefs.getString(prefKey, null) ?: return null
+        val decrypted = cipher.decrypt(stored) ?: return null
+        val value = if (trim) decrypted.trim() else decrypted
+        if (value.isBlank()) return null
+        if (stored.startsWith(AndroidKeystoreCipher.FALLBACK_PREFIX)) {
+            val reencrypted = cipher.encrypt(value)
+            if (reencrypted.startsWith(AndroidKeystoreCipher.KEYSTORE_PREFIX)) {
+                prefs.edit().putString(prefKey, reencrypted).apply()
+            }
+        }
+        return value
     }
 
     fun saveGeminiApiKey(rawKey: String) {
@@ -208,17 +228,13 @@ class SecureCredentialStore(
             HostingProvider.CEREBRAS
         )
         for (provider in providers) {
-            val existingStored = prefs.getString(keyPref(provider), null)
-                ?.let { cipher.decrypt(it) }
-                ?.takeIf { it.isNotBlank() }
+            val existingStored = readAndMigrateSecret(keyPref(provider))
             if (existingStored != null) continue
             val buildKey = buildConfigFallbackKey(provider) ?: continue
             saveApiKey(provider, buildKey)
             seeded.add(provider.id)
         }
-        val existingGeminiDirect = prefs.getString(PAID_GEMINI_KEY, null)
-            ?.let { cipher.decrypt(it) }
-            ?.takeIf { it.isNotBlank() }
+        val existingGeminiDirect = readAndMigrateSecret(PAID_GEMINI_KEY)
         if (existingGeminiDirect == null) {
             buildConfigFallbackKey(HostingProvider.GEMINI_PLATFORM_DIRECT)?.let { geminiKey ->
                 savePaidGeminiKey(geminiKey)
@@ -293,12 +309,10 @@ class SecureCredentialStore(
     fun exportSavedProviderKeys(): Map<HostingProvider, String> {
         val exported = linkedMapOf<HostingProvider, String>()
         val geminiKey = listOf(
-            prefs.getString(PAID_GEMINI_KEY, null),
-            prefs.getString(keyPref(HostingProvider.GEMINI_PLATFORM_DIRECT), null),
-            prefs.getString(keyPref(HostingProvider.FIREBASE_AI_LOGIC), null)
-        ).firstNotNullOfOrNull { stored ->
-            stored?.let { cipher.decrypt(it) }?.takeIf { it.isNotBlank() }
-        }
+            PAID_GEMINI_KEY,
+            keyPref(HostingProvider.GEMINI_PLATFORM_DIRECT),
+            keyPref(HostingProvider.FIREBASE_AI_LOGIC)
+        ).firstNotNullOfOrNull { prefKey -> readAndMigrateSecret(prefKey) }
         if (geminiKey != null) {
             exported[HostingProvider.GEMINI_PLATFORM_DIRECT] = geminiKey
         }
@@ -312,9 +326,7 @@ class SecureCredentialStore(
             HostingProvider.ANTHROPIC_DIRECT
         )
         for (provider in otherProviders) {
-            val saved = prefs.getString(keyPref(provider), null)
-                ?.let { cipher.decrypt(it) }
-                ?.takeIf { it.isNotBlank() }
+            val saved = readAndMigrateSecret(keyPref(provider))
             if (saved != null) {
                 exported[provider] = saved
             }
@@ -331,10 +343,7 @@ class SecureCredentialStore(
         prefs.edit().putString(GATEWAY_CLIENT_TOKEN_KEY, cipher.encrypt(trimmed)).apply()
     }
 
-    fun getGatewayClientToken(): String? {
-        val stored = prefs.getString(GATEWAY_CLIENT_TOKEN_KEY, null) ?: return null
-        return cipher.decrypt(stored)?.takeIf { it.isNotBlank() }
-    }
+    fun getGatewayClientToken(): String? = readAndMigrateSecret(GATEWAY_CLIENT_TOKEN_KEY)
 
     fun hasGatewayClientToken(): Boolean = !getGatewayClientToken().isNullOrBlank()
 
@@ -348,8 +357,7 @@ class SecureCredentialStore(
         else prefs.edit().putString(CF_ACCOUNT_ID_KEY, cipher.encrypt(trimmed)).apply()
     }
 
-    fun getCloudflareAccountId(): String? =
-        prefs.getString(CF_ACCOUNT_ID_KEY, null)?.let { cipher.decrypt(it) }?.takeIf { it.isNotBlank() }
+    fun getCloudflareAccountId(): String? = readAndMigrateSecret(CF_ACCOUNT_ID_KEY)
 
     fun saveCloudflareAiToken(token: String) {
         val trimmed = token.trim()
@@ -357,8 +365,7 @@ class SecureCredentialStore(
         else prefs.edit().putString(CF_AI_TOKEN_KEY, cipher.encrypt(trimmed)).apply()
     }
 
-    fun getCloudflareAiToken(): String? =
-        prefs.getString(CF_AI_TOKEN_KEY, null)?.let { cipher.decrypt(it) }?.takeIf { it.isNotBlank() }
+    fun getCloudflareAiToken(): String? = readAndMigrateSecret(CF_AI_TOKEN_KEY)
 
     fun saveByokVideoEndpoint(endpoint: String) {
         val trimmed = endpoint.trim().trimEnd('/')
@@ -366,8 +373,7 @@ class SecureCredentialStore(
         else prefs.edit().putString(BYOK_VIDEO_ENDPOINT_KEY, cipher.encrypt(trimmed)).apply()
     }
 
-    fun getByokVideoEndpoint(): String? =
-        prefs.getString(BYOK_VIDEO_ENDPOINT_KEY, null)?.let { cipher.decrypt(it) }?.takeIf { it.isNotBlank() }
+    fun getByokVideoEndpoint(): String? = readAndMigrateSecret(BYOK_VIDEO_ENDPOINT_KEY)
 
     fun saveByokVideoKey(rawKey: String) {
         val trimmed = rawKey.trim()
@@ -375,8 +381,7 @@ class SecureCredentialStore(
         else prefs.edit().putString(BYOK_VIDEO_API_KEY, cipher.encrypt(trimmed)).apply()
     }
 
-    fun getByokVideoKey(): String? =
-        prefs.getString(BYOK_VIDEO_API_KEY, null)?.let { cipher.decrypt(it) }?.takeIf { it.isNotBlank() }
+    fun getByokVideoKey(): String? = readAndMigrateSecret(BYOK_VIDEO_API_KEY)
 
     fun hasByokVideoConfig(): Boolean =
         !getByokVideoKey().isNullOrBlank() && !getByokVideoEndpoint().isNullOrBlank()
@@ -387,8 +392,7 @@ class SecureCredentialStore(
         else prefs.edit().putString(POLLINATIONS_API_KEY, cipher.encrypt(trimmed)).apply()
     }
 
-    fun getPollinationsApiKey(): String? =
-        prefs.getString(POLLINATIONS_API_KEY, null)?.let { cipher.decrypt(it) }?.takeIf { it.isNotBlank() }
+    fun getPollinationsApiKey(): String? = readAndMigrateSecret(POLLINATIONS_API_KEY)
 
     fun savePaidGeminiKey(rawKey: String) {
         val trimmed = rawKey.trim()
@@ -405,17 +409,11 @@ class SecureCredentialStore(
     }
 
     fun getPaidGeminiKey(): String? {
-        val stored = prefs.getString(PAID_GEMINI_KEY, null)
-            ?.let { cipher.decrypt(it) }
-            ?.takeIf { it.isNotBlank() }
+        val stored = readAndMigrateSecret(PAID_GEMINI_KEY)
         if (stored != null) return stored
-        val direct = prefs.getString(keyPref(HostingProvider.GEMINI_PLATFORM_DIRECT), null)
-            ?.let { cipher.decrypt(it) }
-            ?.takeIf { it.isNotBlank() }
+        val direct = readAndMigrateSecret(keyPref(HostingProvider.GEMINI_PLATFORM_DIRECT))
         if (direct != null) return direct
-        val fb = prefs.getString(keyPref(HostingProvider.FIREBASE_AI_LOGIC), null)
-            ?.let { cipher.decrypt(it) }
-            ?.takeIf { it.isNotBlank() }
+        val fb = readAndMigrateSecret(keyPref(HostingProvider.FIREBASE_AI_LOGIC))
         if (fb != null) return fb
         return buildConfigFallbackKey(HostingProvider.GEMINI_PLATFORM_DIRECT)
     }
@@ -439,10 +437,7 @@ class SecureCredentialStore(
         prefs.edit().putString(GITHUB_TOKEN_KEY, cipher.encrypt(trimmed)).apply()
     }
 
-    fun getGitHubToken(): String? {
-        val stored = prefs.getString(GITHUB_TOKEN_KEY, null) ?: return null
-        return cipher.decrypt(stored)?.takeIf { it.isNotBlank() }
-    }
+    fun getGitHubToken(): String? = readAndMigrateSecret(GITHUB_TOKEN_KEY)
 
     fun clearGitHubToken() {
         prefs.edit().remove(GITHUB_TOKEN_KEY).apply()
@@ -457,10 +452,7 @@ class SecureCredentialStore(
         prefs.edit().putString(GOOGLE_DRIVE_TOKEN_KEY, cipher.encrypt(trimmed)).apply()
     }
 
-    fun getGoogleDriveToken(): String? {
-        val stored = prefs.getString(GOOGLE_DRIVE_TOKEN_KEY, null) ?: return null
-        return cipher.decrypt(stored)?.takeIf { it.isNotBlank() }
-    }
+    fun getGoogleDriveToken(): String? = readAndMigrateSecret(GOOGLE_DRIVE_TOKEN_KEY)
 
     fun clearGoogleDriveToken() {
         prefs.edit().remove(GOOGLE_DRIVE_TOKEN_KEY).apply()
@@ -471,10 +463,7 @@ class SecureCredentialStore(
         prefs.edit().putString(OWNER_VERIFIER_KEY, encrypted).apply()
     }
 
-    fun getOwnerVerifier(): String? {
-        val stored = prefs.getString(OWNER_VERIFIER_KEY, null) ?: return null
-        return cipher.decrypt(stored)
-    }
+    fun getOwnerVerifier(): String? = readAndMigrateSecret(OWNER_VERIFIER_KEY, trim = false)
 
     fun clearOwnerVerifier() {
         prefs.edit().remove(OWNER_VERIFIER_KEY).apply()

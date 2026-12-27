@@ -22,6 +22,7 @@ import { pollSeedanceJob, submitSeedanceJob } from "./adapters/seedance.js";
 import { DEFAULT_OPENAI_VIDEO_BASE, pollSoraJob, submitSoraJob } from "./adapters/sora.js";
 import { pollVeoJob, submitVeoJob } from "./adapters/veo.js";
 import { pollWanJob, submitWanJob } from "./adapters/wan.js";
+import { pollHuggingFaceVideoJob, submitHuggingFaceVideoJob } from "./adapters/huggingFaceVideo.js";
 import {
   estimateVideoCost,
   normalizeResolutionForProvider,
@@ -60,7 +61,115 @@ interface StatelessJobEnvelope {
   exp?: string;
 }
 
+const MAX_IN_ISOLATE_JOBS = 256;
+const CANCEL_CACHE_TTL_SEC = 3600;
+const CANCEL_CACHE_BASE_URL = "https://sandy-cancel-cache.internal/v1/video/jobs/";
+
+interface EdgeCancelCache {
+  match(request: Request | string): Promise<Response | undefined>;
+  put(request: Request | string, response: Response): Promise<void>;
+}
+
 const inIsolateJobStore = new Map<string, CarbonVideoJob>();
+let cancelCacheOverrideForTest: EdgeCancelCache | null | undefined = undefined;
+
+function getEdgeCancelCache(): EdgeCancelCache | null {
+  if (cancelCacheOverrideForTest !== undefined) {
+    return cancelCacheOverrideForTest;
+  }
+  try {
+    const candidate = (globalThis as unknown as { caches?: { default?: EdgeCancelCache } }).caches?.default;
+    if (candidate && typeof candidate.match === "function" && typeof candidate.put === "function") {
+      return candidate;
+    }
+  } catch {
+    // Non-Workers runtime (Node unit tests) — fall back to in-isolate store.
+  }
+  return null;
+}
+
+function cancelCacheKey(jobId: string): string {
+  return `${CANCEL_CACHE_BASE_URL}${encodeURIComponent(jobId)}`;
+}
+
+function getJobFromStore(jobId: string): CarbonVideoJob | undefined {
+  const existing = inIsolateJobStore.get(jobId);
+  if (!existing) return undefined;
+  // Refresh LRU recency by moving key to insertion tail.
+  inIsolateJobStore.delete(jobId);
+  inIsolateJobStore.set(jobId, existing);
+  return existing;
+}
+
+function setJobInStore(jobId: string, job: CarbonVideoJob): void {
+  if (inIsolateJobStore.has(jobId)) {
+    inIsolateJobStore.delete(jobId);
+  }
+  inIsolateJobStore.set(jobId, job);
+  while (inIsolateJobStore.size > MAX_IN_ISOLATE_JOBS) {
+    const oldestKey = inIsolateJobStore.keys().next().value;
+    if (oldestKey === undefined) break;
+    inIsolateJobStore.delete(oldestKey);
+  }
+}
+
+async function persistCancellationMarker(cancelledJob: CarbonVideoJob): Promise<void> {
+  const cache = getEdgeCancelCache();
+  if (!cache) return;
+  try {
+    const key = cancelCacheKey(cancelledJob.job_id);
+    const resp = new Response(JSON.stringify(cancelledJob), {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": `public, max-age=${CANCEL_CACHE_TTL_SEC}`
+      }
+    });
+    await cache.put(key, resp);
+  } catch {
+    // Safe fallback if Cache API rejects or is unavailable in the current isolate/runtime.
+  }
+}
+
+async function readCancellationMarker(jobId: string): Promise<CarbonVideoJob | null> {
+  const cache = getEdgeCancelCache();
+  if (!cache) return null;
+  try {
+    const hit = await cache.match(cancelCacheKey(jobId));
+    if (!hit) return null;
+    const parsed = (await hit.json()) as CarbonVideoJob;
+    if (parsed && parsed.job_id === jobId && parsed.status === "CANCELLED") {
+      return parsed;
+    }
+  } catch {
+    // Ignore cache read failures and continue to regular lookup.
+  }
+  return null;
+}
+
+function buildCancelledFallbackJob(
+  jobId: string,
+  envelope: StatelessJobEnvelope,
+  nowIso: string
+): CarbonVideoJob {
+  return {
+    job_id: jobId,
+    provider: envelope.p,
+    model_id: envelope.m,
+    mode: "LIVE_VIDEO_RENDER",
+    status: "CANCELLED",
+    upstream_id: envelope.u,
+    draft_id: envelope.dr,
+    interaction_id: envelope.i,
+    estimated_cost_usd: envelope.cost,
+    resolution: envelope.r,
+    duration_sec: envelope.dur,
+    aspect_ratio: envelope.ar,
+    created_at: envelope.c,
+    updated_at: nowIso,
+    metadata: { cancelled_by_user: true, cross_isolate_cache_hit: true }
+  };
+}
 
 function encodeJobHandle(env: StatelessJobEnvelope): string {
   const bytes = new TextEncoder().encode(JSON.stringify(env));
@@ -108,6 +217,8 @@ function resolveProviderPrompt(
       return blueprint.compiled_prompts.wan;
     case "veo":
       return blueprint.compiled_prompts.veo;
+    case "huggingface":
+      return blueprint.compiled_prompts.huggingface ?? blueprint.compiled_prompts.veo;
     case "sora":
       return blueprint.compiled_prompts.sora ?? blueprint.compiled_prompts.veo;
     case "runway":
@@ -134,6 +245,8 @@ async function dispatchSubmit(
       return submitWanJob(env, params, fetchImpl);
     case "veo":
       return submitVeoJob(env, params, fetchImpl);
+    case "huggingface":
+      return submitHuggingFaceVideoJob(env, params, fetchImpl);
     case "sora":
       return submitSoraJob(env, params, fetchImpl);
     case "runway":
@@ -161,6 +274,8 @@ async function dispatchPoll(
       return pollWanJob(env, upstreamId, { fetchImpl });
     case "veo":
       return pollVeoJob(env, upstreamId, { fetchImpl });
+    case "huggingface":
+      return pollHuggingFaceVideoJob(env, upstreamId, { fetchImpl });
     case "sora":
       return pollSoraJob(env, upstreamId, { isDraft, fetchImpl });
     case "runway":
@@ -296,6 +411,11 @@ export async function handlePostVideoJob(
       provider: "carbon_storyboard",
       model_id: "4d-director-blueprint-v1",
       mode: "FREE_DIRECTOR_STORYBOARD_MODE",
+      engine_tier: "STORYBOARD_CINEMA_FALLBACK",
+      fallback_reason:
+        body.free_plan_mode === true
+          ? "Free Storyboard Plan Mode requested."
+          : "No neural video provider API key or HF_TOKEN configured on Cloudflare Worker.",
       status: "COMPLETED",
       estimated_cost_usd: 0,
       resolution: blueprint.resolution_tier,
@@ -309,7 +429,7 @@ export async function handlePostVideoJob(
         paid_video_providers_configured: configuredPaid.length
       }
     };
-    inIsolateJobStore.set(freeJobId, freeJob);
+    setJobInStore(freeJobId, freeJob);
     return jsonResponse(freeJob, 200, authHeaders);
   }
 
@@ -369,12 +489,15 @@ export async function handlePostVideoJob(
       : normalizeResolutionForProvider(provider, blueprint.resolution_tier);
   const estimatedCost = isDraft ? costBreakdown.draft_cost_usd : costBreakdown.final_cost_usd;
 
-  // Enforce Zero-Spend Billing Guard BEFORE dispatching to ANY paid provider!
-  const approval = validatePaidRenderApproval({
-    confirmPaidRender: body.confirmPaidRender,
-    maxApprovedCostUsd: body.maxApprovedCostUsd,
-    estimatedCostUsd: estimatedCost
-  });
+  // Enforce Zero-Spend Billing Guard BEFORE dispatching to ANY paid provider (tier_0_free huggingface is $0.00).
+  const isZeroCostHf = provider === "huggingface" && estimatedCost === 0;
+  const approval = isZeroCostHf
+    ? { ok: true }
+    : validatePaidRenderApproval({
+        confirmPaidRender: body.confirmPaidRender,
+        maxApprovedCostUsd: body.maxApprovedCostUsd,
+        estimatedCostUsd: estimatedCost
+      });
   if (!approval.ok) {
     return jsonResponse(
       {
@@ -438,18 +561,23 @@ export async function handlePostVideoJob(
       exp: submitted.expires_at
     });
 
+    const hfInlineB64 =
+      typeof submitted.metadata?.video_base64 === "string" ? submitted.metadata.video_base64 : undefined;
     const job: CarbonVideoJob = {
       job_id: jobId,
       provider,
       model_id: submitted.model_id,
       mode: "LIVE_VIDEO_RENDER",
+      engine_tier: "NEURAL_VIDEO_TRUE_MOTION",
+      fallback_reason: null,
       status: submitted.status,
       upstream_id: submitted.upstream_id,
       draft_id: submitted.draft_id,
       interaction_id: submitted.interaction_id,
       video_url: submitted.video_url,
+      video_base64: hfInlineB64,
       download_proxy_path:
-        (provider === "meta_muse" || provider === "sora") && submitted.video_url
+        (provider === "meta_muse" || provider === "sora" || (provider === "huggingface" && hfInlineB64))
           ? `/v1/video/jobs/${encodeURIComponent(jobId)}/content`
           : undefined,
       expires_at: submitted.expires_at,
@@ -463,7 +591,7 @@ export async function handlePostVideoJob(
       updated_at: nowIso,
       metadata: submitted.metadata
     };
-    inIsolateJobStore.set(jobId, job);
+    setJobInStore(jobId, job);
     return jsonResponse(job, 202, authHeaders);
   } catch (err) {
     if (err instanceof UpstreamVideoModelError) {
@@ -513,13 +641,18 @@ export async function handleGetVideoJob(
 ): Promise<Response> {
   const fetchImpl = runtime.fetchFn ?? fetch;
   const nowFn = runtime.nowFn ?? Date.now;
-  const cached = inIsolateJobStore.get(jobId);
+  const cached = getJobFromStore(jobId);
 
   if (cached && (cached.mode === "FREE_DIRECTOR_STORYBOARD_MODE" || cached.status === "CANCELLED")) {
     return jsonResponse(cached, 200, authHeaders);
   }
 
   const envelope = decodeJobHandle(jobId);
+  const edgeCancelled = await readCancellationMarker(jobId);
+  if (edgeCancelled) {
+    setJobInStore(jobId, edgeCancelled);
+    return jsonResponse(edgeCancelled, 200, authHeaders);
+  }
   const provider =
     (cached && cached.provider !== "carbon_storyboard" ? cached.provider : undefined) ??
     envelope?.p;
@@ -542,13 +675,16 @@ export async function handleGetVideoJob(
       provider,
       model_id: cached?.model_id ?? envelope?.m ?? provider,
       mode: "LIVE_VIDEO_RENDER",
+      engine_tier: "NEURAL_VIDEO_TRUE_MOTION",
       status: polled.status,
       upstream_id: polled.upstream_id,
       draft_id: polled.draft_id ?? cached?.draft_id ?? envelope?.dr,
       interaction_id: polled.interaction_id ?? cached?.interaction_id ?? envelope?.i,
       video_url: polled.video_url ?? cached?.video_url,
+      video_base64: cached?.video_base64,
       download_proxy_path:
-        (provider === "meta_muse" || provider === "sora") && (polled.video_url ?? cached?.video_url)
+        ((provider === "meta_muse" || provider === "sora") && (polled.video_url ?? cached?.video_url)) ||
+        (provider === "huggingface" && cached?.video_base64)
           ? `/v1/video/jobs/${encodeURIComponent(jobId)}/content`
           : undefined,
       expires_at: polled.expires_at ?? cached?.expires_at ?? envelope?.exp,
@@ -566,7 +702,7 @@ export async function handleGetVideoJob(
         ...(polled.raw_progress !== undefined ? { raw_progress: polled.raw_progress } : {})
       }
     };
-    inIsolateJobStore.set(jobId, updated);
+    setJobInStore(jobId, updated);
     return jsonResponse(updated, 200, authHeaders);
   } catch (err) {
     const msg = redactSecrets(err instanceof Error ? err.message : String(err), collectAllConfiguredSecrets(env));
@@ -585,12 +721,22 @@ export async function handleProxyVideoContent(
   runtime: FailoverRuntimeOptions = {}
 ): Promise<Response> {
   const fetchImpl = runtime.fetchFn ?? fetch;
-  const cached = inIsolateJobStore.get(jobId);
+  const cached = getJobFromStore(jobId);
   const envelope = decodeJobHandle(jobId);
   const provider =
     (cached && cached.provider !== "carbon_storyboard" ? cached.provider : undefined) ??
     envelope?.p;
   const upstreamId = cached?.upstream_id ?? envelope?.u;
+
+  if (provider === "huggingface" && cached?.video_base64) {
+    const clean = cached.video_base64.replace(/^data:[^;]+;base64,/, "");
+    const bin = atob(clean);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const headers = new Headers(authHeaders);
+    headers.set("Content-Type", "video/mp4");
+    return new Response(bytes, { status: 200, headers });
+  }
 
   if (provider === "sora" && upstreamId && env.OPENAI_API_KEY?.trim()) {
     const soraBase = (env.OPENAI_BASE_URL?.trim() || DEFAULT_OPENAI_VIDEO_BASE).replace(/\/+$/, "");
@@ -613,7 +759,7 @@ export async function handleProxyVideoContent(
 
   if (provider !== "meta_muse" || !upstreamId || !env.META_MUSE_API_KEY?.trim()) {
     return jsonResponse(
-      { error: { message: "Content proxy is only available for configured Meta Muse Video or Sora jobs.", type: "not_found" } },
+      { error: { message: "Content proxy is only available for configured Meta Muse Video, Hugging Face, or Sora jobs.", type: "not_found" } },
       404,
       authHeaders
     );
@@ -652,7 +798,7 @@ export async function handlePromoteVideoDraft(
   authHeaders: Record<string, string>,
   runtime: FailoverRuntimeOptions = {}
 ): Promise<Response> {
-  const cached = inIsolateJobStore.get(jobId);
+  const cached = getJobFromStore(jobId);
   const envelope = decodeJobHandle(jobId);
   const fetchImpl = runtime.fetchFn ?? fetch;
   const nowFn = runtime.nowFn ?? Date.now;
@@ -768,7 +914,7 @@ export async function handlePromoteVideoDraft(
       created_at: nowIso,
       updated_at: nowIso
     };
-    inIsolateJobStore.set(promotedId, job);
+    setJobInStore(promotedId, job);
     return jsonResponse(job, 202, authHeaders);
   } catch (err) {
     const msg = redactSecrets(err instanceof Error ? err.message : String(err), collectAllConfiguredSecrets(env));
@@ -792,7 +938,7 @@ export async function handleEditVideoJob(
       authHeaders
     );
   }
-  const cached = inIsolateJobStore.get(jobId);
+  const cached = getJobFromStore(jobId);
   const envelope = decodeJobHandle(jobId);
   const provider =
     (cached && cached.provider !== "carbon_storyboard" ? cached.provider : undefined) ??
@@ -829,7 +975,7 @@ export async function handleAuditVideoJob(
   authHeaders: Record<string, string>,
   runtime: FailoverRuntimeOptions = {}
 ): Promise<Response> {
-  const cached = inIsolateJobStore.get(jobId);
+  const cached = getJobFromStore(jobId);
   const envelope = decodeJobHandle(jobId);
   const report = await runVideoQaAudit(
     {
@@ -856,7 +1002,7 @@ export async function handleCancelVideoJob(
 ): Promise<Response> {
   const nowFn = runtime.nowFn ?? Date.now;
   const nowIso = new Date(nowFn()).toISOString();
-  const cached = inIsolateJobStore.get(jobId);
+  const cached = getJobFromStore(jobId);
   const envelope = decodeJobHandle(jobId);
   if (!cached && !envelope) {
     return jsonResponse(
@@ -866,36 +1012,57 @@ export async function handleCancelVideoJob(
     );
   }
 
-  const cancelledJob: CarbonVideoJob = cached
+  const cancelledTokenSeed = await sha256Hex(`cancelled:${jobId}:${nowIso}`);
+  const cancelledJobToken = `cjtx_${cancelledTokenSeed.slice(0, 24)}`;
+
+  const baseCancelled: CarbonVideoJob = cached
     ? {
         ...cached,
         status: "CANCELLED",
         updated_at: nowIso,
         metadata: { ...(cached.metadata ?? {}), cancelled_by_user: true }
       }
-    : {
-        job_id: jobId,
-        provider: envelope!.p,
-        model_id: envelope!.m,
-        mode: "LIVE_VIDEO_RENDER",
-        status: "CANCELLED",
-        upstream_id: envelope!.u,
-        draft_id: envelope!.dr,
-        interaction_id: envelope!.i,
-        estimated_cost_usd: envelope!.cost,
-        resolution: envelope!.r,
-        duration_sec: envelope!.dur,
-        aspect_ratio: envelope!.ar,
-        created_at: envelope!.c,
-        updated_at: nowIso,
-        metadata: { cancelled_by_user: true }
-      };
+    : buildCancelledFallbackJob(jobId, envelope!, nowIso);
 
-  inIsolateJobStore.set(jobId, cancelledJob);
+  const cancelledJob: CarbonVideoJob = {
+    ...baseCancelled,
+    cancelled_job_token: cancelledJobToken,
+    metadata: {
+      ...(baseCancelled.metadata ?? {}),
+      cancelled_by_user: true,
+      cross_isolate_cache_hit: false
+    }
+  };
+
+  setJobInStore(jobId, cancelledJob);
+  await persistCancellationMarker(cancelledJob);
   return jsonResponse(cancelledJob, 200, authHeaders);
 }
 
 export function clearVideoJobStoreForTest(): void {
   inIsolateJobStore.clear();
   sharedVideoCircuitBreaker.clear();
+  cancelCacheOverrideForTest = undefined;
 }
+
+export function clearInIsolateVideoJobStoreOnlyForTest(): void {
+  inIsolateJobStore.clear();
+}
+
+export function getVideoJobStoreSizeForTest(): number {
+  return inIsolateJobStore.size;
+}
+
+export function setVideoJobStoreEntryForTest(job: CarbonVideoJob): void {
+  setJobInStore(job.job_id, job);
+}
+
+export function getVideoJobStoreEntryForTest(jobId: string): CarbonVideoJob | undefined {
+  return inIsolateJobStore.get(jobId);
+}
+
+export function setVideoCancelCacheForTest(cacheImpl: EdgeCancelCache | null | undefined): void {
+  cancelCacheOverrideForTest = cacheImpl;
+}
+
+export { MAX_IN_ISOLATE_JOBS };

@@ -98,6 +98,8 @@ fun TopIntelligenceControlBar(
     frontierAccessMatrices: List<ModelAccessVerificationMatrix> = emptyList(),
     activeFusedModelNames: List<String> = emptyList(),
     onOpenEngineBlueprints: (() -> Unit)? = null,
+    onOpenSettings: (() -> Unit)? = null,
+    providerKeyStatusLookup: ((com.example.models.HostingProvider) -> String)? = null,
     modifier: Modifier = Modifier
 ) {
     val tokens = SuperMixedDesign.tokens
@@ -126,7 +128,9 @@ fun TopIntelligenceControlBar(
             carbonFusionStatus = carbonFusionStatus,
             carbonFusionStatusDetail = carbonFusionStatusDetail,
             frontierAccessMatrices = frontierAccessMatrices,
-            onSelectModel = onSelectModel
+            onSelectModel = onSelectModel,
+            onOpenSettings = onOpenSettings,
+            providerKeyStatusLookup = providerKeyStatusLookup
         )
 
         if (onOpenEngineBlueprints != null) {
@@ -304,10 +308,13 @@ fun ModelSelectorDropdownPill(
     isOmniAutoSelected: Boolean = false,
     unifiedEngines: List<UnifiedEngineRegistryEntry> = emptyList(),
     onSelectTriCoreEngine: ((CarbonEngineType) -> Unit)? = null,
+    onOpenSettings: (() -> Unit)? = null,
+    providerKeyStatusLookup: ((com.example.models.HostingProvider) -> String)? = null,
     modifier: Modifier = Modifier
 ) {
     val tokens = SuperMixedDesign.tokens
     var expanded by remember { mutableStateOf(false) }
+    var showUnconfiguredProviders by remember { mutableStateOf(false) }
     val menuScrollState = rememberScrollState()
     LaunchedEffect(expanded) {
         if (expanded) {
@@ -655,9 +662,16 @@ fun ModelSelectorDropdownPill(
                 com.example.models.HostingProvider.CEREBRAS
             )
             var runningRank = 7
+            val unconfiguredProviders = mutableListOf<com.example.models.HostingProvider>()
+
             providerOrder.forEach { provider ->
-                val groupModels = topRankedModels.filter { it.model.hostingProvider == provider }
-                if (groupModels.isNotEmpty()) {
+                // Keep ONLY active, live-selectable models in the main list (zero greyed-out retired clutter).
+                val groupModels = topRankedModels.filter {
+                    it.model.hostingProvider == provider && it.isSelectable
+                }
+                if (groupModels.isEmpty()) {
+                    unconfiguredProviders.add(provider)
+                } else {
                     val (groupTitle, shortBadge) = when (provider) {
                         com.example.models.HostingProvider.FIREBASE_AI_LOGIC -> "Gemini" to "GEMINI"
                         com.example.models.HostingProvider.NVIDIA_NIM -> "NVIDIA Build" to "NVIDIA"
@@ -672,7 +686,7 @@ fun ModelSelectorDropdownPill(
                         onClick = {},
                         text = {
                             Text(
-                                text = "$groupTitle • $shortBadge",
+                                text = "$groupTitle • $shortBadge (${groupModels.size} live)",
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = tokens.colors.secondaryAccent
@@ -684,7 +698,7 @@ fun ModelSelectorDropdownPill(
                         val displayRank = runningRank++
                         val ctxLabel = if (item.model.contextWindow >= 1_000_000) "1M ctx" else "${item.model.contextWindow / 1000}K ctx"
                         DropdownMenuItem(
-                            enabled = item.isSelectable,
+                            enabled = true,
                             onClick = {
                                 onSelectModel(item.model.internalId)
                                 expanded = false
@@ -696,7 +710,6 @@ fun ModelSelectorDropdownPill(
                             },
                             text = {
                                 Column(
-                                    modifier = Modifier.alpha(if (item.isSelectable) 1f else 0.6f),
                                     verticalArrangement = Arrangement.spacedBy(2.dp)
                                 ) {
                                     Row(
@@ -731,11 +744,63 @@ fun ModelSelectorDropdownPill(
                                     Text(
                                         text = "${item.model.originCompany.displayName} • ${item.model.officialModelId} • $ctxLabel • $0.00 Free",
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = if (item.isSelectable) tokens.colors.secondaryText else tokens.colors.error
+                                        color = tokens.colors.secondaryText
                                     )
                                 }
                             },
                             modifier = Modifier.testTag("model_option_${item.model.internalId}")
+                        )
+                    }
+                }
+            }
+
+            if (unconfiguredProviders.isNotEmpty()) {
+                HorizontalDivider(color = tokens.colors.divider)
+                DropdownMenuItem(
+                    onClick = { showUnconfiguredProviders = !showUnconfiguredProviders },
+                    trailingIcon = {
+                        Icon(
+                            imageVector = Icons.Outlined.KeyboardArrowDown,
+                            contentDescription = "Toggle unconfigured providers",
+                            tint = tokens.colors.secondaryText,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    },
+                    text = {
+                        Text(
+                            text = "Add More Free Providers (Configure Key) (${unconfiguredProviders.size})",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = tokens.colors.secondaryText
+                        )
+                    },
+                    modifier = Modifier.testTag("add_more_free_providers_toggle")
+                )
+                if (showUnconfiguredProviders) {
+                    unconfiguredProviders.forEach { provider ->
+                        val statusLine = providerKeyStatusLookup?.invoke(provider)
+                            ?: "Gateway Secret: Missing | Local Key: Not Set"
+                        DropdownMenuItem(
+                            onClick = {
+                                expanded = false
+                                onOpenSettings?.invoke()
+                            },
+                            text = {
+                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = provider.displayName,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = tokens.colors.primaryText
+                                    )
+                                    Text(
+                                        text = "$statusLine • Tap to configure",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = tokens.colors.secondaryText
+                                    )
+                                }
+                            },
+                            modifier = Modifier.testTag("configure_provider_${provider.id}")
                         )
                     }
                 }

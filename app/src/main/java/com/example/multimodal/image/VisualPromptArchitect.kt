@@ -122,7 +122,7 @@ class VisualPromptArchitect(
             intentMode = intent,
             masterPromptEn = masterPrompt.take(1_800),
             negativePrompt = obj.optString("negative_prompt").ifBlank { fallback.negativePrompt }.take(400),
-            recommendedSteps = obj.optInt("recommended_steps", 4).coerceIn(4, 8),
+            recommendedSteps = obj.optInt("recommended_steps", ImageProviderRouter.FLUX_2_DEV_DEFAULT_STEPS).coerceIn(4, 28),
             thinkingSummary = obj.optString("thinking_summary")
                 .ifBlank { fallback.thinkingSummary }
                 .take(140),
@@ -175,7 +175,7 @@ class VisualPromptArchitect(
             intentMode = intent,
             masterPromptEn = master,
             negativePrompt = DEFAULT_NEGATIVE_PROMPT,
-            recommendedSteps = 4,
+            recommendedSteps = if (isAutoExact) 24 else ImageProviderRouter.FLUX_2_DEV_DEFAULT_STEPS,
             thinkingSummary = if (isAutoExact) {
                 "Exact prompt preserved for $aspectRatioLabel frame."
             } else {
@@ -210,11 +210,11 @@ class VisualPromptArchitect(
               "intent_mode": "GENERATE | EDIT_REFERENCE | TRANSPARENT_ASSET | TYPOGRAPHY_POSTER",
               "master_prompt_en": "Ultra-detailed English prompt specifying exact subject anatomy, spatial layout, camera lens (e.g. 35mm, 85mm f/1.4), key/rim/volumetric lighting geometry, physically-based textures, color hex palette, and exact quoted spelling for any requested text.",
               "negative_prompt": "Concise list of defects to avoid",
-              "recommended_steps": 4,
+              "recommended_steps": 26,
               "thinking_summary": "1 crisp human-readable line summarizing the creative direction (max 110 chars)"
             }
             Rules:
-            - recommended_steps MUST be an integer between 4 and 8.
+            - recommended_steps MUST be an integer between 4 and 28 (prefer 24-28 for FLUX.2-dev studio photorealism and tactile materials).
             - Always translate non-English concepts naturally into vivid English while preserving culturally authentic clothing, architecture, and exact quoted text.
             - Output ONLY valid JSON.
         """.trimIndent()

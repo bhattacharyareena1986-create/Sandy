@@ -89,11 +89,11 @@ class MediaPipelineForensicTest {
         assertArrayEquals(original, ImageProviderRouter.extractGeminiGenerateContentImageBytes(snakeJson))
 
         assertEquals(
-            listOf("gemini-3-pro-image", "gemini-3.1-flash-image", "gemini-3.1-flash-lite-image", "gemini-2.5-flash-image"),
+            listOf("gemini-nano-banana-3", "gemini-3-pro-image", "gemini-3.1-flash-image", "gemini-3.1-flash-lite-image", "gemini-2.5-flash-image"),
             ImageProviderRouter.geminiModelChainFor(ThinkingLevelOption.HIGH)
         )
         assertEquals(
-            listOf("gemini-3.1-flash-image", "gemini-3.1-flash-lite-image", "gemini-2.5-flash-image"),
+            listOf("gemini-nano-banana-3", "gemini-3.1-flash-image", "gemini-3.1-flash-lite-image", "gemini-2.5-flash-image"),
             ImageProviderRouter.geminiModelChainFor(ThinkingLevelOption.NORMAL)
         )
         assertFalse(
@@ -151,14 +151,14 @@ class MediaPipelineForensicTest {
         val store = SecureCredentialStore(prefs)
         val router = ImageProviderRouter(context, store, gatewayBaseUrlProvider = { "" })
 
-        var attempts = 0
+        val attempts = java.util.concurrent.atomic.AtomicInteger(0)
         val renderer = StoryboardMp4Renderer(
             context = context,
             imageRouter = router,
             credentialStore = store,
             gatewayBaseUrlProvider = { "" },
             keyframeGenerator = { _, _, _ ->
-                attempts++
+                attempts.incrementAndGet()
                 Result.failure(RuntimeException("Simulated provider outage"))
             }
         )
@@ -183,7 +183,7 @@ class MediaPipelineForensicTest {
         val msg = result.exceptionOrNull()?.message.orEmpty()
         assertTrue("Expected actionable error message, got: $msg", msg.contains("keyframe", ignoreCase = true))
         // 2 scenes * (1 initial + 2 retries) = 6 attempts
-        assertEquals(6, attempts)
+        assertEquals(6, attempts.get())
     }
 
     @Test

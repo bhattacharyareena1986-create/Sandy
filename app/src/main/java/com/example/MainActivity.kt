@@ -58,6 +58,7 @@ import com.example.security.LocalUserSession
 import com.example.security.PreviewRuntimeEnvironment
 import com.example.security.PreviewUserSession
 import com.example.security.configureAppCheck
+import kotlinx.coroutines.CancellationException
 import com.example.ui.components.BrandedStartupOverlay
 import com.example.ui.components.CopyErrorButton
 import com.example.ui.screens.AuthOnboardingGate
@@ -70,8 +71,17 @@ import com.example.ui.theme.SuperMixedMotion
 import com.example.ui.theme.SuperMixedTheme
 import com.example.ui.theme.rememberReducedMotion
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+internal enum class OnboardingGateState { LOADING, NEEDS_ONBOARDING, READY }
+
+internal fun resolveOnboardingGateState(emittedName: String?): OnboardingGateState = when {
+    emittedName == null -> OnboardingGateState.LOADING
+    emittedName.isBlank() -> OnboardingGateState.NEEDS_ONBOARDING
+    else -> OnboardingGateState.READY
+}
 
 const val ROUTE_CHAT = "chat"
 const val ROUTE_SETTINGS = "settings"
@@ -99,6 +109,8 @@ class MainActivity : ComponentActivity() {
                 value = withContext(Dispatchers.IO) {
                     try {
                         AppContainer.getInstance(appContext)
+                    } catch (ce: CancellationException) {
+                        throw ce
                     } catch (t: Throwable) {
                         val report = com.example.crash.CrashGuard.recordCaughtException(
                             context = appContext,
@@ -154,34 +166,46 @@ class MainActivity : ComponentActivity() {
                         val user = currentUser
                         if (user != null) {
                             val uid = user.uid
-                            val onboardedName by container.preferencesRepository
-                                .onboardedNameForUidFlow(uid)
-                                .collectAsStateWithLifecycle(initialValue = null)
+                            val cachedOnboardedName = remember(container, uid) {
+                                container.preferencesRepository.readCachedOnboardedNameForUid(uid)
+                            }
+                            val onboardedStateFlow = remember(container, uid) {
+                                container.preferencesRepository.onboardedNameForUidFlow(uid)
+                                    .map { name -> name ?: "" }
+                            }
+                            val onboardedName by onboardedStateFlow
+                                .collectAsStateWithLifecycle(initialValue = cachedOnboardedName)
 
-                            if (onboardedName.isNullOrBlank()) {
-                                AuthOnboardingGate(
-                                    currentUser = user,
-                                    googleAuthManager = container.googleAuthManager,
-                                    firestoreSyncRepository = container.firestoreSyncRepository,
-                                    preferences = preferences,
-                                    onContinueInLocalMode = {
-                                        container.preferencesRepository.clearCloudAndFallbackToLocal()
-                                    },
-                                    onGoogleSignInActivated = {
-                                        container.activateSmartGatewayAfterSignIn()
-                                    },
-                                    onOnboardingComplete = { completedUid, name, email ->
-                                        container.preferencesRepository.setUserProfileForUid(completedUid, name, email)
-                                    }
-                                )
-                            } else {
-                                key(uid) {
-                                    SuperMixedAppRoot(
-                                        currentUserId = uid,
-                                        appContainer = container,
-                                        authMode = AuthMode.GOOGLE_FIREBASE,
-                                        isPreviewSession = false
+                            when (resolveOnboardingGateState(onboardedName)) {
+                                OnboardingGateState.LOADING -> {
+                                    Box(modifier = Modifier.fillMaxSize())
+                                }
+                                OnboardingGateState.NEEDS_ONBOARDING -> {
+                                    AuthOnboardingGate(
+                                        currentUser = user,
+                                        googleAuthManager = container.googleAuthManager,
+                                        firestoreSyncRepository = container.firestoreSyncRepository,
+                                        preferences = preferences,
+                                        onContinueInLocalMode = {
+                                            container.preferencesRepository.clearCloudAndFallbackToLocal()
+                                        },
+                                        onGoogleSignInActivated = {
+                                            container.activateSmartGatewayAfterSignIn()
+                                        },
+                                        onOnboardingComplete = { completedUid, name, email ->
+                                            container.preferencesRepository.setUserProfileForUid(completedUid, name, email)
+                                        }
                                     )
+                                }
+                                OnboardingGateState.READY -> {
+                                    key(uid) {
+                                        SuperMixedAppRoot(
+                                            currentUserId = uid,
+                                            appContainer = container,
+                                            authMode = AuthMode.GOOGLE_FIREBASE,
+                                            isPreviewSession = false
+                                        )
+                                    }
                                 }
                             }
                         } else if (localSession.isLocalActive) {
@@ -303,6 +327,17 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+            level == android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
+        ) {
+            runCatching {
+                coil.Coil.imageLoader(applicationContext).memoryCache?.clear()
+            }
+        }
+    }
 }
 
 @Composable
@@ -318,7 +353,13 @@ fun SuperMixedAppRoot(
 
     // Sync runtime forensic context + Cloud Vault automatically ONLY in real Google-authenticated sessions
     LaunchedEffect(currentUserId, authMode, isPreviewSession) {
-        ForensicErrorStore.updateRuntimeContext(authMode = authMode.name)
+        val activeModelCount = appContainer.modelRegistry.getActiveSelectableModelCount(
+            appContainer.providerManager.getConfiguredProviders()
+        )
+        ForensicErrorStore.updateRuntimeContext(
+            authMode = authMode.name,
+            activeModelCount = activeModelCount
+        )
         if (authMode == AuthMode.GOOGLE_FIREBASE && !isPreviewSession && !appContainer.isSafeModeActive) {
             runCatching {
                 appContainer.firestoreSyncRepository.syncWithCloudVault(currentUserId)

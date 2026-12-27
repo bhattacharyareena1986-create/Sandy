@@ -181,7 +181,7 @@ class LuminaPromptDirector(
             intentMode = if (hasReferenceImage) VisualIntentMode.EDIT_REFERENCE else VisualIntentMode.parse(obj.optString("intent_mode")),
             masterPromptEn = master.take(1_800),
             negativePrompt = obj.optString("negative_prompt").ifBlank { fallbackBlueprint.negativePrompt }.take(400),
-            recommendedSteps = obj.optInt("recommended_steps", 4).coerceIn(4, 20),
+            recommendedSteps = obj.optInt("recommended_steps", ImageProviderRouter.FLUX_2_DEV_DEFAULT_STEPS).coerceIn(4, 28),
             thinkingSummary = obj.optString("thinking_summary")
                 .ifBlank { "${thinkingLevel.shortLabel}: ${fallbackBlueprint.thinkingSummary}" }
                 .take(180),
@@ -206,11 +206,11 @@ class LuminaPromptDirector(
             {
               "detected_language": "English | Bengali | Hindi | Banglish | Hinglish",
               "intent_mode": "GENERATE | EDIT_REFERENCE | TRANSPARENT_ASSET | TYPOGRAPHY_POSTER",
-              "master_prompt_en": "Rich English prompt with subject, environment, lighting, lens, materials, and exact quoted text if requested.",
-              "negative_prompt": "Concise defect list",
-              "recommended_steps": 4,
+              "master_prompt_en": "Rich English prompt with subject, tangible PBR micro-textures (cotton-rag weave, metal grain, raking 35-degree softbox light, ambient occlusion contact shadow), lens optics, and exact quoted text if requested.",
+              "negative_prompt": "Concise defect list (flat solid color fill, smooth plastic CGI gradient, clipped highlights)",
+              "recommended_steps": 26,
               "lighting_mood": "Short lighting & color palette description",
-              "quality_rubric": "Concrete visual acceptance checklist for self-audit (subject accuracy, anatomy, text spelling, lighting, framing).",
+              "quality_rubric": "Concrete visual acceptance checklist for self-audit (subject accuracy, material PBR grain, anatomy, text spelling, lighting, framing).",
               "thinking_summary": "1 concise creative direction line shown inside the collapsible Visual Thinking badge."
             }
             Output ONLY valid JSON.

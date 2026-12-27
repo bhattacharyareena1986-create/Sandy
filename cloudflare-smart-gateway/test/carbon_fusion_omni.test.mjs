@@ -279,7 +279,7 @@ describe("Carbon Fusion Omni-Core Tri-Core Router & 7-Tier Parity", () => {
     const veoEntry = provJson.providers.find((p) => p.provider === "veo");
     const soraEntry = provJson.providers.find((p) => p.provider === "sora");
     assert.equal(veoEntry.configured, true);
-    assert.equal(veoEntry.model_id, "veo-3.1-generate-preview");
+    assert.equal(veoEntry.model_id, "veo-3.1-generate-001");
     assert.equal(soraEntry.configured, true);
   });
 
