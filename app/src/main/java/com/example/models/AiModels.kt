@@ -217,7 +217,8 @@ data class ModelMetadata(
     val groqParsedReasoningRequired: Boolean = false,
     val supportsReasoningObject: Boolean = false,
     val supportsXhighEffort: Boolean = false,
-    val isRetired: Boolean = false
+    val isRetired: Boolean = false,
+    val showInPrimaryDropdown: Boolean = false
 ) {
     val isStrictlyZeroCost: Boolean
         get() = !isRetired &&
@@ -255,9 +256,11 @@ data class RoutingPlan(
     val collaborators: List<ModelMetadata>,
     val synthesizerModel: ModelMetadata?,
     val fallbackChain: List<ModelMetadata>,
-    val ensembleMode: String, // "MULTI_PROVIDER_MOA" | "INTERNAL_3PASS_MOA" | "SINGLE_FAST_ROUTE"
+    val ensembleMode: String, // "MULTI_PROVIDER_MOA" | "SEQUENTIAL_RELAY_REPAIR" | "INTERNAL_3PASS_MOA" | "SINGLE_FAST_ROUTE"
     val rejectionReason: String? = null,
-    val earliestRecoveryMs: Long? = null
+    val earliestRecoveryMs: Long? = null,
+    val topology: com.example.orchestration.ExecutionTopology = com.example.orchestration.ExecutionTopology.FAST_CASCADE,
+    val indexedPoolSize: Int = 0
 )
 
 data class ProviderHealthSnapshot(

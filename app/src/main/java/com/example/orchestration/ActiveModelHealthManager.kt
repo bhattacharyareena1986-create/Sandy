@@ -107,6 +107,23 @@ class ActiveModelHealthManager(
         }
     }
 
+    fun clearModelHealth(internalId: String) {
+        val removed = statusMap.remove(internalId)
+        if (removed != null) {
+            _statuses.value = statusMap.toMap()
+        }
+    }
+
+    fun clearDegradedAndDead() {
+        val removed = statusMap.entries.removeIf { (_, probe) ->
+            probe.state == ModelHealthState.DEGRADED_COOLDOWN ||
+                probe.state == ModelHealthState.DEAD_DISABLED
+        }
+        if (removed) {
+            _statuses.value = statusMap.toMap()
+        }
+    }
+
     fun isHealthyForParallel(
         model: ModelMetadata,
         configuredProviders: Set<HostingProvider>,

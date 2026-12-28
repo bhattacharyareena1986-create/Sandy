@@ -185,6 +185,7 @@ import kotlinx.coroutines.launch
 fun ChatScreen(
     viewModel: ChatViewModel,
     onOpenSettings: () -> Unit,
+    onOpenOwnerVault: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -334,7 +335,8 @@ fun ChatScreen(
                 onNewChat = { viewModel.startNewConversation() },
                 onRequestClear = { showClearConfirm = true },
                 onOpenPreview = openPreviewWorkspace,
-                onOpenSettings = onOpenSettings
+                onOpenSettings = onOpenSettings,
+                onOpenOwnerVault = onOpenOwnerVault ?: onOpenSettings
             )
         }
     ) { innerPadding ->
@@ -452,6 +454,7 @@ fun ChatScreen(
                             onStop = { viewModel.stopGeneration() },
                             onRegenerate = { viewModel.regenerateLastResponse() },
                             onOpenPreview = openPreviewWorkspace,
+                            onAnimateToVideo = viewModel::animateInlineImageToVideo,
                             onUploadFiles = { openDocumentLauncher.launch(arrayOf("*/*")) },
                             onGoogleDrive = {
                                 showDriveDialog = true
@@ -562,6 +565,7 @@ fun ChatScreen(
                                         onStop = { viewModel.stopGeneration() },
                                         onRegenerate = { viewModel.regenerateLastResponse() },
                                         onOpenPreview = openPreviewWorkspace,
+                                        onAnimateToVideo = viewModel::animateInlineImageToVideo,
                                         onUploadFiles = { openDocumentLauncher.launch(arrayOf("*/*")) },
                                         onGoogleDrive = {
                                             showDriveDialog = true
@@ -1014,6 +1018,7 @@ private fun ChatConversationPane(
     onStop: () -> Unit,
     onRegenerate: () -> Unit,
     onOpenPreview: () -> Unit,
+    onAnimateToVideo: ((String, String, String) -> Unit)? = null,
     onUploadFiles: () -> Unit,
     onGoogleDrive: () -> Unit,
     onOpenGitHubImport: () -> Unit,
@@ -1112,7 +1117,8 @@ private fun ChatConversationPane(
                             isLastAssistantMessage = message.id == lastAssistantId && !uiState.isGenerating,
                             showRoutingBadge = showRoutingBadge,
                             onRegenerate = onRegenerate,
-                            onOpenPreview = onOpenPreview
+                            onOpenPreview = onOpenPreview,
+                            onAnimateToVideo = onAnimateToVideo
                         )
                     }
 
@@ -1365,7 +1371,8 @@ private fun ChatTopBar(
     onNewChat: () -> Unit,
     onRequestClear: () -> Unit,
     onOpenPreview: () -> Unit,
-    onOpenSettings: () -> Unit
+    onOpenSettings: () -> Unit,
+    onOpenOwnerVault: (() -> Unit)? = null
 ) {
     val tokens = SuperMixedDesign.tokens
     Column(
@@ -1527,7 +1534,10 @@ private fun ChatTopBar(
             carbonFusionStatusDetail = uiState.carbonFusionStatusDetail,
             frontierAccessMatrices = uiState.frontierAccessMatrices,
             activeFusedModelNames = headerFusedNames,
-            onOpenEngineBlueprints = onOpenEngineBlueprints
+            onOpenEngineBlueprints = onOpenEngineBlueprints,
+            onOpenSettings = onOpenSettings,
+            ownerModels = uiState.ownerModels,
+            onOpenOwnerVault = onOpenOwnerVault ?: onOpenSettings
         )
         HorizontalDivider(color = tokens.colors.divider)
     }
@@ -1543,7 +1553,27 @@ private fun EngineBlueprintsDialog(
 ) {
     val tokens = SuperMixedDesign.tokens
     val normalizedId = FrontierEngineCatalog.normalizeEngineId(uiState.selectedModelId)
+    val customOwnerModel = uiState.ownerModels.find { !it.isBuiltIn && it.id == normalizedId }
     val descriptor = FrontierEngineCatalog.findEngine(normalizedId)
+        ?: customOwnerModel?.let { custom ->
+            com.example.fusion.FrontierEngineDescriptor(
+                id = custom.id,
+                rank = custom.rank,
+                displayName = custom.displayName,
+                canonicalModelId = custom.canonicalModelId,
+                developer = custom.developer,
+                scoreBadge = custom.scoreBadge,
+                subLabel = custom.subLabel,
+                modules = listOf(
+                    com.example.fusion.EngineCognitiveModule(
+                        id = "${custom.id}_directive",
+                        displayName = "Custom Owner Directive (${custom.defaultThinkingMode})",
+                        description = custom.systemDirective,
+                        enabledByDefault = true
+                    )
+                )
+            )
+        }
         ?: FrontierEngineCatalog.topFrontierEngines.first()
     val tierLabel = FrontierEngineCatalog.liveTierLabelForEngine(descriptor.id, uiState.engineRuntimeStatus)
     val effortSummary = when (descriptor.id) {
@@ -1551,8 +1581,13 @@ private fun EngineBlueprintsDialog(
         FrontierEngineId.NEON_4 -> "thinking_level: ${Neon4Engine.mapThinkingLevel(uiState.powerStop)}"
         FrontierEngineId.OPUS_5_5 -> "Effort: ${Opus55Engine.mapEffort(uiState.powerStop, uiState.engineOverrides.useMaxEffortCeiling)}"
         FrontierEngineId.CARBON_4 -> "RMoA: ${com.example.fusion.Carbon4Blueprints.stageSummaryForPowerStop(uiState.powerStop)}"
-        FrontierEngineId.SUPER_MIXED -> "Super Fusion: Carbon RMoA + Adaptive Compound + Neon 1M"
-        else -> "Effort: ${AdaptiveEffortMapper.mapPowerStop(uiState.powerStop, uiState.thinkingMode)}"
+        FrontierEngineId.FABLE_5_2 -> "Owner Pipeline: ${com.example.fusion.Fable52Blueprints.stageSummaryForPowerStop(uiState.powerStop)}"
+        FrontierEngineId.SUPER_MIXED -> "Super Fusion: Carbon + Neon + Astra + Opus + Fable"
+        else -> if (customOwnerModel != null) {
+            "Custom Owner Route: ${customOwnerModel.preferredProviderOrder.joinToString(" -> ")}"
+        } else {
+            "Effort: ${AdaptiveEffortMapper.mapPowerStop(uiState.powerStop, uiState.thinkingMode)}"
+        }
     }
 
     AlertDialog(
@@ -1561,7 +1596,11 @@ private fun EngineBlueprintsDialog(
         title = {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    text = "#${descriptor.rank} ${descriptor.displayName} Blueprints",
+                    text = if (customOwnerModel != null) {
+                        "${descriptor.displayName} Blueprints"
+                    } else {
+                        "#${descriptor.rank} ${descriptor.displayName} Blueprints"
+                    },
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold,
                     color = tokens.colors.primaryText
@@ -1832,8 +1871,11 @@ private fun StreamingAssistantBubble(uiState: ChatUiState) {
     }
     var fusedModelsExpanded by rememberSaveable { mutableStateOf(false) }
 
-    val resolvedModelName = remember(uiState.streamingModelLabel, uiState.selectedModelId, uiState.topRankedModels, isCompoundSelected) {
-        if (isCompoundSelected) {
+    val resolvedModelName = remember(uiState.streamingModelLabel, uiState.selectedModelId, uiState.topRankedModels, uiState.ownerModels, isCompoundSelected) {
+        val customOwner = uiState.ownerModels.find { !it.isBuiltIn && it.id == uiState.selectedModelId }
+        if (customOwner != null) {
+            customOwner.displayName
+        } else if (isCompoundSelected) {
             FrontierEngineCatalog.displayLabelFor(uiState.selectedModelId)
         } else {
             val candidate = uiState.streamingModelLabel?.takeIf { it.isNotBlank() }
@@ -1946,6 +1988,23 @@ private fun StreamingAssistantBubble(uiState: ChatUiState) {
                     fontWeight = FontWeight.SemiBold,
                     color = tokens.colors.primaryText,
                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                )
+            }
+        }
+
+        if (mixState.topologyLabel.isNotBlank()) {
+            val poolSuffix = mixState.activePoolSummary.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
+            Surface(
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                shape = RoundedCornerShape(tokens.radii.pill),
+                modifier = Modifier.testTag("streaming_topology_pill")
+            ) {
+                Text(
+                    text = "${mixState.topologyLabel}$poolSuffix",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Medium,
+                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
                 )
             }
         }

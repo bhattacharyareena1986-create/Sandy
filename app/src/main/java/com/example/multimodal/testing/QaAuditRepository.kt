@@ -141,6 +141,26 @@ class QaAuditRepository(
         timelineJson: String,
         telemetryJson: String,
         attachments: List<QaAttachment>
+    ): Result<QaAuditResult> = runQaAudit(
+        modelWireId = model.wireId,
+        thinking = thinking,
+        userPrompt = userPrompt,
+        frames = frames,
+        timelineJson = timelineJson,
+        telemetryJson = telemetryJson,
+        attachments = attachments,
+        fallbackDisplayName = model.displayName
+    )
+
+    suspend fun runQaAudit(
+        modelWireId: String,
+        thinking: QaThinkingBudget,
+        userPrompt: String,
+        frames: List<QaKeyFrame>,
+        timelineJson: String,
+        telemetryJson: String,
+        attachments: List<QaAttachment>,
+        fallbackDisplayName: String = modelWireId
     ): Result<QaAuditResult> = withContext(Dispatchers.IO) {
         runCatching {
             val baseUrl = gatewayBaseUrlProvider().trim().trimEnd('/')
@@ -149,7 +169,7 @@ class QaAuditRepository(
                 ?: throw IllegalStateException("Sign in with Google or set a Gateway Client Token in Settings.")
 
             val body = JSONObject().apply {
-                put("model", model.wireId)
+                put("model", modelWireId.ifBlank { QaModelChoice.SUPER_MIXED.wireId })
                 put("thinkingLevel", thinking.label)
                 if (userPrompt.isNotBlank()) put("userPrompt", userPrompt.trim())
                 if (timelineJson.isNotBlank()) put("timelineJson", timelineJson)
@@ -193,7 +213,7 @@ class QaAuditRepository(
                     fresh
                 }
             )
-            parseQaAuditResult(respBody, model, thinking)
+            parseQaAuditResult(respBody, fallbackDisplayName.ifBlank { modelWireId }, thinking)
         }
     }
 
@@ -202,6 +222,20 @@ class QaAuditRepository(
         repo: String,
         baseBranch: String,
         model: QaModelChoice,
+        auditResult: QaAuditResult
+    ): Result<AutoFixState> = startAutoFix(
+        owner = owner,
+        repo = repo,
+        baseBranch = baseBranch,
+        modelWireId = model.wireId,
+        auditResult = auditResult
+    )
+
+    suspend fun startAutoFix(
+        owner: String,
+        repo: String,
+        baseBranch: String,
+        modelWireId: String,
         auditResult: QaAuditResult
     ): Result<AutoFixState> = withContext(Dispatchers.IO) {
         runCatching {
@@ -229,7 +263,7 @@ class QaAuditRepository(
                 put("owner", owner.trim())
                 put("repo", repo.trim())
                 put("baseBranch", baseBranch.trim().ifEmpty { "main" })
-                put("model", model.wireId)
+                put("model", modelWireId.ifBlank { QaModelChoice.SUPER_MIXED.wireId })
                 put("maxCycles", AutoFixState.MAX_CYCLES)
                 put("compactFixPrompt", auditResult.compactFixPrompt)
                 put("targetPaths", JSONArray(targetPaths))
@@ -363,7 +397,7 @@ class QaAuditRepository(
 
     private fun parseQaAuditResult(
         raw: String,
-        fallbackModel: QaModelChoice,
+        fallbackModelDisplayName: String,
         fallbackThinking: QaThinkingBudget
     ): QaAuditResult {
         val obj = JSONObject(raw)
@@ -401,7 +435,7 @@ class QaAuditRepository(
             verifiedBugs = bugs,
             telemetrySummary = obj.optString("telemetrySummary", ""),
             compactFixPrompt = obj.optString("compactFixPrompt", "").take(3_500),
-            modelUsed = obj.optString("modelUsed", fallbackModel.displayName),
+            modelUsed = obj.optString("modelUsed", fallbackModelDisplayName),
             providerUsed = obj.optString("providerUsed", "SmartGateway"),
             thinkingLevel = obj.optString("thinkingLevel", fallbackThinking.label)
         )

@@ -184,13 +184,14 @@ class SuperMixedUiAndRoomTest {
         composeRule.onNodeWithTag("plus_option_github").assertIsDisplayed()
         composeRule.onNodeWithTag("plus_option_camera").assertIsDisplayed()
 
-        // Model selector dropdown shows SUPER MIXED MULTI MODEL + Top Formula group + Direct Best Free API Models + zero Paid labels
+        // Model selector dropdown shows MADE BY THE OWNER • CREATOR + SUPER MIXED MULTI MODEL + Direct Best Free API Models + zero Paid labels
         composeRule.onNodeWithTag("model_selector_pill").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithText("Select model to use in Chat").assertIsDisplayed()
-        composeRule.onNodeWithText("SUPER FORMULA & FUSION MODELS").assertIsDisplayed()
+        composeRule.onNodeWithText("DIRECT BEST FREE API MODELS ($0.00)").assertIsDisplayed()
+        composeRule.onNodeWithText("MADE BY THE OWNER • CREATOR").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("OWNER BUILT").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("model_option_super_mixed").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithText("DIRECT BEST FREE API MODELS ($0.00)").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("Paid API Only", substring = true).assertDoesNotExist()
         composeRule.onNodeWithText("· Paid", substring = true).assertDoesNotExist()
         composeRule.onNodeWithTag("model_option_super_mixed").performScrollTo().performClick()

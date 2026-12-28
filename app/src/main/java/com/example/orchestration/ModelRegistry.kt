@@ -130,6 +130,27 @@ class ModelRegistry {
                 model.availabilityStatus == ModelAvailabilityStatus.FREE_API_AVAILABLE
         }
 
+    /**
+     * Returns strictly the 4 Direct Best Free API Models for Section 1 of the Top-10 dropdown:
+     * 1. Gemini 3.8 Flash (Firebase AI Logic)
+     * 2. GPT-OSS 120B (Groq)
+     * 3. Nemotron 3.5 Super VL (OpenRouter Free)
+     * 4. GPT-OSS 120B (Cerebras) — dynamically swaps to configured NVIDIA NIM / Mistral flagship
+     *    when Cerebras key is unconfigured and NVIDIA NIM or Mistral Direct is configured.
+     */
+    fun getTop4DirectFreeModels(configuredProviders: Set<HostingProvider>): List<ModelMetadata> {
+        val slot1 = getModelById(TOP_DIRECT_GEMINI_3_8_FLASH_ID)
+        val slot2 = getModelById(TOP_DIRECT_GROQ_GPT_OSS_120B_ID)
+        val slot3 = getModelById(TOP_DIRECT_OPENROUTER_NEMOTRON_3_5_ID)
+        val slot4 = when {
+            HostingProvider.CEREBRAS in configuredProviders -> getModelById(TOP_DIRECT_CEREBRAS_GPT_OSS_120B_ID)
+            HostingProvider.NVIDIA_NIM in configuredProviders -> getModelById("nvidia_nim_llama_3_1_nemotron_70b")
+            HostingProvider.MISTRAL_DIRECT in configuredProviders -> getModelById("mistral_large_latest")
+            else -> getModelById(TOP_DIRECT_CEREBRAS_GPT_OSS_120B_ID)
+        }
+        return listOfNotNull(slot1, slot2, slot3, slot4)
+    }
+
     fun syncFromRemoteGateway(
         entries: List<RemoteGatewayModel>,
         hasExplicitCerebrasKey: Boolean = false
@@ -248,10 +269,51 @@ class ModelRegistry {
     }
 
     companion object {
-        private const val VERIFIED_TS = "2026-12-16T00:00:00Z"
+        private const val VERIFIED_TS = "2026-12-28T00:00:00Z"
+
+        const val TOP_DIRECT_GEMINI_3_8_FLASH_ID = "firebase_gemini_3_8_flash"
+        const val TOP_DIRECT_GROQ_GPT_OSS_120B_ID = "groq_openai_gpt_oss_120b"
+        const val TOP_DIRECT_OPENROUTER_NEMOTRON_3_5_ID = "openrouter_nemotron_3_5_super_vl_free"
+        const val TOP_DIRECT_CEREBRAS_GPT_OSS_120B_ID = "cerebras_gpt_oss_120b"
 
         fun seedInitialCatalog(): List<ModelMetadata> = listOf(
-            // 1. GOOGLE GEMINI via Firebase AI Logic (Verified live $0.00 free-tier models)
+            // 1. GOOGLE GEMINI via Firebase AI Logic (Dec 2026 Top Direct Flagship + Failover Pool)
+            ModelMetadata(
+                internalId = "firebase_gemini_3_8_flash",
+                modelName = "Gemini 3.8 Flash",
+                originCompany = OriginCompany.GOOGLE,
+                hostingProvider = HostingProvider.FIREBASE_AI_LOGIC,
+                officialModelId = "gemini-3.8-flash",
+                apiEndpoint = "firebase-ai-logic://app-check-sdk",
+                inputPricePer1M = 0.0,
+                outputPricePer1M = 0.0,
+                freeTierEligibility = FreeTierEligibility.PERMANENT_FREE,
+                rateLimits = "Google AI / Firebase AI Logic Free Tier (1M ctx)",
+                contextWindow = 1_048_576,
+                supportedModalities = setOf(
+                    ModelModality.TEXT, ModelModality.CODE, ModelModality.VISION, ModelModality.AUDIO, ModelModality.JSON_MODE
+                ),
+                availabilityStatus = ModelAvailabilityStatus.FREE_API_AVAILABLE,
+                lastVerifiedTimestamp = VERIFIED_TS,
+                officialDocsUrl = "https://ai.google.dev/gemini-api/docs/models",
+                version = "3.8-flash",
+                capabilityProfile = ModelCapabilityProfile(
+                    reasoningScore = 97,
+                    codingScore = 96,
+                    mathScore = 95,
+                    multilingualScore = 97,
+                    speedScore = 95,
+                    synthesisScore = 97,
+                    accuracyScore = 97,
+                    instructionScore = 97,
+                    reliabilityScore = 97,
+                    researchToolsScore = 95
+                ),
+                supportsNativeThinking = true,
+                reasoningEffortParamSupported = false,
+                supportsXhighEffort = true,
+                showInPrimaryDropdown = true
+            ),
             ModelMetadata(
                 internalId = "firebase_gemini_2_5_pro",
                 modelName = "Gemini 2.5 Pro",
@@ -423,11 +485,33 @@ class ModelRegistry {
                 lastVerifiedTimestamp = VERIFIED_TS,
                 officialDocsUrl = "https://console.groq.com/docs/models",
                 version = "gpt-oss-120b",
-                capabilityProfile = ModelCapabilityProfile(94, 92, 92, 88, 96, 93, accuracyScore = 94, instructionScore = 93, reliabilityScore = 92, researchToolsScore = 89),
+                capabilityProfile = ModelCapabilityProfile(95, 94, 93, 89, 96, 94, accuracyScore = 95, instructionScore = 94, reliabilityScore = 93, researchToolsScore = 90),
                 supportsNativeThinking = true,
                 reasoningEffortParamSupported = true,
                 supportsXhighEffort = false,
-                groqParsedReasoningRequired = true
+                groqParsedReasoningRequired = true,
+                showInPrimaryDropdown = true
+            ),
+            ModelMetadata(
+                internalId = "groq_qwen_3_8_27b",
+                modelName = "Qwen 3.8 27B (Groq)",
+                originCompany = OriginCompany.ALIBABA,
+                hostingProvider = HostingProvider.GROQ,
+                officialModelId = "qwen/qwen3.8-27b",
+                apiEndpoint = "https://api.groq.com/openai/v1/chat/completions",
+                inputPricePer1M = 0.0,
+                outputPricePer1M = 0.0,
+                freeTierEligibility = FreeTierEligibility.PERMANENT_FREE,
+                rateLimits = "Groq Free LPU Tier",
+                contextWindow = 131_072,
+                supportedModalities = setOf(ModelModality.TEXT, ModelModality.CODE, ModelModality.JSON_MODE),
+                availabilityStatus = ModelAvailabilityStatus.NOT_CONFIGURED,
+                lastVerifiedTimestamp = VERIFIED_TS,
+                officialDocsUrl = "https://console.groq.com/docs/models",
+                version = "qwen3.8-27b",
+                capabilityProfile = ModelCapabilityProfile(92, 93, 92, 90, 96, 92, accuracyScore = 92, instructionScore = 92, reliabilityScore = 92, researchToolsScore = 88),
+                supportsNativeThinking = true,
+                reasoningEffortParamSupported = true
             ),
             ModelMetadata(
                 internalId = "groq_llama_3_1_8b_instant",
@@ -512,6 +596,49 @@ class ModelRegistry {
             ),
 
             // 3. OPENROUTER FREE COLLECTION (:free and openrouter/free strictly enforced)
+            ModelMetadata(
+                internalId = "openrouter_nemotron_3_5_super_vl_free",
+                modelName = "Nemotron 3.5 Super VL (OpenRouter Free)",
+                originCompany = OriginCompany.NVIDIA,
+                hostingProvider = HostingProvider.OPENROUTER_FREE,
+                officialModelId = "nvidia/nemotron-3.5-super-vl:free",
+                apiEndpoint = "https://openrouter.ai/api/v1/chat/completions",
+                inputPricePer1M = 0.0,
+                outputPricePer1M = 0.0,
+                freeTierEligibility = FreeTierEligibility.PROMOTIONAL_FREE,
+                rateLimits = "OpenRouter :free pool ($0.00/M)",
+                contextWindow = 131_072,
+                supportedModalities = setOf(ModelModality.TEXT, ModelModality.CODE, ModelModality.VISION, ModelModality.JSON_MODE),
+                availabilityStatus = ModelAvailabilityStatus.NOT_CONFIGURED,
+                lastVerifiedTimestamp = VERIFIED_TS,
+                officialDocsUrl = "https://openrouter.ai/collections/free-models",
+                version = "nemotron-3.5-super-vl",
+                capabilityProfile = ModelCapabilityProfile(95, 94, 94, 90, 87, 94, accuracyScore = 95, instructionScore = 94, reliabilityScore = 92, researchToolsScore = 91),
+                supportsNativeThinking = true,
+                supportsReasoningObject = true,
+                showInPrimaryDropdown = true
+            ),
+            ModelMetadata(
+                internalId = "openrouter_gemma_4_26b_a4b_free",
+                modelName = "Gemma 4 26B A4B (OpenRouter Free)",
+                originCompany = OriginCompany.GOOGLE,
+                hostingProvider = HostingProvider.OPENROUTER_FREE,
+                officialModelId = "google/gemma-4-26b-a4b:free",
+                apiEndpoint = "https://openrouter.ai/api/v1/chat/completions",
+                inputPricePer1M = 0.0,
+                outputPricePer1M = 0.0,
+                freeTierEligibility = FreeTierEligibility.PROMOTIONAL_FREE,
+                rateLimits = "OpenRouter :free pool ($0.00/M)",
+                contextWindow = 131_072,
+                supportedModalities = setOf(ModelModality.TEXT, ModelModality.CODE, ModelModality.VISION, ModelModality.JSON_MODE),
+                availabilityStatus = ModelAvailabilityStatus.NOT_CONFIGURED,
+                lastVerifiedTimestamp = VERIFIED_TS,
+                officialDocsUrl = "https://openrouter.ai/collections/free-models",
+                version = "gemma-4-26b-a4b",
+                capabilityProfile = ModelCapabilityProfile(90, 91, 89, 91, 92, 90, accuracyScore = 90, instructionScore = 90, reliabilityScore = 90, researchToolsScore = 87),
+                supportsNativeThinking = true,
+                supportsReasoningObject = true
+            ),
             ModelMetadata(
                 internalId = "openrouter_deepseek_r1_free",
                 modelName = "DeepSeek R1 (OpenRouter Free)",
@@ -651,6 +778,68 @@ class ModelRegistry {
             ),
 
             // 5. CEREBRAS FREE TIER (https://api.cerebras.ai/v1/chat/completions)
+            ModelMetadata(
+                internalId = "cerebras_gpt_oss_120b",
+                modelName = "GPT-OSS 120B (Cerebras)",
+                originCompany = OriginCompany.OPENAI,
+                hostingProvider = HostingProvider.CEREBRAS,
+                officialModelId = "gpt-oss-120b",
+                apiEndpoint = "https://api.cerebras.ai/v1/chat/completions",
+                inputPricePer1M = 0.0,
+                outputPricePer1M = 0.0,
+                freeTierEligibility = FreeTierEligibility.PERMANENT_FREE,
+                rateLimits = "Cerebras Wafer-Scale Free Tier",
+                contextWindow = 131_072,
+                supportedModalities = setOf(ModelModality.TEXT, ModelModality.CODE, ModelModality.JSON_MODE),
+                availabilityStatus = ModelAvailabilityStatus.NOT_CONFIGURED,
+                lastVerifiedTimestamp = VERIFIED_TS,
+                officialDocsUrl = "https://inference-docs.cerebras.ai/",
+                version = "gpt-oss-120b",
+                capabilityProfile = ModelCapabilityProfile(94, 93, 92, 88, 99, 93, accuracyScore = 94, instructionScore = 93, reliabilityScore = 92, researchToolsScore = 89),
+                supportsNativeThinking = true,
+                reasoningEffortParamSupported = true,
+                showInPrimaryDropdown = true
+            ),
+            ModelMetadata(
+                internalId = "cerebras_qwen_3_8_27b",
+                modelName = "Qwen 3.8 27B (Cerebras)",
+                originCompany = OriginCompany.ALIBABA,
+                hostingProvider = HostingProvider.CEREBRAS,
+                officialModelId = "qwen-3.8-27b",
+                apiEndpoint = "https://api.cerebras.ai/v1/chat/completions",
+                inputPricePer1M = 0.0,
+                outputPricePer1M = 0.0,
+                freeTierEligibility = FreeTierEligibility.PERMANENT_FREE,
+                rateLimits = "Cerebras Wafer-Scale Free Tier",
+                contextWindow = 131_072,
+                supportedModalities = setOf(ModelModality.TEXT, ModelModality.CODE, ModelModality.JSON_MODE),
+                availabilityStatus = ModelAvailabilityStatus.NOT_CONFIGURED,
+                lastVerifiedTimestamp = VERIFIED_TS,
+                officialDocsUrl = "https://inference-docs.cerebras.ai/",
+                version = "qwen-3.8-27b",
+                capabilityProfile = ModelCapabilityProfile(92, 93, 92, 90, 99, 92, accuracyScore = 92, instructionScore = 92, reliabilityScore = 92, researchToolsScore = 88),
+                supportsNativeThinking = true,
+                reasoningEffortParamSupported = true
+            ),
+            ModelMetadata(
+                internalId = "cerebras_inkling_2_small",
+                modelName = "Inkling 2 Small (Cerebras)",
+                originCompany = OriginCompany.RECURSIVE,
+                hostingProvider = HostingProvider.CEREBRAS,
+                officialModelId = "inkling-2-small",
+                apiEndpoint = "https://api.cerebras.ai/v1/chat/completions",
+                inputPricePer1M = 0.0,
+                outputPricePer1M = 0.0,
+                freeTierEligibility = FreeTierEligibility.PERMANENT_FREE,
+                rateLimits = "Cerebras Wafer-Scale Free Tier",
+                contextWindow = 65_536,
+                supportedModalities = setOf(ModelModality.TEXT, ModelModality.CODE, ModelModality.JSON_MODE),
+                availabilityStatus = ModelAvailabilityStatus.NOT_CONFIGURED,
+                lastVerifiedTimestamp = VERIFIED_TS,
+                officialDocsUrl = "https://inference-docs.cerebras.ai/",
+                version = "inkling-2-small",
+                capabilityProfile = ModelCapabilityProfile(86, 87, 85, 85, 99, 86)
+            ),
             ModelMetadata(
                 internalId = "cerebras_llama_3_3_70b",
                 modelName = "Llama 3.3 70B (Cerebras)",

@@ -1110,7 +1110,11 @@ open class SmartGatewayAdapter(
             payload.put("response_format", JSONObject().put("type", "json_object"))
         }
 
-        // Complete Thinking / Reasoning Pass-Through (never silently stripped).
+        // Complete Thinking / Reasoning Pass-Through with strict mutual exclusion:
+        // Gemini 3*/4*/helium use `thinking_level` ONLY (strip `thinking_budget`),
+        // whereas legacy Gemini 2.5* uses `thinking_budget` ONLY (strip `thinking_level`).
+        payload.remove("thinking_level")
+        payload.remove("thinking_budget")
         if (request.reasoningEnabled == false) {
             payload.put("reasoning", JSONObject().put("exclude", true))
             payload.put("reasoning_effort", "none")
@@ -1125,7 +1129,9 @@ open class SmartGatewayAdapter(
                     .put("enabled", true)
                     .put("effort", effectiveEffort)
             )
-            if (sanitized.thinkingLevel != null ||
+            if (sanitized.spec.usesLegacyThinkingBudget && sanitized.thinkingBudget != null) {
+                payload.put("thinking_budget", sanitized.thinkingBudget)
+            } else if (sanitized.thinkingLevel != null ||
                 sanitized.spec.paramStyle == ReasoningParamStyle.GEMINI_THINKING_LEVEL ||
                 sanitized.spec.paramStyle == ReasoningParamStyle.GEMMA4_THINKING_LEVEL
             ) {

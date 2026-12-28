@@ -42,29 +42,38 @@ export const DEFAULT_PRIORITY_ORDER: ProviderKey[] = [
 export const FREE_MODEL_REGISTRY: RegistryModelEntry[] = [
   // Groq Cloud Free Tier
   {
-    id: "llama-3.3-70b-versatile",
-    provider: "groq",
-    displayName: "Llama 3.3 70B Versatile (Groq Free)",
-    priority: 1,
-    capabilities: ["coding", "reasoning", "json_mode"],
-    contextWindow: 131_072,
-    freeTier: true,
-    aliases: ["groq/llama-3.3-70b"]
-  },
-  {
     id: "openai/gpt-oss-120b",
     provider: "groq",
     displayName: "GPT-OSS 120B (Groq Free)",
+    priority: 1,
+    capabilities: ["coding", "reasoning", "json_mode"],
+    contextWindow: 131_072,
+    freeTier: true
+  },
+  {
+    id: "qwen/qwen3.8-27b",
+    provider: "groq",
+    displayName: "Qwen 3.8 27B (Groq Free)",
     priority: 2,
     capabilities: ["coding", "reasoning", "json_mode"],
     contextWindow: 131_072,
     freeTier: true
   },
   {
+    id: "llama-3.3-70b-versatile",
+    provider: "groq",
+    displayName: "Llama 3.3 70B Versatile (Groq Free)",
+    priority: 3,
+    capabilities: ["coding", "reasoning", "json_mode"],
+    contextWindow: 131_072,
+    freeTier: true,
+    aliases: ["groq/llama-3.3-70b"]
+  },
+  {
     id: "llama-3.1-8b-instant",
     provider: "groq",
     displayName: "Llama 3.1 8B Instant (Groq Free)",
-    priority: 3,
+    priority: 4,
     capabilities: ["json_mode"],
     contextWindow: 131_072,
     freeTier: true
@@ -73,7 +82,7 @@ export const FREE_MODEL_REGISTRY: RegistryModelEntry[] = [
     id: "openai/gpt-oss-20b",
     provider: "groq",
     displayName: "GPT-OSS 20B (Groq Free)",
-    priority: 4,
+    priority: 5,
     capabilities: ["coding", "reasoning", "json_mode"],
     contextWindow: 131_072,
     freeTier: true
@@ -81,10 +90,20 @@ export const FREE_MODEL_REGISTRY: RegistryModelEntry[] = [
 
   // Google AI Studio (Gemini Free Tier OpenAI-compatible endpoint)
   {
+    id: "gemini-3.8-flash",
+    provider: "gemini",
+    displayName: "Gemini 3.8 Flash (Google AI Studio Free)",
+    priority: 1,
+    capabilities: ["vision", "coding", "reasoning", "json_mode"],
+    contextWindow: 1_048_576,
+    freeTier: true,
+    aliases: ["gemini/gemini-3.8-flash", "gemini-2.5-pro"]
+  },
+  {
     id: "gemini-2.5-flash",
     provider: "gemini",
     displayName: "Gemini 2.5 Flash (Google AI Studio Free)",
-    priority: 1,
+    priority: 2,
     capabilities: ["vision", "coding", "reasoning", "json_mode"],
     contextWindow: 1_048_576,
     freeTier: true,
@@ -94,7 +113,7 @@ export const FREE_MODEL_REGISTRY: RegistryModelEntry[] = [
     id: "gemini-2.5-flash-lite",
     provider: "gemini",
     displayName: "Gemini 2.5 Flash Lite (Google AI Studio Free)",
-    priority: 2,
+    priority: 3,
     capabilities: ["vision", "json_mode"],
     contextWindow: 1_048_576,
     freeTier: true
@@ -103,7 +122,7 @@ export const FREE_MODEL_REGISTRY: RegistryModelEntry[] = [
     id: "gemini-2.5-pro",
     provider: "gemini",
     displayName: "Gemini 2.5 Pro (Google AI Studio Free)",
-    priority: 3,
+    priority: 4,
     capabilities: ["vision", "coding", "reasoning", "json_mode"],
     contextWindow: 1_048_576,
     freeTier: true
@@ -112,7 +131,7 @@ export const FREE_MODEL_REGISTRY: RegistryModelEntry[] = [
     id: "gemma-3-27b-it",
     provider: "gemini",
     displayName: "Gemma 3 27B IT (Google AI Free)",
-    priority: 4,
+    priority: 5,
     capabilities: ["coding", "json_mode"],
     contextWindow: 131_072,
     freeTier: true
@@ -120,10 +139,37 @@ export const FREE_MODEL_REGISTRY: RegistryModelEntry[] = [
 
   // Cerebras Free Tier
   {
+    id: "gpt-oss-120b",
+    provider: "cerebras",
+    displayName: "GPT-OSS 120B (Cerebras Free)",
+    priority: 1,
+    capabilities: ["coding", "reasoning", "json_mode"],
+    contextWindow: 131_072,
+    freeTier: true
+  },
+  {
+    id: "qwen-3.8-27b",
+    provider: "cerebras",
+    displayName: "Qwen 3.8 27B (Cerebras Free)",
+    priority: 2,
+    capabilities: ["coding", "reasoning", "json_mode"],
+    contextWindow: 131_072,
+    freeTier: true
+  },
+  {
+    id: "inkling-2-small",
+    provider: "cerebras",
+    displayName: "Inkling 2 Small (Cerebras Free)",
+    priority: 3,
+    capabilities: ["coding", "json_mode"],
+    contextWindow: 65_536,
+    freeTier: true
+  },
+  {
     id: "llama-3.3-70b",
     provider: "cerebras",
     displayName: "Llama 3.3 70B (Cerebras Free)",
-    priority: 1,
+    priority: 4,
     capabilities: ["coding", "reasoning", "json_mode"],
     contextWindow: 128_000,
     freeTier: true
@@ -132,7 +178,7 @@ export const FREE_MODEL_REGISTRY: RegistryModelEntry[] = [
     id: "llama3.1-8b",
     provider: "cerebras",
     displayName: "Llama 3.1 8B (Cerebras Free)",
-    priority: 2,
+    priority: 5,
     capabilities: ["coding", "json_mode"],
     contextWindow: 128_000,
     freeTier: true
@@ -141,7 +187,7 @@ export const FREE_MODEL_REGISTRY: RegistryModelEntry[] = [
     id: "qwen-3-32b",
     provider: "cerebras",
     displayName: "Qwen 3 32B (Cerebras Free)",
-    priority: 3,
+    priority: 6,
     capabilities: ["coding", "reasoning", "json_mode"],
     contextWindow: 65_536,
     freeTier: true
@@ -149,19 +195,37 @@ export const FREE_MODEL_REGISTRY: RegistryModelEntry[] = [
 
   // OpenRouter Free Pool (STRICT `:free` suffix enforced!)
   {
+    id: "nvidia/nemotron-3.5-super-vl:free",
+    provider: "openrouter",
+    displayName: "Nemotron 3.5 Super VL (OpenRouter :free)",
+    priority: 1,
+    capabilities: ["vision", "coding", "reasoning", "json_mode"],
+    contextWindow: 131_072,
+    freeTier: true
+  },
+  {
     id: "deepseek/deepseek-r1:free",
     provider: "openrouter",
     displayName: "DeepSeek R1 (OpenRouter :free)",
-    priority: 1,
+    priority: 2,
     capabilities: ["coding", "reasoning"],
     contextWindow: 64_000,
+    freeTier: true
+  },
+  {
+    id: "google/gemma-4-26b-a4b:free",
+    provider: "openrouter",
+    displayName: "Gemma 4 26B A4B (OpenRouter :free)",
+    priority: 3,
+    capabilities: ["vision", "coding", "reasoning", "json_mode"],
+    contextWindow: 131_072,
     freeTier: true
   },
   {
     id: "meta-llama/llama-3.3-70b-instruct:free",
     provider: "openrouter",
     displayName: "Llama 3.3 70B Instruct (OpenRouter :free)",
-    priority: 2,
+    priority: 4,
     capabilities: ["coding", "reasoning", "json_mode"],
     contextWindow: 131_072,
     freeTier: true
@@ -170,7 +234,7 @@ export const FREE_MODEL_REGISTRY: RegistryModelEntry[] = [
     id: "google/gemma-3-27b-it:free",
     provider: "openrouter",
     displayName: "Gemma 3 27B IT (OpenRouter :free)",
-    priority: 3,
+    priority: 5,
     capabilities: ["vision", "coding", "json_mode"],
     contextWindow: 96_000,
     freeTier: true
@@ -179,7 +243,7 @@ export const FREE_MODEL_REGISTRY: RegistryModelEntry[] = [
     id: "openrouter/free",
     provider: "openrouter",
     displayName: "OpenRouter Auto Free Router",
-    priority: 4,
+    priority: 6,
     capabilities: ["coding", "reasoning"],
     contextWindow: 64_000,
     freeTier: true
@@ -236,9 +300,11 @@ export const FREE_MODEL_REGISTRY: RegistryModelEntry[] = [
 ];
 
 export const DEPRECATION_ALIASES: Record<string, string> = {
-  "gemini-2.0-flash": "gemini-2.5-flash",
-  "gemini-1.5-flash": "gemini-2.5-flash",
-  "llama-3.1-70b-versatile": "llama-3.3-70b-versatile"
+  "gemini-2.0-flash": "gemini-3.8-flash",
+  "gemini-1.5-flash": "gemini-3.8-flash",
+  "gemini-2.5-pro": "gemini-3.8-flash",
+  "llama-3.1-70b-versatile": "llama-3.3-70b-versatile",
+  "qwen-3-32b": "qwen-3.8-27b"
 };
 
 export function normalizeProviderKey(raw: string): ProviderKey | null {

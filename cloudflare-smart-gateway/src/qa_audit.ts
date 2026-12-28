@@ -90,6 +90,27 @@ function mapQaModelRoute(
       displayLabel: "Neon 4"
     };
   }
+  if (lower.includes("astra")) {
+    return {
+      gatewayModel: hasFrames ? "gemini/gemini-2.5-pro" : "reasoning",
+      preferredProvider: hasFrames ? "gemini" : "openrouter",
+      displayLabel: "GPT-6.3 Astra"
+    };
+  }
+  if (lower.includes("opus")) {
+    return {
+      gatewayModel: hasFrames ? "gemini/gemini-2.5-pro" : "coding",
+      preferredProvider: hasFrames ? "gemini" : "openrouter",
+      displayLabel: "Claude Opus 5.5"
+    };
+  }
+  if (lower.includes("fable")) {
+    return {
+      gatewayModel: hasFrames ? "gemini/gemini-2.5-flash" : "reasoning",
+      preferredProvider: hasFrames ? "gemini" : "groq",
+      displayLabel: "Fable 5.2"
+    };
+  }
   return {
     gatewayModel: hasFrames ? "vision" : "auto",
     preferredProvider: hasFrames ? "gemini" : "groq",

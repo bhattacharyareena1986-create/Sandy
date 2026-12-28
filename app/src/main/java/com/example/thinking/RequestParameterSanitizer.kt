@@ -10,6 +10,7 @@ import org.json.JSONObject
 data class SanitizedRequestParams(
     val spec: ModelCapabilitySpec,
     val thinkingLevel: String? = null,
+    val thinkingBudget: Int? = null,
     val reasoningEffort: String? = null,
     val groqReasoningFormat: String? = null,
     val includeReasoning: Boolean? = null,
@@ -66,9 +67,20 @@ object RequestParameterSanitizer {
                     "xhigh", "max", "extreme" -> if (spec.supportsXhigh) "xhigh" else "high"
                     else -> "low"
                 }
+                val legacyBudget = if (spec.usesLegacyThinkingBudget) {
+                    when (safeLevel) {
+                        "minimal" -> 0
+                        "low" -> 1024
+                        "medium" -> 8192
+                        else -> if (isBuildMode) 24576 else 16384
+                    }
+                } else {
+                    null
+                }
                 SanitizedRequestParams(
                     spec = spec,
                     thinkingLevel = safeLevel,
+                    thinkingBudget = legacyBudget,
                     maxOutputTokens = safeMaxTokens
                 )
             }
@@ -155,6 +167,11 @@ object RequestParameterSanitizer {
         payload.remove("reasoning_format")
         payload.remove("include_reasoning")
         payload.remove("reasoning")
+        payload.remove("thinking_level")
+        payload.remove("thinking_budget")
+        payload.remove("thinkingLevel")
+        payload.remove("thinkingBudget")
+        payload.remove("thinkingConfig")
 
         sanitized.reasoningEffort?.takeIf { it.isNotBlank() }?.let {
             payload.put("reasoning_effort", it)
@@ -167,6 +184,56 @@ object RequestParameterSanitizer {
         }
         sanitized.openRouterReasoningEnabled?.let { enabled ->
             payload.put("reasoning", JSONObject().put("enabled", enabled))
+        }
+    }
+
+    /**
+     * Populates a Gemini `generationConfig` `thinkingConfig` JSON object with strict mutual
+     * exclusion: Gemini 2.5* emits ONLY `thinkingBudget` (strips `thinkingLevel`), whereas
+     * Gemini 3+ / 4 / helium / Gemma emits ONLY `thinkingLevel` (strips `thinkingBudget`).
+     */
+    fun buildExclusiveGeminiThinkingConfig(
+        sanitized: SanitizedRequestParams,
+        overrideLegacyBudget: Int? = null
+    ): JSONObject {
+        val cfg = JSONObject()
+        cfg.remove("thinkingLevel")
+        cfg.remove("thinkingBudget")
+        cfg.remove("thinking_level")
+        cfg.remove("thinking_budget")
+        if (sanitized.spec.usesLegacyThinkingBudget) {
+            val budget = (overrideLegacyBudget ?: sanitized.thinkingBudget ?: 1024).coerceIn(0, 24_576)
+            cfg.put("thinkingBudget", budget)
+        } else if (sanitized.thinkingLevel != null) {
+            cfg.put("thinkingLevel", sanitized.thinkingLevel.uppercase())
+        }
+        return cfg
+    }
+
+    /**
+     * Pure JVM-safe mutual-exclusion helper returning strictly ONE Gemini thinking key:
+     * - Gemini 2.5* (`usesLegacyThinkingBudget == true`): ONLY `"thinkingBudget"` (never `"thinkingLevel"`).
+     * - Gemini 3+/4 / Gemma (`usesLegacyThinkingBudget == false`): ONLY `"thinkingLevel"` (never `"thinkingBudget"`).
+     */
+    fun sanitizeThinkingConfigMap(
+        provider: HostingProvider,
+        officialModelId: String,
+        requestedLevel: String?,
+        requestedBudget: Int? = null,
+        isBuildMode: Boolean = false
+    ): Map<String, Any> {
+        val sanitized = sanitize(
+            provider = provider,
+            officialModelId = officialModelId,
+            requestedEffort = requestedLevel,
+            isBuildMode = isBuildMode
+        )
+        return if (sanitized.spec.usesLegacyThinkingBudget) {
+            val budget = (requestedBudget ?: sanitized.thinkingBudget ?: 1024).coerceIn(0, 24_576)
+            mapOf("thinkingBudget" to budget)
+        } else {
+            val level = (sanitized.thinkingLevel ?: "low").uppercase()
+            mapOf("thinkingLevel" to level)
         }
     }
 

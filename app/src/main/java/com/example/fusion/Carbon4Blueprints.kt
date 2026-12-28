@@ -57,7 +57,7 @@ object Carbon4Blueprints {
     )
 
     fun stageSummaryForPowerStop(powerStop: PowerStop): String = when (powerStop) {
-        PowerStop.DEFAULT -> "1 Fused Specialist + Lightweight Verify"
+        PowerStop.DEFAULT -> "1 Fused Specialist + Mandatory Self-Audit"
         PowerStop.ULTIMATE_MAX_POWER -> "Conditional Web Ground + 2 Parallel Specialists + Residual Judge"
         PowerStop.MAXIMUM_POWER -> "Stage 1 Web Ground + 3 Parallel Proposers + Adversarial JSON Critic + Residual Master Judge"
     }

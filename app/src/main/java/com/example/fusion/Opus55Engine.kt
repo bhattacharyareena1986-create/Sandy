@@ -107,7 +107,7 @@ object Opus55Engine {
             effort = safeEffort,
             thinkingType = "adaptive",
             toolChoiceType = safeToolChoice,
-            maxTokens = payload.maxTokens.coerceAtLeast(minTokens),
+            maxTokens = payload.maxTokens.coerceIn(minTokens, 64_000),
             carriedThinkingBlocks = filteredThinkingBlocks
         )
     }

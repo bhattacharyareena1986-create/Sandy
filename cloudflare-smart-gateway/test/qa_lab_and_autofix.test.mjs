@@ -363,3 +363,50 @@ test("POST /v1/qa/autofix/start and /step handle 409 SHA retry, PASSED artifact 
   assert.equal(stepped.artifactName, "app-debug-apk");
   assert.ok(stepped.artifactDownloadUrl.includes("actions/runs/707"));
 });
+
+test("POST /v1/qa/audit explicitly routes Fable 5.2, GPT-6.3 Astra, and Claude Opus 5.5 Owner models", async () => {
+  const modelsToTest = [
+    ["Fable 5.2", "groq"],
+    ["GPT-6.3 Astra", "openrouter"],
+    ["Claude Opus 5.5", "openrouter"]
+  ];
+  for (const [wireModel, expectedProvider] of modelsToTest) {
+    const mockFetch = async () =>
+      new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  overallStatus: "PASS",
+                  verifiedBugs: [],
+                  telemetrySummary: "No frame drops",
+                  compactFixPrompt: "No fixes required."
+                })
+              }
+            }
+          ]
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    const req = new Request("https://sandy.workers.dev/v1/qa/audit", {
+      method: "POST",
+      headers: authHeaders(),
+      body: JSON.stringify({
+        model: wireModel,
+        thinkingLevel: "High",
+        userPrompt: "Verify boss combat smoothness"
+      })
+    });
+    const resp = await handleGatewayRequest(
+      req,
+      baseEnv({ OPENROUTER_API_KEY: "openrouter-mock-key-for-unit-test" }),
+      { fetchFn: mockFetch, nowFn: () => 1_700_000_070_000 }
+    );
+    assert.equal(resp.status, 200);
+    const data = await resp.json();
+    assert.equal(data.providerUsed, expectedProvider);
+    assert.equal(data.overallStatus, "PASS");
+  }
+});
+

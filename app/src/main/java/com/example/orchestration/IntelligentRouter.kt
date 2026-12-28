@@ -22,11 +22,13 @@ import com.example.quota.ModelCooldownRegistry
  */
 class IntelligentRouter(
     private val modelRegistry: ModelRegistry,
-    private val modelCooldownRegistry: ModelCooldownRegistry? = null
+    private val modelCooldownRegistry: ModelCooldownRegistry? = null,
+    private val ownerModelLookup: ((String) -> com.example.fusion.OwnerModelDefinition?)? = null
 ) {
 
     fun isCompoundEngine(selectedModelId: String): Boolean =
-        FrontierEngineCatalog.isCompoundEngineId(selectedModelId)
+        FrontierEngineCatalog.isCompoundEngineId(selectedModelId) ||
+            ownerModelLookup?.invoke(selectedModelId) != null
 
     fun buildRoutingPlan(
         classification: ClassificationResult,
@@ -185,19 +187,28 @@ class IntelligentRouter(
         val hasManualDeepOverride = thinkingLevelOverride == com.example.data.models.ThinkingLevelOption.THINKING ||
             thinkingLevelOverride == com.example.data.models.ThinkingLevelOption.HIGH ||
             thinkingLevelOverride == com.example.data.models.ThinkingLevelOption.EXTREME_SUPER_POWERFUL
+
         val isFastChat = !hasManualDeepOverride && (
             thinkingLevelOverride == com.example.data.models.ThinkingLevelOption.NORMAL ||
                 isCasualGreeting ||
-                (!isSuperMixedEngine && (executionMode == ExecutionMode.FAST_CHAT || resolvedGear == SmartGear.GEAR_1_TURBO))
+                (executionMode == ExecutionMode.FAST_CHAT &&
+                    powerStop == PowerStop.DEFAULT &&
+                    thinkingMode != ThinkingMode.CRITICAL &&
+                    thinkingMode != ThinkingMode.SUPER_EXTREME) ||
+                (!isSuperMixedEngine && resolvedGear == SmartGear.GEAR_1_TURBO)
             )
 
         val wantsDeepReasoning = when {
             isFastChat -> false
             hasManualDeepOverride -> true
-            isSuperMixedEngine && !isCasualGreeting -> true
             executionMode == ExecutionMode.BUILD_MODE -> true
             executionMode == ExecutionMode.DEEP_REASONING -> true
-            powerStop != PowerStop.DEFAULT -> true
+            executionMode == ExecutionMode.HYBRID_TEXT_PLUS_MEDIA -> false
+            executionMode == ExecutionMode.INLINE_IMAGE_GEN || executionMode == ExecutionMode.INLINE_VIDEO_GEN -> false
+            powerStop != PowerStop.DEFAULT ||
+                thinkingMode == ThinkingMode.CRITICAL ||
+                thinkingMode == ThinkingMode.SUPER_EXTREME -> true
+            isSuperMixedEngine && !isCasualGreeting -> true
             thinkingMode == ThinkingMode.NORMAL -> false
             thinkingMode == ThinkingMode.HIGH -> classification.complexity != TaskComplexity.SIMPLE ||
                 classification.category != TaskCategory.GENERAL_CHAT
@@ -207,7 +218,8 @@ class IntelligentRouter(
         val fusionPlan = FormulaFusionRegistry.resolveForLivePool(
             engineId = selectedModelId,
             allRegistryModels = modelRegistry.getAllModels(),
-            healthyCandidates = candidates
+            healthyCandidates = candidates,
+            customOwnerModel = ownerModelLookup?.invoke(selectedModelId)
         )
 
         val scored = candidates.sortedByDescending { model ->
@@ -237,62 +249,71 @@ class IntelligentRouter(
                 }
             }
 
-        val primary = prioritizedPool.first()
-        val fallbacks = (fusionPlan.activeFailoverChain + prioritizedPool)
-            .filter { it.internalId != primary.internalId }
-            .distinctBy { it.internalId }
-
-        // Place 1 highest-scored model from EVERY configured hosting provider first so NO configured
-        // pool (Gemini, NVIDIA NIM, Groq, OpenRouter, etc.) can ever be truncated out of parallel MoA.
+        // Place 1 highest-scored model from EVERY configured hosting provider first so distinct-provider
+        // sparse RMoA always draws from heterogeneous ecosystems without 20-30 model fan-out storms.
         val distinctHostModels = scored.distinctBy { it.hostingProvider }
         val allHealthyPool = (
             distinctHostModels + spreadAcrossProviders(fusionPlan.activeSubModels + prioritizedPool)
             ).distinctBy { it.internalId }
 
-        val (ensembleMode, collaborators, synthesizer) = when {
-            isFastChat -> {
-                Triple("SINGLE_FAST_ROUTE", emptyList(), null)
-            }
-            !collaborationEnabled || classification.requiresVision || !wantsDeepReasoning -> {
-                Triple("SINGLE_FAST_ROUTE", emptyList(), null)
-            }
-            thinkingLevelOverride == com.example.data.models.ThinkingLevelOption.THINKING && prioritizedPool.size >= 2 -> {
-                val poolSize = maxOf(4, distinctHostModels.size)
-                val pool = allHealthyPool.take(poolSize)
-                val judge = prioritizedPool.maxByOrNull { it.capabilityProfile.synthesisScore } ?: primary
-                Triple("MULTI_PROVIDER_MOA", pool, judge)
-            }
-            thinkingLevelOverride == com.example.data.models.ThinkingLevelOption.EXTREME_SUPER_POWERFUL && prioritizedPool.size >= 2 -> {
-                val judge = prioritizedPool.maxByOrNull { it.capabilityProfile.weightedRankingScore } ?: primary
-                Triple("MULTI_PROVIDER_MOA", allHealthyPool, judge)
-            }
-            thinkingLevelOverride == com.example.data.models.ThinkingLevelOption.HIGH && prioritizedPool.size >= 2 -> {
-                val pool = allHealthyPool.take(maxOf(6, distinctHostModels.size))
-                val judge = prioritizedPool.maxByOrNull { it.capabilityProfile.synthesisScore } ?: primary
-                Triple("MULTI_PROVIDER_MOA", pool, judge)
-            }
-            (isSuperMixedEngine && prioritizedPool.size >= 2) ||
-                ((powerStop == PowerStop.MAXIMUM_POWER || thinkingMode == ThinkingMode.SUPER_EXTREME) && prioritizedPool.size >= 2) -> {
-                // True Parallel MoA dispatch across ALL healthy configured $0.00 models across all providers
-                val judge = prioritizedPool.maxByOrNull { it.capabilityProfile.weightedRankingScore } ?: primary
-                Triple("MULTI_PROVIDER_MOA", allHealthyPool, judge)
-            }
-            (powerStop == PowerStop.ULTIMATE_MAX_POWER || thinkingMode == ThinkingMode.CRITICAL) && prioritizedPool.size >= 2 -> {
-                val pool = allHealthyPool.take(maxOf(5, distinctHostModels.size))
-                val judge = prioritizedPool.maxByOrNull { it.capabilityProfile.synthesisScore } ?: primary
-                Triple("MULTI_PROVIDER_MOA", pool, judge)
-            }
-            distinctHostModels.size >= 2 || fusionPlan.activeSubModels.size >= 2 -> {
-                val maxCollabs = maxOf(distinctHostModels.size, if (effectiveDepth == MoADepth.MAX) 5 else 4)
-                val selected = (distinctHostModels + fusionPlan.activeSubModels + allHealthyPool)
+        val primary = prioritizedPool.first()
+        val preferredJudge = selectMasterJudge(allHealthyPool, prioritizedPool, primary)
+        val topologyPool = if (isFastChat || !wantsDeepReasoning) {
+            prioritizedPool
+        } else {
+            (fusionPlan.activeSubModels + distinctHostModels + prioritizedPool).distinctBy { it.internalId }
+        }
+        val topologyPlan = TopologyPlanner.selectTopology(
+            executionMode = executionMode,
+            hasManualDeepOverride = hasManualDeepOverride,
+            collaborationEnabled = collaborationEnabled && wantsDeepReasoning && !isFastChat,
+            requiresVision = classification.requiresVision,
+            priorityPool = topologyPool,
+            preferredJudge = preferredJudge
+        )
+
+        val (ensembleMode, collaborators, synthesizer, fallbacks) = when {
+            topologyPlan.topology == ExecutionTopology.INLINE_OMNI_MEDIA ||
+                topologyPlan.topology == ExecutionTopology.FAST_CASCADE -> {
+                val reserve = (topologyPlan.fallbackReserve + prioritizedPool)
+                    .filter { it.internalId != primary.internalId }
                     .distinctBy { it.internalId }
-                    .take(maxCollabs)
-                val judge = prioritizedPool.maxByOrNull { it.capabilityProfile.synthesisScore } ?: primary
-                Triple("MULTI_PROVIDER_MOA", selected, judge)
+                Quad("SINGLE_FAST_ROUTE", emptyList(), null, reserve)
+            }
+            topologyPlan.topology == ExecutionTopology.SEQUENTIAL_RELAY_REPAIR -> {
+                if (topologyPool.size >= 2 && topologyPlan.criticModel != null) {
+                    val relayReserve = (topologyPlan.fallbackReserve + fusionPlan.activeFailoverChain + prioritizedPool)
+                        .filter { it.internalId != primary.internalId }
+                        .distinctBy { it.internalId }
+                    Quad(
+                        "SEQUENTIAL_RELAY_REPAIR",
+                        topologyPlan.selectedProposers,
+                        topologyPlan.judgeModel ?: preferredJudge,
+                        relayReserve
+                    )
+                } else {
+                    val reserve = (fusionPlan.activeFailoverChain + prioritizedPool)
+                        .filter { it.internalId != primary.internalId }
+                        .distinctBy { it.internalId }
+                    Quad("INTERNAL_3PASS_MOA", listOf(primary), primary, reserve)
+                }
+            }
+            topologyPlan.selectedProposers.size >= 2 -> {
+                val reserve = (topologyPlan.fallbackReserve + fusionPlan.activeFailoverChain + prioritizedPool)
+                    .filter { it.internalId != primary.internalId }
+                    .distinctBy { it.internalId }
+                Quad(
+                    "MULTI_PROVIDER_MOA",
+                    topologyPlan.selectedProposers.take(TopologyPlanner.MAX_SPARSE_SPOKES),
+                    topologyPlan.judgeModel ?: preferredJudge,
+                    reserve
+                )
             }
             else -> {
-                // Zero-Config Day-1 Guarantee: Internal 3-Pass MoA on single active free provider
-                Triple("INTERNAL_3PASS_MOA", listOf(primary), primary)
+                val reserve = (fusionPlan.activeFailoverChain + prioritizedPool)
+                    .filter { it.internalId != primary.internalId }
+                    .distinctBy { it.internalId }
+                Quad("INTERNAL_3PASS_MOA", listOf(primary), primary, reserve)
             }
         }
 
@@ -303,8 +324,28 @@ class IntelligentRouter(
             collaborators = collaborators,
             synthesizerModel = synthesizer,
             fallbackChain = fallbacks,
-            ensembleMode = ensembleMode
+            ensembleMode = ensembleMode,
+            topology = topologyPlan.topology,
+            indexedPoolSize = candidates.size
         )
+    }
+
+    private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
+
+    private fun selectMasterJudge(
+        allHealthyPool: List<ModelMetadata>,
+        prioritizedPool: List<ModelMetadata>,
+        primary: ModelMetadata
+    ): ModelMetadata {
+        val preferredJudgeIds = listOf(
+            ModelRegistry.TOP_DIRECT_GEMINI_3_8_FLASH_ID,
+            ModelRegistry.TOP_DIRECT_GROQ_GPT_OSS_120B_ID,
+            ModelRegistry.TOP_DIRECT_CEREBRAS_GPT_OSS_120B_ID
+        )
+        for (preferredId in preferredJudgeIds) {
+            allHealthyPool.firstOrNull { it.internalId == preferredId }?.let { return it }
+        }
+        return prioritizedPool.maxByOrNull { it.capabilityProfile.weightedRankingScore } ?: primary
     }
 
     private fun formulaAffinityBonus(

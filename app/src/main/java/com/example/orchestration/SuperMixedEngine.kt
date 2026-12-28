@@ -19,11 +19,14 @@ import com.example.fusion.CostAuthorizationDecision
 import com.example.fusion.CostGovernanceManager
 import com.example.fusion.EngineControlOverrides
 import com.example.fusion.EngineRuntimeStatus
+import com.example.fusion.Fable52Engine
 import com.example.fusion.FormulaFusionRegistry
 import com.example.fusion.FrontierEngineCatalog
 import com.example.fusion.FrontierEngineId
 import com.example.fusion.Neon4Engine
 import com.example.fusion.Opus55Engine
+import com.example.fusion.OwnerModelDefinition
+import com.example.fusion.OwnerModelVaultStore
 import com.example.fusion.compileAdaptiveXmlPrompt
 import com.example.models.RoutingPlan
 import com.example.models.TaskComplexity
@@ -48,7 +51,8 @@ class SuperMixedEngine(
     private val apiKeyVaultRouter: ApiKeyVaultRouter? = null,
     private val costGovernanceManager: CostGovernanceManager? = null,
     private val contextEngine: ContextManagementEngine = ContextManagementEngine(),
-    private val userMemoryRepository: com.example.repositories.UserMemoryRepository? = null
+    private val userMemoryRepository: com.example.repositories.UserMemoryRepository? = null,
+    private val ownerModelVaultStore: OwnerModelVaultStore? = null
 ) {
     fun computeRuntimeStatus(): EngineRuntimeStatus {
         val configuredProviders = providerManager.getConfiguredProviders()
@@ -127,6 +131,8 @@ class SuperMixedEngine(
         )
         val commercialDescriptor = CarbonFusionResearchRegistry.resolveCommercialDescriptor(selectedModelId)
 
+        val customOwnerModel = ownerModelVaultStore?.findModel(selectedModelId)
+        val isCustomOwner = customOwnerModel != null && !customOwnerModel.isBuiltIn
         val isCompound = router.isCompoundEngine(selectedModelId) && commercialDescriptor == null
         val normalizedCompoundId = if (isCompound) {
             FrontierEngineCatalog.normalizeEngineId(selectedModelId)
@@ -139,6 +145,10 @@ class SuperMixedEngine(
 
         val engineLabel = when {
             commercialDescriptor != null -> commercialDescriptor.modelName
+            isCustomOwner -> {
+                val tierLabel = FrontierEngineCatalog.liveTierLabelForEngine(normalizedCompoundId, runtimeStatus)
+                "${customOwnerModel!!.displayName} (Owner Custom • $tierLabel)"
+            }
             isCompound -> {
                 val tierLabel = FrontierEngineCatalog.liveTierLabelForEngine(normalizedCompoundId, runtimeStatus)
                 val baseName = FrontierEngineCatalog.findEngine(normalizedCompoundId)?.displayName
@@ -274,11 +284,7 @@ class SuperMixedEngine(
                     val merged = (authorizedCommercial + basePlan.collaborators)
                         .distinctBy { it.internalId }
                     basePlan.copy(
-                        collaborators = if (normalizedCompoundId == FrontierEngineId.SUPER_MIXED) {
-                            merged
-                        } else {
-                            merged.take(5)
-                        }
+                        collaborators = merged.take(TopologyPlanner.MAX_SPARSE_SPOKES)
                     )
                 } else {
                     basePlan
@@ -297,14 +303,23 @@ class SuperMixedEngine(
         val isFastRouteChat = plan.ensembleMode == "SINGLE_FAST_ROUTE" &&
             FastPathIntentClassifier.classify(safePrompt, classification) == ExecutionMode.FAST_CHAT
 
-        val engineDirective = if (isCompound && !isFastRouteChat) {
-            buildCompoundEngineDirective(
-                engineId = normalizedCompoundId,
-                thinkingMode = thinkingMode,
-                powerStop = powerStop,
-                runtimeStatus = runtimeStatus,
-                overrides = engineOverrides
-            )
+        val engineDirective = if (isCompound) {
+            if (isFastRouteChat) {
+                buildCompactIdentityMicroDirective(
+                    engineId = normalizedCompoundId,
+                    runtimeStatus = runtimeStatus,
+                    customOwnerModel = customOwnerModel
+                )
+            } else {
+                buildCompoundEngineDirective(
+                    engineId = normalizedCompoundId,
+                    thinkingMode = thinkingMode,
+                    powerStop = powerStop,
+                    runtimeStatus = runtimeStatus,
+                    overrides = engineOverrides,
+                    customOwnerModel = customOwnerModel
+                )
+            }
         } else {
             null
         }
@@ -312,7 +327,6 @@ class SuperMixedEngine(
         val effectivePrompt = if (
             isCompound &&
             !isFastRouteChat &&
-            normalizedCompoundId == FrontierEngineId.OPUS_5_5 &&
             classification.complexity != TaskComplexity.SIMPLE
         ) {
             val effort = AdaptiveEffortMapper.mapPowerStop(powerStop, thinkingMode).let { mapped ->
@@ -365,25 +379,38 @@ class SuperMixedEngine(
         thinkingMode: ThinkingMode,
         powerStop: PowerStop,
         runtimeStatus: EngineRuntimeStatus,
-        overrides: EngineControlOverrides
+        overrides: EngineControlOverrides,
+        customOwnerModel: OwnerModelDefinition? = null
     ): String {
         val tier = runtimeStatus.activeTier
-        val fusionProfile = FormulaFusionRegistry.getProfile(engineId)
-        val baseDirective = when (engineId) {
-            FrontierEngineId.ASTRA_6_3 -> Astra63Engine.buildCognitiveDirective(powerStop, tier, overrides)
-            FrontierEngineId.NEON_4 -> Neon4Engine.buildCognitiveDirective(powerStop, tier, overrides)
-            FrontierEngineId.CARBON_4 -> Carbon4Blueprints.buildCognitiveDirective(powerStop, tier, overrides)
-            FrontierEngineId.OPUS_5_5 -> Opus55Engine.buildCognitiveDirective(powerStop, tier, overrides)
-            FrontierEngineId.SUPER_MIXED -> {
+        val fusionProfile = FormulaFusionRegistry.getProfile(engineId, customOwnerModel)
+        val baseDirective = when {
+            customOwnerModel != null && !customOwnerModel.isBuiltIn -> buildString {
+                appendLine("ENGINE IDENTITY: ${customOwnerModel.displayName} (Made by the Owner • Custom Formula, tier=${tier.label}).")
+                appendLine("CUSTOM OWNER DIRECTIVE:")
+                appendLine(customOwnerModel.systemDirective)
+            }
+            engineId == FrontierEngineId.ASTRA_6_3 -> Astra63Engine.buildCognitiveDirective(powerStop, tier, overrides)
+            engineId == FrontierEngineId.NEON_4 -> Neon4Engine.buildCognitiveDirective(powerStop, tier, overrides)
+            engineId == FrontierEngineId.CARBON_4 -> Carbon4Blueprints.buildCognitiveDirective(powerStop, tier, overrides)
+            engineId == FrontierEngineId.OPUS_5_5 -> Opus55Engine.buildCognitiveDirective(powerStop, tier, overrides)
+            engineId == FrontierEngineId.FABLE_5_2 -> Fable52Engine.buildCognitiveDirective(powerStop, tier, overrides)
+            engineId == FrontierEngineId.SUPER_MIXED -> {
                 val carbonDir = Carbon4Blueprints.buildCognitiveDirective(powerStop, tier, overrides)
                 val neonDir = Neon4Engine.buildCognitiveDirective(powerStop, tier, overrides)
+                val astraDir = Astra63Engine.buildCognitiveDirective(powerStop, tier, overrides)
+                val opusDir = Opus55Engine.buildCognitiveDirective(powerStop, tier, overrides)
+                val fableDir = Fable52Engine.buildCognitiveDirective(powerStop, tier, overrides)
                 val effort = AdaptiveEffortMapper.mapPowerStop(powerStop, thinkingMode)
                 val adaptiveModules = AdaptiveBlueprintRegistry.getBlueprints()
                     .filterNot { it.id in overrides.disabledModuleIds }
                 buildString {
-                    appendLine("ENGINE IDENTITY: SUPER MIXED MULTI MODEL — Parallel Mixture-of-Agents fusing all healthy active $0.00 free-tier models across configured providers (effort=$effort, tier=${tier.label}).")
+                    appendLine("ENGINE IDENTITY: SUPER MIXED MULTI MODEL — Parallel Mixture-of-Agents fusing Carbon 4 + Gemini 4 Neon + GPT-6.3 Astra + Claude Opus 5.5 + Fable 5.2 across all healthy active $0.00 free-tier models (effort=$effort, tier=${tier.label}).")
                     appendLine(carbonDir)
                     appendLine(neonDir)
+                    appendLine(astraDir)
+                    appendLine(opusDir)
+                    appendLine(fableDir)
                     adaptiveModules.forEach { mod ->
                         appendLine("- [${mod.displayName}]: ${mod.systemDirective}")
                     }
@@ -402,6 +429,17 @@ class SuperMixedEngine(
             }
         }
         return "$baseDirective\nMULTI-PROVIDER FUSION ROUTE: ${fusionProfile.engineSummary}"
+    }
+
+    private fun buildCompactIdentityMicroDirective(
+        engineId: String,
+        runtimeStatus: EngineRuntimeStatus,
+        customOwnerModel: OwnerModelDefinition? = null
+    ): String {
+        val displayName = customOwnerModel?.takeIf { !it.isBuiltIn }?.displayName
+            ?: FrontierEngineCatalog.findEngine(engineId)?.displayName
+            ?: "SUPER MIXED MULTI MODEL"
+        return "ENGINE IDENTITY: $displayName (Made by the Owner • Core Identity Micro-Directive, tier=${runtimeStatus.activeTier.label}). Respond concisely, accurately, and directly in the user's language without filler."
     }
 
     fun getRegistryModels() = modelRegistry.getAllModels()

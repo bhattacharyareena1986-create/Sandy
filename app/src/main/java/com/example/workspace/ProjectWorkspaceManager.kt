@@ -358,9 +358,12 @@ class ProjectVersionManager(
                 buildList {
                     for (i in 0 until arr.length()) {
                         val obj = arr.optJSONObject(i) ?: continue
+                        if (obj.optString("type").startsWith("inline_", ignoreCase = true)) continue
+                        val path = obj.optString("path")
+                        if (path.isBlank()) continue
                         add(
                             GeneratedArtifactFile(
-                                path = obj.optString("path"),
+                                path = path,
                                 language = obj.optString("language"),
                                 content = obj.optString("content")
                             )

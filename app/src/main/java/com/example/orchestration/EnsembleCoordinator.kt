@@ -57,7 +57,9 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
@@ -83,6 +85,12 @@ class EnsembleCoordinator(
 ) {
     private val _executionState = MutableStateFlow(SuperMixExecutionState())
     val executionState: StateFlow<SuperMixExecutionState> = _executionState.asStateFlow()
+
+    fun releaseTransientBuffers() {
+        if (!_executionState.value.isRunning) {
+            _executionState.value = SuperMixExecutionState()
+        }
+    }
 
     fun execute(
         prompt: String,
@@ -140,24 +148,41 @@ class EnsembleCoordinator(
             }
         }
         val healthyInitialCount = participantMap.values.count { it.status != FusedModelRunStatus.SKIPPED }
+        val activePoolCount = healthyInitialCount.coerceAtLeast(1)
+        val totalIndexedCount = plan.indexedPoolSize.coerceAtLeast(activePoolCount)
+        val poolSummaryText = "$activePoolCount/$totalIndexedCount indexed"
         var currentSuperMixState = SuperMixExecutionState(
             isRunning = true,
             activeEngineName = bannerEngineName,
             fusedModelNames = participantMap.values.filter { it.status != FusedModelRunStatus.SKIPPED }.map { it.modelName },
             participants = participantMap.values.toList(),
             completedProposers = 0,
-            totalProposers = healthyInitialCount.coerceAtLeast(1),
+            totalProposers = activePoolCount,
             currentStage = SuperMixStage.INITIALIZING,
             progressPercent = 5,
             elapsedMillis = 0L,
-            remainingStepsSummary = "Preparing ${healthyInitialCount.coerceAtLeast(1)} active free model(s) & context"
+            remainingStepsSummary = "Preparing $activePoolCount/$totalIndexedCount active free model(s) (${plan.topology.label})",
+            topologyLabel = plan.topology.label,
+            activePoolSummary = poolSummaryText
         )
+        var lastPublishMonotonicMs = 0L
+        var hasPublishedFirst = false
 
         suspend fun publishSuperMixState(nextState: SuperMixExecutionState) {
+            val nowMs = monotonicNowMs()
+            val stageChanged = !hasPublishedFirst || nextState.currentStage != currentSuperMixState.currentStage
+            val terminal = !nextState.isRunning || nextState.progressPercent >= 100
             val timedState = nextState.copy(
-                elapsedMillis = (monotonicNowMs() - startElapsedMs).coerceAtLeast(0L)
+                elapsedMillis = (nowMs - startElapsedMs).coerceAtLeast(0L),
+                topologyLabel = nextState.topologyLabel.ifBlank { plan.topology.label },
+                activePoolSummary = nextState.activePoolSummary.ifBlank { poolSummaryText }
             )
             currentSuperMixState = timedState
+            if (!stageChanged && !terminal && (nowMs - lastPublishMonotonicMs) < STATE_THROTTLE_MS) {
+                return
+            }
+            hasPublishedFirst = true
+            lastPublishMonotonicMs = nowMs
             _executionState.value = timedState
             send(PipelineEvent.SuperMixProgress(timedState))
         }
@@ -357,123 +382,148 @@ class EnsembleCoordinator(
                 )
 
                 val moaHardDeadlineMs = moaHardDeadlineFor(powerStop, thinkingMode)
+                val proposerSemaphore = Semaphore(permits = MAX_CONCURRENT_MOA_PROPOSERS)
                 val attemptedIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>().apply {
                     plan.collaborators.forEach { add(it.internalId) }
                 }
                 val candidates = supervisorScope {
                     val resultChannel = Channel<Pair<Int, ModelCandidateResponse?>>(Channel.UNLIMITED)
                     val jobs = plan.collaborators.mapIndexed { idx, model ->
-                        launch(Dispatchers.IO) {
-                            val role = if (idx == 0) "ARCHITECT" else "SPECIALIST"
-                            val roleLabel = if (idx == 0) "Primary Architect" else "Domain Specialist $idx"
-                            var handledTraceReason: String? = null
-                            var candidate: ModelCandidateResponse? = null
-                            try {
-                                val outcome = withTimeoutOrNull(minOf(requestTimeoutMs + 3_000L, moaHardDeadlineMs)) {
-                                    var activeModel = model
-                                    var res = executeUnaryTrace(
-                                        model = activeModel,
-                                        stage = role,
-                                        roleLabel = roleLabel,
-                                        prompt = effectivePrompt,
-                                        history = effectiveHistory,
-                                        systemInstruction = systemDirective,
-                                        taskCategory = plan.classification.category.displayName,
-                                        thinkingMode = thinkingMode,
-                                        powerStop = powerStop,
-                                        timeoutMs = requestTimeoutMs,
-                                        selectedEngineLabel = selectedEngineLabel,
-                                        remainingHealthyEstimate = (plan.collaborators.size - idx - 1).coerceAtLeast(0),
-                                        engineOverrides = engineOverrides,
-                                        onTrace = { trace ->
-                                            if (trace.status != "SUCCESS") {
-                                                handledTraceReason = trace.status
+                        async(Dispatchers.IO) {
+                            proposerSemaphore.withPermit {
+                                val role = if (idx == 0) "ARCHITECT" else "SPECIALIST"
+                                val (roleLabel, ownerRoleDirective) = ownerFormulaProposerRole(idx)
+                                val proposerSystemInstruction = buildString {
+                                    if (systemDirective.isNotBlank()) {
+                                        appendLine(systemDirective)
+                                    }
+                                    append(ownerRoleDirective)
+                                }
+                                val proposerTimeoutMs = if (model.isStrictlyZeroCost) {
+                                    minOf(requestTimeoutMs, FREE_POOL_PROPOSER_TIMEOUT_MS)
+                                } else {
+                                    requestTimeoutMs
+                                }
+                                var handledTraceReason: String? = null
+                                var candidate: ModelCandidateResponse? = null
+                                try {
+                                    val outcome = withTimeoutOrNull(minOf(proposerTimeoutMs + 3_000L, moaHardDeadlineMs)) {
+                                        var activeModel = model
+                                        var res = executeUnaryTrace(
+                                            model = activeModel,
+                                            stage = role,
+                                            roleLabel = roleLabel,
+                                            prompt = effectivePrompt,
+                                            history = effectiveHistory,
+                                            systemInstruction = proposerSystemInstruction,
+                                            taskCategory = plan.classification.category.displayName,
+                                            thinkingMode = thinkingMode,
+                                            powerStop = powerStop,
+                                            timeoutMs = proposerTimeoutMs,
+                                            selectedEngineLabel = selectedEngineLabel,
+                                            remainingHealthyEstimate = (plan.collaborators.size - idx - 1).coerceAtLeast(0),
+                                            engineOverrides = engineOverrides,
+                                            onTrace = { trace ->
+                                                if (trace.status != "SUCCESS") {
+                                                    handledTraceReason = trace.status
+                                                }
+                                                traceMutex.withLock {
+                                                    traces.add(trace)
+                                                }
+                                                send(PipelineEvent.ProviderFinished(trace))
+                                                if (trace.status != "SUCCESS") {
+                                                    logActivity(
+                                                        ActivityEventKind.RETRY,
+                                                        "Specialist ${activeModel.modelName} ${trace.status.lowercase()}",
+                                                        trace.errorMessage
+                                                    )
+                                                }
+                                            },
+                                            onSilentCooldown = { cooldownEvent ->
+                                                send(cooldownEvent)
                                             }
-                                            traceMutex.withLock {
-                                                traces.add(trace)
-                                            }
-                                            send(PipelineEvent.ProviderFinished(trace))
-                                            if (trace.status != "SUCCESS") {
-                                                logActivity(
-                                                    ActivityEventKind.RETRY,
-                                                    "Specialist ${activeModel.modelName} ${trace.status.lowercase()}",
-                                                    trace.errorMessage
+                                        )
+                                        // Per-model hot-swap on 429/503/404/402 so quorum stays intact across providers
+                                        val hotSwapEligible = res == null && (
+                                            handledTraceReason?.contains("RATE_LIMITED") == true ||
+                                                handledTraceReason?.contains("HTTP_503") == true ||
+                                                handledTraceReason?.contains("UNAVAILABLE") == true ||
+                                                handledTraceReason?.contains("PAYMENT") == true ||
+                                                handledTraceReason?.contains("503") == true
+                                            )
+                                        if (hotSwapEligible) {
+                                            val replacement = activeModelHealthManager?.pickHotSwapReplacement(
+                                                failedModel = activeModel,
+                                                alreadyAttemptedIds = attemptedIds.toSet(),
+                                                configuredProviders = providerManager.getConfiguredProviders()
+                                            ) ?: (plan.fallbackChain.firstOrNull { candidateReserve ->
+                                                candidateReserve.internalId !in attemptedIds &&
+                                                    candidateReserve.hostingProvider == activeModel.hostingProvider
+                                            } ?: plan.fallbackChain.firstOrNull { candidateReserve ->
+                                                candidateReserve.internalId !in attemptedIds
+                                            })
+                                            if (replacement != null && attemptedIds.add(replacement.internalId)) {
+                                                activeModel = replacement
+                                                handledTraceReason = null
+                                                res = executeUnaryTrace(
+                                                    model = replacement,
+                                                    stage = role,
+                                                    roleLabel = "$roleLabel (Hot-Swap)",
+                                                    prompt = effectivePrompt,
+                                                    history = effectiveHistory,
+                                                    systemInstruction = proposerSystemInstruction,
+                                                    taskCategory = plan.classification.category.displayName,
+                                                    thinkingMode = thinkingMode,
+                                                    powerStop = powerStop,
+                                                    timeoutMs = proposerTimeoutMs,
+                                                    selectedEngineLabel = selectedEngineLabel,
+                                                    remainingHealthyEstimate = (plan.collaborators.size - idx - 1).coerceAtLeast(0),
+                                                    engineOverrides = engineOverrides,
+                                                    onTrace = { trace ->
+                                                        if (trace.status != "SUCCESS") {
+                                                            handledTraceReason = trace.status
+                                                        }
+                                                        traceMutex.withLock {
+                                                            traces.add(trace)
+                                                        }
+                                                        send(PipelineEvent.ProviderFinished(trace))
+                                                    },
+                                                    onSilentCooldown = { cooldownEvent ->
+                                                        send(cooldownEvent)
+                                                    }
                                                 )
                                             }
-                                        },
-                                        onSilentCooldown = { cooldownEvent ->
-                                            send(cooldownEvent)
                                         }
-                                    )
-                                    // Per-model hot-swap on 429/503/404/402 so quorum stays intact across providers
-                                    val hotSwapEligible = res == null && (
-                                        handledTraceReason?.contains("RATE_LIMITED") == true ||
-                                            handledTraceReason?.contains("HTTP_503") == true ||
-                                            handledTraceReason?.contains("UNAVAILABLE") == true ||
-                                            handledTraceReason?.contains("PAYMENT") == true ||
-                                            handledTraceReason?.contains("503") == true
-                                    )
-                                    if (hotSwapEligible) {
-                                        val replacement = activeModelHealthManager?.pickHotSwapReplacement(
-                                            failedModel = activeModel,
-                                            alreadyAttemptedIds = attemptedIds.toSet(),
-                                            configuredProviders = providerManager.getConfiguredProviders()
+                                        val capped = res?.let { r ->
+                                            if (r.content.length > MAX_INTERMEDIATE_DRAFT_CHARS) {
+                                                r.copy(content = r.content.take(MAX_INTERMEDIATE_DRAFT_CHARS))
+                                            } else {
+                                                r
+                                            }
+                                        }
+                                        capped to true
+                                    }
+                                    candidate = if (outcome == null) {
+                                        val timeoutTrace = ProviderCallTrace(
+                                            stage = role,
+                                            roleLabel = roleLabel,
+                                            providerId = model.hostingProvider.providerId ?: ProviderId.GEMINI,
+                                            originCompany = model.originCompany.displayName,
+                                            modelId = model.officialModelId,
+                                            status = "TIMEOUT",
+                                            latencyMs = proposerTimeoutMs,
+                                            estimatedTokens = null,
+                                            appliedReasoningConfig = NativeThinkingAdapter.resolveForModel(model, thinkingMode, powerStop).appliedModeLabel,
+                                            errorMessage = "Timed out after ${proposerTimeoutMs / 1000}s"
                                         )
-                                        if (replacement != null && attemptedIds.add(replacement.internalId)) {
-                                            activeModel = replacement
-                                            handledTraceReason = null
-                                            res = executeUnaryTrace(
-                                                model = replacement,
-                                                stage = role,
-                                                roleLabel = "$roleLabel (Hot-Swap)",
-                                                prompt = effectivePrompt,
-                                                history = effectiveHistory,
-                                                systemInstruction = systemDirective,
-                                                taskCategory = plan.classification.category.displayName,
-                                                thinkingMode = thinkingMode,
-                                                powerStop = powerStop,
-                                                timeoutMs = requestTimeoutMs,
-                                                selectedEngineLabel = selectedEngineLabel,
-                                                remainingHealthyEstimate = (plan.collaborators.size - idx - 1).coerceAtLeast(0),
-                                                engineOverrides = engineOverrides,
-                                                onTrace = { trace ->
-                                                    if (trace.status != "SUCCESS") {
-                                                        handledTraceReason = trace.status
-                                                    }
-                                                    traceMutex.withLock {
-                                                        traces.add(trace)
-                                                    }
-                                                    send(PipelineEvent.ProviderFinished(trace))
-                                                },
-                                                onSilentCooldown = { cooldownEvent ->
-                                                    send(cooldownEvent)
-                                                }
-                                            )
+                                        traceMutex.withLock {
+                                            traces.add(timeoutTrace)
                                         }
+                                        send(PipelineEvent.ProviderFinished(timeoutTrace))
+                                        null
+                                    } else {
+                                        outcome.first
                                     }
-                                    res to true
-                                }
-                                candidate = if (outcome == null) {
-                                    val timeoutTrace = ProviderCallTrace(
-                                        stage = role,
-                                        roleLabel = roleLabel,
-                                        providerId = model.hostingProvider.providerId ?: ProviderId.GEMINI,
-                                        originCompany = model.originCompany.displayName,
-                                        modelId = model.officialModelId,
-                                        status = "TIMEOUT",
-                                        latencyMs = requestTimeoutMs,
-                                        estimatedTokens = null,
-                                        appliedReasoningConfig = NativeThinkingAdapter.resolveForModel(model, thinkingMode, powerStop).appliedModeLabel,
-                                        errorMessage = "Timed out after ${requestTimeoutMs / 1000}s"
-                                    )
-                                    traceMutex.withLock {
-                                        traces.add(timeoutTrace)
-                                    }
-                                    send(PipelineEvent.ProviderFinished(timeoutTrace))
-                                    null
-                                } else {
-                                    outcome.first
-                                }
 
                                 val progressSnapshot = traceMutex.withLock {
                                     val doneNow = completedCounter.incrementAndGet()
@@ -516,8 +566,9 @@ class EnsembleCoordinator(
                                     )
                                 }
                                 publishSuperMixState(progressSnapshot)
-                            } finally {
-                                resultChannel.trySend(idx to candidate)
+                                } finally {
+                                    resultChannel.trySend(idx to candidate)
+                                }
                             }
                         }
                     }
@@ -980,6 +1031,210 @@ class EnsembleCoordinator(
                     }
                 } else {
                     emitStep("parallel_dispatch", "Parallel Specialist Dispatch", StepStatus.BLOCKED, "Architect pass failed; falling back")
+                }
+            }
+
+            "SEQUENTIAL_RELAY_REPAIR" -> {
+                val proposer = plan.collaborators.firstOrNull() ?: primary
+                val critic = plan.collaborators.getOrNull(1)
+                    ?: plan.fallbackChain.firstOrNull { it.hostingProvider != proposer.hostingProvider }
+                    ?: proposer
+                val judge = plan.synthesizerModel ?: plan.fallbackChain.firstOrNull { it.internalId != critic.internalId } ?: proposer
+
+                emitStep(
+                    "parallel_dispatch",
+                    "Relay Pass 1 • Proposer Build",
+                    StepStatus.RUNNING,
+                    "Building architecture & code via ${proposer.modelName}"
+                )
+                publishSuperMixState(
+                    currentSuperMixState.copy(
+                        currentStage = SuperMixStage.PARALLEL_THINKING,
+                        completedProposers = 0,
+                        totalProposers = 2,
+                        progressPercent = 18,
+                        remainingStepsSummary = "Relay Pass 1/3: Proposer (${proposer.modelName}) drafting complete solution"
+                    )
+                )
+                val draftCandidate = executeUnaryTrace(
+                    model = proposer,
+                    stage = "ARCHITECT",
+                    roleLabel = "Relay Pass 1 • Proposer (${proposer.modelName})",
+                    prompt = effectivePrompt,
+                    history = effectiveHistory,
+                    systemInstruction = systemDirective,
+                    taskCategory = plan.classification.category.displayName,
+                    thinkingMode = thinkingMode,
+                    powerStop = powerStop,
+                    timeoutMs = requestTimeoutMs,
+                    selectedEngineLabel = selectedEngineLabel,
+                    remainingHealthyEstimate = plan.fallbackChain.size,
+                    engineOverrides = engineOverrides,
+                    onTrace = { trace ->
+                        traceMutex.withLock { traces.add(trace) }
+                        send(PipelineEvent.ProviderFinished(trace))
+                    },
+                    onSilentCooldown = { send(it) }
+                )
+
+                if (draftCandidate != null) {
+                    emitStep("parallel_dispatch", "Relay Pass 1 • Proposer Build", StepStatus.DONE, "Proposer complete (${draftCandidate.latencyMs}ms)")
+                    transitionTask(TaskState.REVIEWING, "Relay Pass 2/3 adversarial critique")
+                    emitStep(
+                        "critical_red_team",
+                        "Relay Pass 2 • Adversarial Critic",
+                        StepStatus.RUNNING,
+                        "Inspecting bugs/stubs via ${critic.modelName}"
+                    )
+                    publishSuperMixState(
+                        currentSuperMixState.copy(
+                            currentStage = SuperMixStage.PARALLEL_THINKING,
+                            completedProposers = 1,
+                            totalProposers = 2,
+                            progressPercent = 48,
+                            remainingStepsSummary = "Relay Pass 2/3: Adversarial Critic (${critic.modelName}) auditing draft"
+                        )
+                    )
+                    val criticCandidate = executeUnaryTrace(
+                        model = critic,
+                        stage = "VERIFIER",
+                        roleLabel = "Relay Pass 2 • Adversarial Critic (${critic.modelName})",
+                        prompt = "Audit this build draft critically for runtime errors, missing imports, logic bugs, UI responsiveness issues, or incomplete stubs. List exact fixes needed.\n\nUSER PROMPT:\n$effectivePrompt\n\nDRAFT TO CRITIQUE:\n${draftCandidate.content.take(MAX_INTERMEDIATE_DRAFT_CHARS)}",
+                        history = emptyList(),
+                        systemInstruction = "You are an Adversarial Code & Architecture Critic. Be concise, ruthless, and pinpoint real defects.",
+                        taskCategory = plan.classification.category.displayName,
+                        thinkingMode = thinkingMode,
+                        powerStop = powerStop,
+                        timeoutMs = requestTimeoutMs,
+                        selectedEngineLabel = selectedEngineLabel,
+                        remainingHealthyEstimate = plan.fallbackChain.size,
+                        engineOverrides = engineOverrides,
+                        onTrace = { trace ->
+                            traceMutex.withLock { traces.add(trace) }
+                            send(PipelineEvent.ProviderFinished(trace))
+                        },
+                        onSilentCooldown = { send(it) }
+                    )
+
+                    val relayCandidates = listOfNotNull(draftCandidate, criticCandidate)
+                    val criticStatus = if (criticCandidate != null) StepStatus.DONE else StepStatus.BLOCKED
+                    val criticDetail = if (criticCandidate != null) "Critic audit complete (${criticCandidate.latencyMs}ms)" else "Critic unavailable; proceeding with Proposer draft"
+                    emitStep("critical_red_team", "Relay Pass 2 • Adversarial Critic", criticStatus, criticDetail)
+                    emitStep("judge_synthesis_verify", "Relay Pass 3 • Repair Synthesis", StepStatus.RUNNING, "Repaired build via ${judge.modelName}")
+                    publishSuperMixState(
+                        currentSuperMixState.copy(
+                            currentStage = SuperMixStage.DEEP_SYNTHESIS,
+                            completedProposers = 2,
+                            totalProposers = 2,
+                            progressPercent = 66,
+                            remainingStepsSummary = "Relay Pass 3/3: Repair Synthesis via ${judge.modelName}"
+                        )
+                    )
+
+                    if (relayCandidates.size >= 2) {
+                        val repairPrompt = ResponseSynthesizer.buildSynthesisPrompt(
+                            originalPrompt = prompt,
+                            classification = plan.classification,
+                            candidates = relayCandidates,
+                            disagreement = ResponseSynthesizer.analyzeDisagreements(relayCandidates),
+                            researchContext = researchContext,
+                            thinkingMode = thinkingMode,
+                            powerStop = powerStop,
+                            targetFramework = targetFramework
+                        )
+                        val judgeChain = (listOf(judge) + plan.fallbackChain.filter { it.internalId != judge.internalId })
+                            .filter { modelCooldownRegistry?.isCoolingDown(it.internalId) != true }
+                            .ifEmpty { listOf(judge) + plan.fallbackChain }
+                        val repairOk = streamChain(
+                            orderedModels = judgeChain,
+                            stage = "JUDGE",
+                            roleLabel = "Relay Pass 3 • Repair Judge",
+                            prompt = repairPrompt,
+                            history = emptyList(),
+                            systemInstruction = "Produce the final, repaired, zero-stub implementation resolving every flaw identified by the critic.",
+                            imageBitmap = null,
+                            plan = plan,
+                            ensembleMode = "SEQUENTIAL_RELAY_REPAIR",
+                            thinkingMode = thinkingMode,
+                            powerStop = powerStop,
+                            targetFramework = targetFramework,
+                            lookedThroughFiles = lookedThroughFiles,
+                            selectedEngineLabel = selectedEngineLabel,
+                            selectedModelId = selectedModelId,
+                            researchSummary = researchSummary,
+                            priorTraces = traces,
+                            startElapsedMs = startElapsedMs,
+                            stepsSnapshot = { stepsMap.values.toList() },
+                            activitySnapshot = { activityEvents.toList() },
+                            onStepUpdate = { id, lbl, st, det -> emitStep(id, lbl, st, det) },
+                            onActivity = { k, t, d -> logActivity(k, t, d) },
+                            onStateChange = { st, d -> transitionTask(st, d) },
+                            emitEvent = { send(it) },
+                            onSynthesisStreamProgress = { chars ->
+                                val pct = (66 + (chars / 220)).coerceIn(66, 89)
+                                publishSuperMixState(
+                                    currentSuperMixState.copy(
+                                        currentStage = SuperMixStage.DEEP_SYNTHESIS,
+                                        progressPercent = pct
+                                    )
+                                )
+                            },
+                            onBeforeValidation = {
+                                publishSuperMixState(
+                                    currentSuperMixState.copy(
+                                        currentStage = SuperMixStage.EXTRACTING_PREVIEW,
+                                        progressPercent = 92,
+                                        remainingStepsSummary = "Extracting repaired code artifacts & validating Live Preview"
+                                    )
+                                )
+                            },
+                            onAfterValidation = { totalMs, resolvedName ->
+                                publishSuperMixState(
+                                    currentSuperMixState.copy(
+                                        isRunning = false,
+                                        activeEngineName = resolvedName,
+                                        currentStage = SuperMixStage.COMPLETED,
+                                        progressPercent = 100,
+                                        elapsedMillis = totalMs,
+                                        remainingStepsSummary = "Completed"
+                                    )
+                                )
+                            },
+                            engineOverrides = engineOverrides
+                        )
+                        if (repairOk) return@channelFlow
+                    }
+
+                    // Graceful single-candidate delivery if critic or judge failover exhausted
+                    publishSuperMixState(
+                        currentSuperMixState.copy(
+                            currentStage = SuperMixStage.EXTRACTING_PREVIEW,
+                            progressPercent = 92,
+                            remainingStepsSummary = "Extracting proposer code & validating Live Preview"
+                        )
+                    )
+                    emitCompletedWithValidation(
+                        markdown = draftCandidate.content,
+                        plan = plan,
+                        thinkingMode = thinkingMode,
+                        powerStop = powerStop,
+                        targetFramework = targetFramework,
+                        ensembleMode = "SEQUENTIAL_RELAY_REPAIR",
+                        selectedModelId = selectedModelId,
+                        traces = traces,
+                        researchSummary = researchSummary,
+                        lookedThroughFiles = lookedThroughFiles,
+                        startElapsedMs = startElapsedMs,
+                        stepsSnapshot = { stepsMap.values.toList() },
+                        activitySnapshot = { activityEvents.toList() },
+                        onStepUpdate = { id, lbl, st, det -> emitStep(id, lbl, st, det) },
+                        onActivity = { k, t, d -> logActivity(k, t, d) },
+                        onStateChange = { st, d -> transitionTask(st, d) },
+                        emitEvent = { send(it) }
+                    )
+                    return@channelFlow
+                } else {
+                    emitStep("parallel_dispatch", "Relay Pass 1 • Proposer Build", StepStatus.BLOCKED, "Proposer failed; falling back to failover chain")
                 }
             }
         }
@@ -1979,9 +2234,21 @@ class EnsembleCoordinator(
         }
     }
 
+    private fun ownerFormulaProposerRole(idx: Int): Pair<String, String> = when (idx % 5) {
+        0 -> "Carbon 4 Architect" to "OWNER FORMULA ROLE [Carbon 4]: Act as Deep Systems & RMoA Architect — decompose state transitions, interfaces, and hard constraints."
+        1 -> "Gemini 4 Neon" to "OWNER FORMULA ROLE [Gemini 4 Neon]: Act as Unified-Context Systems & Schema Engineer — maximize structural precision and throughput."
+        2 -> "GPT-6.3 Astra" to "OWNER FORMULA ROLE [GPT-6.3 Astra]: Act as Independent Judgment & Adversarial Critic — isolate subtle flaws, verify math, and challenge weak assumptions."
+        3 -> "Claude Opus 5.5" to "OWNER FORMULA ROLE [Claude Opus 5.5]: Act as Refactor & Security Boundary Lead — harden invariants, error handling, and injection safety."
+        else -> "Fable 5.2" to "OWNER FORMULA ROLE [Fable 5.2]: Act as Creative Craft & Adversarial Polish Director — enforce UX polish, cohesive flow, and zero-stub completeness."
+    }
+
     companion object {
         const val MAX_PARALLEL_MODEL_CALLS = 8
-        const val MAX_FAILOVER_ATTEMPTS = 3
+        const val MAX_CONCURRENT_MOA_PROPOSERS = 4
+        const val STATE_THROTTLE_MS = 150L
+        const val MAX_INTERMEDIATE_DRAFT_CHARS = 24_000
+        const val FREE_POOL_PROPOSER_TIMEOUT_MS = 35_000L
+        const val MAX_FAILOVER_ATTEMPTS = 6
         const val FAST_CHAT_TIMEOUT_MS = 15_000L
         const val PRIMARY_STREAM_TIMEOUT_MS = 35_000L
         const val FALLBACK_STREAM_TIMEOUT_MS = 30_000L

@@ -11,6 +11,8 @@ import android.util.Base64
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.di.AppContainer
+import com.example.fusion.FrontierEngineCatalog
+import com.example.fusion.FrontierEngineId
 import com.example.multimodal.testing.recorder.DeviceTelemetryCollector
 import com.example.multimodal.testing.recorder.LiveTelemetryPillState
 import com.example.multimodal.testing.recorder.QaAccessibilityService
@@ -30,6 +32,8 @@ import java.io.ByteArrayOutputStream
 
 data class GameTestingUiState(
     val selectedModel: QaModelChoice = QaModelChoice.SUPER_MIXED,
+    val selectedModelId: String = FrontierEngineId.SUPER_MIXED,
+    val selectedModelLabel: String = "SUPER MIXED MULTI MODEL",
     val selectedThinking: QaThinkingBudget = QaThinkingBudget.MEDIUM,
     val attachments: List<QaAttachment> = emptyList(),
     val isExtractingAttachments: Boolean = false,
@@ -134,7 +138,55 @@ class GameTestingViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun selectModel(model: QaModelChoice) {
-        _uiState.update { it.copy(selectedModel = model) }
+        val mappedId = when (model) {
+            QaModelChoice.CARBON_4 -> FrontierEngineId.CARBON_4
+            QaModelChoice.NEON_4 -> FrontierEngineId.NEON_4
+            QaModelChoice.SUPER_MIXED -> FrontierEngineId.SUPER_MIXED
+        }
+        _uiState.update {
+            it.copy(
+                selectedModel = model,
+                selectedModelId = mappedId,
+                selectedModelLabel = model.displayName
+            )
+        }
+    }
+
+    fun selectModelId(modelId: String) {
+        val normalized = FrontierEngineCatalog.normalizeEngineId(modelId)
+        val ownerModel = runCatching { container.ownerModelVaultStore.findModel(normalized) }.getOrNull()
+        val frontierDesc = FrontierEngineCatalog.findEngine(normalized)
+        val regModel = runCatching { container.modelRegistry.getModelById(modelId) }.getOrNull()
+        val resolvedLabel = ownerModel?.displayName
+            ?: frontierDesc?.displayName
+            ?: regModel?.modelName
+            ?: modelId
+        val mappedChoice = when (normalized) {
+            FrontierEngineId.CARBON_4 -> QaModelChoice.CARBON_4
+            FrontierEngineId.NEON_4 -> QaModelChoice.NEON_4
+            else -> QaModelChoice.SUPER_MIXED
+        }
+        _uiState.update {
+            it.copy(
+                selectedModel = mappedChoice,
+                selectedModelId = modelId.ifBlank { FrontierEngineId.SUPER_MIXED },
+                selectedModelLabel = resolvedLabel
+            )
+        }
+    }
+
+    private fun resolveWireModel(state: GameTestingUiState): Pair<String, String> {
+        val normalized = FrontierEngineCatalog.normalizeEngineId(state.selectedModelId)
+        val ownerModel = runCatching { container.ownerModelVaultStore.findModel(normalized) }.getOrNull()
+        val frontierDesc = FrontierEngineCatalog.findEngine(normalized)
+        val wireId = when {
+            frontierDesc != null -> frontierDesc.displayName
+            ownerModel != null -> ownerModel.displayName
+            state.selectedModelId.isNotBlank() && state.selectedModelId != FrontierEngineId.SUPER_MIXED -> state.selectedModelId
+            else -> state.selectedModel.wireId
+        }
+        val label = state.selectedModelLabel.ifBlank { wireId }
+        return wireId to label
     }
 
     fun selectThinking(budget: QaThinkingBudget) {
@@ -256,21 +308,23 @@ class GameTestingViewModel(application: Application) : AndroidViewModel(applicat
                     return@launch
                 }
 
+                val (wireModelId, displayModelLabel) = resolveWireModel(state)
                 _uiState.update {
                     it.copy(
                         extractedFrameCount = frames.size,
-                        auditStageMessage = "Running ${state.selectedModel.displayName} (${state.selectedThinking.label})..."
+                        auditStageMessage = "Running $displayModelLabel (${state.selectedThinking.label})..."
                     )
                 }
 
                 val result = repository.runQaAudit(
-                    model = state.selectedModel,
+                    modelWireId = wireModelId,
                     thinking = state.selectedThinking,
                     userPrompt = state.userInstruction,
                     frames = frames,
                     timelineJson = "",
                     telemetryJson = "",
-                    attachments = state.attachments
+                    attachments = state.attachments,
+                    fallbackDisplayName = displayModelLabel
                 ).getOrThrow()
 
                 _uiState.update {
@@ -312,15 +366,16 @@ class GameTestingViewModel(application: Application) : AndroidViewModel(applicat
                     timelineEvents = session.timelineEvents,
                     maxFrames = 14
                 )
+                val (wireModelId, displayModelLabel) = resolveWireModel(state)
                 _uiState.update {
                     it.copy(
                         extractedFrameCount = frames.size,
-                        auditStageMessage = "Auditing ${frames.size} frame(s) + telemetry via ${state.selectedModel.displayName}..."
+                        auditStageMessage = "Auditing ${frames.size} frame(s) + telemetry via $displayModelLabel..."
                     )
                 }
 
                 val result = repository.runQaAudit(
-                    model = state.selectedModel,
+                    modelWireId = wireModelId,
                     thinking = state.selectedThinking,
                     userPrompt = state.userInstruction.ifBlank {
                         "Inspect recorded device session, touch interactions, frame stalls, and HTTP/crash markers."
@@ -328,7 +383,8 @@ class GameTestingViewModel(application: Application) : AndroidViewModel(applicat
                     frames = frames,
                     timelineJson = session.timelineJson,
                     telemetryJson = session.telemetryJson,
-                    attachments = state.attachments
+                    attachments = state.attachments,
+                    fallbackDisplayName = displayModelLabel
                 ).getOrThrow()
 
                 _uiState.update {
@@ -412,11 +468,12 @@ class GameTestingViewModel(application: Application) : AndroidViewModel(applicat
             }
             try {
                 repository.saveGitHubRepoConfig(state.gitHubOwner, state.gitHubRepo, state.gitHubBaseBranch)
+                val (wireModelId, _) = resolveWireModel(state)
                 val started = repository.startAutoFix(
                     owner = state.gitHubOwner,
                     repo = state.gitHubRepo,
                     baseBranch = state.gitHubBaseBranch,
-                    model = state.selectedModel,
+                    modelWireId = wireModelId,
                     auditResult = audit
                 ).getOrThrow()
 

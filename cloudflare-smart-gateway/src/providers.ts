@@ -87,6 +87,11 @@ export interface ChatCompletionRequestBody {
   reasoning?: unknown;
   reasoning_format?: string;
   thinking_level?: string;
+  thinking_budget?: number;
+  thinkingLevel?: string;
+  thinkingBudget?: number;
+  thinkingConfig?: Record<string, unknown>;
+  thinking_config?: Record<string, unknown>;
   include_reasoning?: boolean;
   parallel?: boolean;
   providers?: string[];
@@ -326,6 +331,59 @@ function extractRequestedEffort(body: ChatCompletionRequestBody): {
   return { explicitlyOff: false, effort: null };
 }
 
+export type ExclusiveGeminiThinkingConfig =
+  | { thinkingLevel: "MINIMAL" | "LOW" | "MEDIUM" | "HIGH" }
+  | { thinkingBudget: number };
+
+/**
+ * Enforces strict mutual exclusion between Gemini 2.5 legacy `thinkingBudget`
+ * and Gemini 3.x / 4.x / Gemma `thinkingLevel` — NEVER emits both.
+ */
+export function sanitizeGeminiThinkingConfig(
+  modelId: string,
+  requestedLevel?: string | null,
+  requestedBudget?: number | null
+): ExclusiveGeminiThinkingConfig {
+  const lower = modelId.toLowerCase().replace(/^models\//, "");
+  const raw = (requestedLevel ?? "").trim().toLowerCase();
+
+  if (lower.startsWith("gemini-2.5")) {
+    if (typeof requestedBudget === "number" && Number.isFinite(requestedBudget)) {
+      return { thinkingBudget: Math.max(0, Math.min(Math.round(requestedBudget), 24576)) };
+    }
+    const mapped =
+      raw === "minimal" || raw === "none" || raw === "off"
+        ? lower.includes("pro")
+          ? 1024
+          : 0
+        : raw === "medium"
+          ? lower.includes("pro")
+            ? 16384
+            : 8192
+          : raw === "high" || raw === "xhigh" || raw === "max" || raw === "extreme"
+            ? 16384
+            : 1024;
+    return { thinkingBudget: mapped };
+  }
+
+  if (lower.includes("gemma")) {
+    const gemmaLevel = raw === "" || raw === "off" || raw === "minimal" || raw === "none" ? "MINIMAL" : "HIGH";
+    return { thinkingLevel: gemmaLevel };
+  }
+
+  let normalized: "MINIMAL" | "LOW" | "MEDIUM" | "HIGH";
+  if (raw === "minimal") {
+    normalized = lower.includes("pro") ? "LOW" : "MINIMAL";
+  } else if (raw === "medium") {
+    normalized = lower.includes("pro") ? "HIGH" : "MEDIUM";
+  } else if (raw === "high" || raw === "xhigh" || raw === "max" || raw === "extreme") {
+    normalized = "HIGH";
+  } else {
+    normalized = "LOW";
+  }
+  return { thinkingLevel: normalized };
+}
+
 /**
  * Builds the sanitized upstream JSON payload without decoding/resizing media.
  * Strictly strips gateway-only fields while preserving reasoning power accurately per provider.
@@ -369,6 +427,14 @@ export function buildUpstreamPayloadWithOptions(
   let reasoningApplied = "default";
   let hasReasoning = false;
 
+  // Strip raw thinking fields unconditionally so conflicting parameters never leak upstream.
+  delete payload.thinking_level;
+  delete payload.thinking_budget;
+  delete payload.thinkingLevel;
+  delete payload.thinkingBudget;
+  delete payload.thinkingConfig;
+  delete payload.thinking_config;
+
   if (explicitlyOff) {
     if (provider === "openrouter") {
       payload.reasoning = { exclude: true };
@@ -379,17 +445,35 @@ export function buildUpstreamPayloadWithOptions(
   }
 
   if (provider === "gemini") {
-    if (effort) {
-      let normalized = effort === "xhigh" || effort === "max" || effort === "extreme" ? "high" : effort;
-      if (lowerModel.includes("pro") && normalized === "medium") {
-        normalized = "high";
+    const requestedRaw =
+      effort ||
+      (typeof body.thinkingLevel === "string" ? body.thinkingLevel.trim().toLowerCase() : null);
+    if (requestedRaw || typeof body.thinking_budget === "number" || typeof body.thinkingBudget === "number") {
+      const budgetNum =
+        typeof body.thinking_budget === "number"
+          ? body.thinking_budget
+          : typeof body.thinkingBudget === "number"
+            ? body.thinkingBudget
+            : null;
+      const exclusive = sanitizeGeminiThinkingConfig(modelId, requestedRaw, budgetNum);
+      if ("thinkingBudget" in exclusive) {
+        const mappedEffort =
+          exclusive.thinkingBudget <= 0
+            ? "minimal"
+            : exclusive.thinkingBudget <= 2048
+              ? "low"
+              : exclusive.thinkingBudget <= 8192
+                ? "medium"
+                : "high";
+        payload.reasoning_effort = mappedEffort;
+        reasoningApplied = mappedEffort;
+        hasReasoning = exclusive.thinkingBudget > 0;
+      } else {
+        const levelLower = exclusive.thinkingLevel.toLowerCase();
+        payload.reasoning_effort = levelLower;
+        reasoningApplied = levelLower;
+        hasReasoning = levelLower !== "minimal";
       }
-      if (!["minimal", "low", "medium", "high"].includes(normalized)) {
-        normalized = "low";
-      }
-      payload.reasoning_effort = normalized;
-      reasoningApplied = normalized;
-      hasReasoning = normalized !== "minimal";
     }
   } else if (provider === "groq") {
     if (effort) {

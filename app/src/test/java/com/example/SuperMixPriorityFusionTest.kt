@@ -200,7 +200,9 @@ class SuperMixPriorityFusionTest {
             selectedModelId = IntelligentRouter.SUPER_MIXED_ENGINE_ID
         )
         assertEquals("MULTI_PROVIDER_MOA", superMixedPlan.ensembleMode)
-        assertTrue(superMixedPlan.collaborators.size >= 6)
+        assertTrue(superMixedPlan.collaborators.size in 3..4)
+        assertTrue(superMixedPlan.collaborators.map { it.hostingProvider }.toSet().containsAll(configured))
+        assertTrue(superMixedPlan.fallbackChain.isNotEmpty())
 
         // End-to-end resilience test: Groq returns 429, NVIDIA + OpenRouter succeed, final output still delivers
         server.dispatcher = object : Dispatcher() {
@@ -359,9 +361,10 @@ class SuperMixPriorityFusionTest {
         composeRule.onNodeWithTag("directory_model_openrouter_deepseek_r1_free").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("directory_model_openrouter_llama_3_3_70b_free").performScrollTo().assertIsDisplayed()
 
-        // Confirm FormulaFusionRegistry stays 100% synced with all 5 profiles
-        assertEquals(5, FormulaFusionRegistry.profiles.size)
+        // Confirm FormulaFusionRegistry stays 100% synced with all 6 profiles (including restored Fable 5.2)
+        assertEquals(6, FormulaFusionRegistry.profiles.size)
         assertEquals(FrontierEngineId.CARBON_4, FrontierEngineCatalog.topFrontierEngines.first().id)
+        assertFalse(FormulaFusionRegistry.getProfile(FrontierEngineId.FABLE_5_2).preferredSubModelIds.isEmpty())
         assertFalse(FormulaFusionRegistry.getProfile(FrontierEngineId.SUPER_MIXED).preferredSubModelIds.isEmpty())
     }
 }

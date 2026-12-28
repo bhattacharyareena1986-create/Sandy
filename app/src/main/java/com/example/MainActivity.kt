@@ -336,6 +336,9 @@ class MainActivity : ComponentActivity() {
             runCatching {
                 coil.Coil.imageLoader(applicationContext).memoryCache?.clear()
             }
+            runCatching {
+                AppContainer.getInitializedInstanceOrNull()?.releaseTransientMemory()
+            }
         }
     }
 }
@@ -387,7 +390,15 @@ fun SuperMixedAppRoot(
                 generationRegistry = appContainer.backgroundGenerationRegistry,
                 geminiTestRunner = appContainer.geminiTestRunner,
                 networkMonitor = appContainer.networkMonitor,
-                liveNetEngine = appContainer.liveNetEngine
+                liveNetEngine = appContainer.liveNetEngine,
+                ownerModelVaultStore = appContainer.ownerModelVaultStore,
+                activeModelHealthManager = appContainer.activeModelHealthManager,
+                modelCooldownRegistry = appContainer.modelCooldownRegistry,
+                carbonImageRepository = appContainer.carbonImageRepository,
+                carbonVideoRepository = appContainer.carbonVideoRepository,
+                applicationContext = context.applicationContext,
+                mediaJobDao = appContainer.database.mediaJobDao(),
+                videoHistoryDao = appContainer.database.videoHistoryDao()
             )
         }
     )
@@ -426,13 +437,15 @@ fun SuperMixedAppRoot(
                     appContainer.activateSmartGatewayAfterSignIn(forceLiveProbe = true)
                 },
                 activeModelHealthManager = appContainer.activeModelHealthManager,
-                modelCooldownRegistry = appContainer.modelCooldownRegistry
+                modelCooldownRegistry = appContainer.modelCooldownRegistry,
+                ownerModelVaultStore = appContainer.ownerModelVaultStore
             )
         }
     )
 
     val navController = rememberNavController()
     val uiScope = rememberCoroutineScope()
+    var pendingSettingsSectionKey by remember { mutableStateOf<String?>(null) }
     val liveFirebaseUser by appContainer.googleAuthManager.authStateFlow()
         .collectAsStateWithLifecycle(initialValue = appContainer.googleAuthManager.currentUser)
     val localSession by appContainer.preferencesRepository.localSessionFlow
@@ -516,6 +529,12 @@ fun SuperMixedAppRoot(
                 videoHistoryDao = appContainer.database.videoHistoryDao(),
                 hasByokVideoKey = appContainer.credentialStore.hasByokVideoConfig(),
                 onOpenSettings = {
+                    pendingSettingsSectionKey = null
+                    settingsViewModel.refreshAll()
+                    navController.navigate(ROUTE_SETTINGS)
+                },
+                onOpenOwnerVault = {
+                    pendingSettingsSectionKey = "section_owner"
                     settingsViewModel.refreshAll()
                     navController.navigate(ROUTE_SETTINGS)
                 },
@@ -534,6 +553,7 @@ fun SuperMixedAppRoot(
             SettingsScreen(
                 viewModel = settingsViewModel,
                 onNavigateBack = {
+                    pendingSettingsSectionKey = null
                     chatViewModel.refreshActiveProviderCount()
                     navController.popBackStack()
                 },
@@ -546,7 +566,9 @@ fun SuperMixedAppRoot(
                 isFirebaseReady = isFirebaseReady,
                 isAuthBusy = isAuthBusy,
                 onEditLocalName = handleEditLocalName,
-                onSignInWithGoogle = handleGoogleSignIn
+                onSignInWithGoogle = handleGoogleSignIn,
+                scrollToSectionKey = pendingSettingsSectionKey,
+                onConsumeScrollToSection = { pendingSettingsSectionKey = null }
             )
         }
     }

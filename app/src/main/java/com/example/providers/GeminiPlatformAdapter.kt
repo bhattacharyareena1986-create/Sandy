@@ -555,11 +555,17 @@ class GeminiPlatformAdapter(
 
         val genConfig = JSONObject().apply {
             val isGemini25 = modelId.startsWith("gemini-2.5", ignoreCase = true)
-            if (isGemini25) {
-                val budget = resolveGemini25ThinkingBudget(modelId, request.thinkingMode, request.powerStop)
-                put("thinkingConfig", JSONObject().put("thinkingBudget", budget))
-            } else if (sanitized.thinkingLevel != null) {
-                put("thinkingConfig", JSONObject().put("thinkingLevel", safeLevel))
+            val legacyBudget = if (isGemini25) {
+                resolveGemini25ThinkingBudget(modelId, request.thinkingMode, request.powerStop)
+            } else {
+                null
+            }
+            val exclusiveThinkingCfg = com.example.thinking.RequestParameterSanitizer.buildExclusiveGeminiThinkingConfig(
+                sanitized = sanitized,
+                overrideLegacyBudget = legacyBudget
+            )
+            if (exclusiveThinkingCfg.length() > 0) {
+                put("thinkingConfig", exclusiveThinkingCfg)
             }
             val maxTokens = when (request.powerStop) {
                 PowerStop.MAXIMUM_POWER -> 65_536

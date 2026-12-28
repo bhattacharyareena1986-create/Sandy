@@ -116,6 +116,9 @@ class AppContainer(context: Context) {
 
     val credentialStore: SecureCredentialStore by lazy { SecureCredentialStore(appContext) }
     val ownerAuthManager: OwnerAuthManager by lazy { OwnerAuthManager(credentialStore) }
+    val ownerModelVaultStore: com.example.fusion.OwnerModelVaultStore by lazy {
+        com.example.fusion.OwnerModelVaultStore(appContext)
+    }
     val costGovernanceManager: CostGovernanceManager by lazy {
         CostGovernanceManager(
             prefs = runCatching {
@@ -171,37 +174,51 @@ class AppContainer(context: Context) {
         )
     }
 
+    val sharedOkHttpClient: okhttp3.OkHttpClient by lazy {
+        okhttp3.OkHttpClient.Builder()
+            .retryOnConnectionFailure(false)
+            .build()
+    }
+
     private val adapters: Map<HostingProvider, AIProviderAdapter> by lazy {
         mapOf(
             HostingProvider.FIREBASE_AI_LOGIC to FirebaseGeminiAdapter(appContext),
             HostingProvider.OPENROUTER_FREE to OpenAiCompatibleAdapter(
                 hostingProvider = HostingProvider.OPENROUTER_FREE,
-                apiKeyProvider = { credentialStore.getApiKey(HostingProvider.OPENROUTER_FREE) }
+                apiKeyProvider = { credentialStore.getApiKey(HostingProvider.OPENROUTER_FREE) },
+                baseClient = sharedOkHttpClient
             ),
             HostingProvider.NVIDIA_NIM to OpenAiCompatibleAdapter(
                 hostingProvider = HostingProvider.NVIDIA_NIM,
-                apiKeyProvider = { credentialStore.getApiKey(HostingProvider.NVIDIA_NIM) }
+                apiKeyProvider = { credentialStore.getApiKey(HostingProvider.NVIDIA_NIM) },
+                baseClient = sharedOkHttpClient
             ),
             HostingProvider.GROQ to OpenAiCompatibleAdapter(
                 hostingProvider = HostingProvider.GROQ,
-                apiKeyProvider = { credentialStore.getApiKey(HostingProvider.GROQ) }
+                apiKeyProvider = { credentialStore.getApiKey(HostingProvider.GROQ) },
+                baseClient = sharedOkHttpClient
             ),
             HostingProvider.MISTRAL_DIRECT to OpenAiCompatibleAdapter(
                 hostingProvider = HostingProvider.MISTRAL_DIRECT,
-                apiKeyProvider = { credentialStore.getApiKey(HostingProvider.MISTRAL_DIRECT) }
+                apiKeyProvider = { credentialStore.getApiKey(HostingProvider.MISTRAL_DIRECT) },
+                baseClient = sharedOkHttpClient
             ),
             HostingProvider.CEREBRAS to OpenAiCompatibleAdapter(
                 hostingProvider = HostingProvider.CEREBRAS,
-                apiKeyProvider = { credentialStore.getApiKey(HostingProvider.CEREBRAS) }
+                apiKeyProvider = { credentialStore.getApiKey(HostingProvider.CEREBRAS) },
+                baseClient = sharedOkHttpClient
             ),
             HostingProvider.OPENAI_DIRECT to OpenAiResponsesAdapter(
-                apiKeyProvider = { credentialStore.getApiKey(HostingProvider.OPENAI_DIRECT) }
+                apiKeyProvider = { credentialStore.getApiKey(HostingProvider.OPENAI_DIRECT) },
+                baseClient = sharedOkHttpClient
             ),
             HostingProvider.ANTHROPIC_DIRECT to AnthropicClaudeAdapter(
-                apiKeyProvider = { credentialStore.getApiKey(HostingProvider.ANTHROPIC_DIRECT) }
+                apiKeyProvider = { credentialStore.getApiKey(HostingProvider.ANTHROPIC_DIRECT) },
+                baseClient = sharedOkHttpClient
             ),
             HostingProvider.GEMINI_PLATFORM_DIRECT to GeminiPlatformAdapter(
-                apiKeyProvider = { credentialStore.getPaidGeminiKey() }
+                apiKeyProvider = { credentialStore.getPaidGeminiKey() },
+                baseClient = sharedOkHttpClient
             )
         )
     }
@@ -272,6 +289,12 @@ class AppContainer(context: Context) {
                 com.example.repositories.AppPreferences.effectiveGatewayBaseUrl(latestPreferences)
             },
             clientTokenProvider = { credentialStore.getGatewayClientToken() },
+            client = sharedOkHttpClient.newBuilder()
+                .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+                .readTimeout(180, java.util.concurrent.TimeUnit.SECONDS)
+                .writeTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
+                .callTimeout(210, java.util.concurrent.TimeUnit.SECONDS)
+                .build(),
             authCredentialProvider = { forceRefresh ->
                 val master = credentialStore.getGatewayClientToken()?.trim().orEmpty()
                 if (master.isNotEmpty()) {
@@ -358,7 +381,8 @@ class AppContainer(context: Context) {
     val router: IntelligentRouter by lazy {
         IntelligentRouter(
             modelRegistry = modelRegistry,
-            modelCooldownRegistry = modelCooldownRegistry
+            modelCooldownRegistry = modelCooldownRegistry,
+            ownerModelLookup = { modelId -> ownerModelVaultStore.findModel(modelId) }
         )
     }
     val coordinator: EnsembleCoordinator by lazy {
@@ -395,7 +419,8 @@ class AppContainer(context: Context) {
             apiKeyVaultRouter = apiKeyVaultRouter,
             costGovernanceManager = costGovernanceManager,
             contextEngine = contextEngine,
-            userMemoryRepository = userMemoryRepository
+            userMemoryRepository = userMemoryRepository,
+            ownerModelVaultStore = ownerModelVaultStore
         )
     }
 
@@ -574,9 +599,15 @@ class AppContainer(context: Context) {
         }
     }
 
+    fun releaseTransientMemory() {
+        runCatching { coordinator.releaseTransientBuffers() }
+    }
+
     companion object {
         @Volatile
         private var instance: AppContainer? = null
+
+        fun getInitializedInstanceOrNull(): AppContainer? = instance
 
         fun getInstance(context: Context): AppContainer {
             return instance ?: synchronized(this) {

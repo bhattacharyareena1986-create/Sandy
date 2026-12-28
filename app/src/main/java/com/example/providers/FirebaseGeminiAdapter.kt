@@ -235,6 +235,7 @@ class FirebaseGeminiAdapter(
         // models are maintained via official Firebase AI Logic documentation & registry checks.
         return Result.success(
             listOf(
+                RemoteModelDescriptor("gemini-3.8-flash", 0.0, 0.0, 1_048_576),
                 RemoteModelDescriptor("gemini-2.5-pro", 0.0, 0.0, 1_048_576),
                 RemoteModelDescriptor("gemini-2.5-flash", 0.0, 0.0, 1_048_576),
                 RemoteModelDescriptor("gemini-2.5-flash-lite", 0.0, 0.0, 1_048_576),

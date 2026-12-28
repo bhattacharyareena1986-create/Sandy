@@ -452,7 +452,9 @@ data class SuperMixExecutionState(
     val currentStage: SuperMixStage = SuperMixStage.INITIALIZING,
     val progressPercent: Int = 0,
     val elapsedMillis: Long = 0L,
-    val remainingStepsSummary: String = ""
+    val remainingStepsSummary: String = "",
+    val topologyLabel: String = "",
+    val activePoolSummary: String = ""
 ) {
     val engineName: String get() = activeEngineName
     val remainingWork: String get() = remainingStepsSummary

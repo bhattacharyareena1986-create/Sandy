@@ -61,6 +61,9 @@ fun MessageBubble(
     showRoutingBadge: Boolean,
     onRegenerate: () -> Unit,
     onOpenPreview: (() -> Unit)? = null,
+    onAnimateToVideo: ((imagePath: String, prompt: String, aspectRatio: String) -> Unit)? = null,
+    onOpenImageStudio: ((prompt: String) -> Unit)? = null,
+    onOpenVideoStudio: ((prompt: String, imagePath: String?) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val tokens = SuperMixedDesign.tokens
@@ -84,7 +87,8 @@ fun MessageBubble(
         }
     }
     val hasPreviewArtifact = remember(message.previewHtml, message.artifactsJson) {
-        !message.previewHtml.isNullOrBlank() || !message.artifactsJson.isNullOrBlank()
+        !message.previewHtml.isNullOrBlank() ||
+            com.example.workspace.ProjectVersionManager.decodeFilesJson(message.artifactsJson).isNotEmpty()
     }
 
     Column(
@@ -298,6 +302,15 @@ fun MessageBubble(
                     message.content
                 }
                 MarkdownMessageContent(markdown = displayMarkdown)
+
+                if (!message.artifactsJson.isNullOrBlank()) {
+                    InlineMediaAttachmentList(
+                        artifactsJson = message.artifactsJson,
+                        onAnimateToVideo = onAnimateToVideo,
+                        onOpenImageStudio = onOpenImageStudio,
+                        onOpenVideoStudio = onOpenVideoStudio
+                    )
+                }
 
                 if (showRoutingBadge && !message.routingSummary.isNullOrBlank()) {
                     Surface(

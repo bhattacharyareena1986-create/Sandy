@@ -547,11 +547,32 @@ class MasterAllInOneFourTaskTest {
         )
         assertTrue(com.example.orchestration.FreeTierGuard.validate(openRouterNoFree, true) is com.example.orchestration.GuardDecision.Rejected)
 
+        val previewPrompt = "Analyze distributed consensus algorithms and compare leader-election edge cases step by step"
+        val previewRouter = IntelligentRouter(registry)
+        val previewPlan = previewRouter.buildRoutingPlan(
+            classification = com.example.orchestration.TaskClassifier.classify(previewPrompt, hasImageAttachment = false),
+            configuredProviders = setOf(
+                HostingProvider.FIREBASE_AI_LOGIC,
+                HostingProvider.GROQ,
+                HostingProvider.OPENROUTER_FREE,
+                HostingProvider.NVIDIA_NIM
+            ),
+            healthMap = emptyMap(),
+            collaborationEnabled = true,
+            thinkingMode = com.example.data.models.ThinkingMode.CRITICAL,
+            powerStop = com.example.data.models.PowerStop.DEFAULT,
+            selectedModelId = IntelligentRouter.SUPER_MIXED_ENGINE_ID,
+            rawPrompt = previewPrompt
+        )
         val groqModels = registry.getModelsByProvider(HostingProvider.GROQ)
-        val fail402Id = groqModels.getOrNull(0)?.internalId ?: ""
-        val fail404Id = groqModels.getOrNull(1)?.internalId ?: ""
+        val fail402Id = previewPlan.collaborators.firstOrNull { it.hostingProvider == HostingProvider.GROQ }?.internalId
+            ?: groqModels.getOrNull(0)?.internalId ?: ""
+        val fail404Id = previewPlan.fallbackChain.firstOrNull {
+            it.hostingProvider == HostingProvider.GROQ && it.internalId != fail402Id
+        }?.internalId ?: groqModels.firstOrNull { it.internalId != fail402Id }?.internalId ?: ""
         val openRouterFreeModels = registry.getModelsByProvider(HostingProvider.OPENROUTER_FREE)
-        val fail429Id = openRouterFreeModels.firstOrNull()?.internalId ?: ""
+        val fail429Id = previewPlan.collaborators.firstOrNull { it.hostingProvider == HostingProvider.OPENROUTER_FREE }?.internalId
+            ?: openRouterFreeModels.firstOrNull()?.internalId ?: ""
 
         fun makeAdapter(provider: HostingProvider): AIProviderAdapter = object : AIProviderAdapter {
             override val hostingProvider = provider
@@ -595,7 +616,7 @@ class MasterAllInOneFourTaskTest {
         }
         val events = try {
             engine.processPrompt(
-                prompt = "Build a retro arcade widget",
+                prompt = "Analyze distributed consensus algorithms and compare leader-election edge cases step by step",
                 history = emptyList(),
                 collaborationEnabled = true,
                 thinkingMode = com.example.data.models.ThinkingMode.CRITICAL,

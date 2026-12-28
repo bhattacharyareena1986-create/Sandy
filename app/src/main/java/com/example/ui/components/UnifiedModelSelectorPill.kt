@@ -62,6 +62,7 @@ import com.example.fusion.EngineRuntimeStatus
 import com.example.fusion.FrontierEngineCatalog
 import com.example.fusion.FrontierEngineId
 import com.example.fusion.ModelAccessVerificationMatrix
+import com.example.fusion.OwnerModelDefinition
 import com.example.fusion.UnifiedEngineRegistryEntry
 import com.example.models.RankedModelItem
 import com.example.orchestration.IntelligentRouter
@@ -100,6 +101,8 @@ fun TopIntelligenceControlBar(
     onOpenEngineBlueprints: (() -> Unit)? = null,
     onOpenSettings: (() -> Unit)? = null,
     providerKeyStatusLookup: ((com.example.models.HostingProvider) -> String)? = null,
+    ownerModels: List<OwnerModelDefinition> = emptyList(),
+    onOpenOwnerVault: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val tokens = SuperMixedDesign.tokens
@@ -130,7 +133,9 @@ fun TopIntelligenceControlBar(
             frontierAccessMatrices = frontierAccessMatrices,
             onSelectModel = onSelectModel,
             onOpenSettings = onOpenSettings,
-            providerKeyStatusLookup = providerKeyStatusLookup
+            providerKeyStatusLookup = providerKeyStatusLookup,
+            ownerModels = ownerModels,
+            onOpenOwnerVault = onOpenOwnerVault
         )
 
         if (onOpenEngineBlueprints != null) {
@@ -308,13 +313,15 @@ fun ModelSelectorDropdownPill(
     isOmniAutoSelected: Boolean = false,
     unifiedEngines: List<UnifiedEngineRegistryEntry> = emptyList(),
     onSelectTriCoreEngine: ((CarbonEngineType) -> Unit)? = null,
+    showTriCoreEngines: Boolean = false,
     onOpenSettings: (() -> Unit)? = null,
     providerKeyStatusLookup: ((com.example.models.HostingProvider) -> String)? = null,
+    ownerModels: List<OwnerModelDefinition> = emptyList(),
+    onOpenOwnerVault: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val tokens = SuperMixedDesign.tokens
     var expanded by remember { mutableStateOf(false) }
-    var showUnconfiguredProviders by remember { mutableStateOf(false) }
     val menuScrollState = rememberScrollState()
     LaunchedEffect(expanded) {
         if (expanded) {
@@ -324,8 +331,10 @@ fun ModelSelectorDropdownPill(
 
     val commercialDescriptors = remember { CarbonFusionResearchRegistry.buildCommercialFrontierDescriptors() }
     val selectedCommercial = commercialDescriptors.find { it.internalId == selectedModelId }
+    val selectedCustomOwner = ownerModels.find { !it.isBuiltIn && it.id == selectedModelId }
     val selectedLabel = when {
         isOmniAutoSelected && onSelectTriCoreEngine != null -> CarbonEngineType.OMNI_AUTO.displayName
+        selectedCustomOwner != null -> selectedCustomOwner.displayName
         FrontierEngineCatalog.isCompoundEngineId(selectedModelId) -> FrontierEngineCatalog.displayLabelFor(selectedModelId)
         selectedCommercial != null -> selectedCommercial.modelName
         else -> topRankedModels.find { it.model.internalId == selectedModelId }?.model?.modelName ?: selectedModelId
@@ -420,7 +429,7 @@ fun ModelSelectorDropdownPill(
                 }
             )
 
-            if (onSelectTriCoreEngine != null) {
+            if (showTriCoreEngines && onSelectTriCoreEngine != null) {
                 DropdownMenuItem(
                     enabled = false,
                     onClick = {},
@@ -503,45 +512,165 @@ fun ModelSelectorDropdownPill(
                 HorizontalDivider(color = tokens.colors.divider)
             }
 
+            // SECTION 1 (FIRST): DIRECT BEST FREE API MODELS ($0.00) — Strictly 4 Top Flagships
             DropdownMenuItem(
                 enabled = false,
                 onClick = {},
                 text = {
                     Text(
-                        text = "SUPER FORMULA & FUSION MODELS",
+                        text = "DIRECT BEST FREE API MODELS ($0.00)",
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.Bold,
-                        color = tokens.colors.secondaryAccent
+                        color = tokens.colors.primaryAccent
                     )
+                },
+                modifier = Modifier.testTag("direct_free_section_header")
+            )
+
+            val configuredDirectProviders = remember(topRankedModels) {
+                topRankedModels.filter { it.isSelectable }.map { it.model.hostingProvider }.toSet()
+            }
+            val top4DirectModels = remember(configuredDirectProviders) {
+                com.example.orchestration.ModelRegistry().getTop4DirectFreeModels(configuredDirectProviders)
+            }
+
+            top4DirectModels.forEachIndexed { index, directModel ->
+                val rankedMatch = topRankedModels.find { it.model.internalId == directModel.internalId }
+                val isDirectSelectable = rankedMatch?.isSelectable ?: (
+                    directModel.hostingProvider == com.example.models.HostingProvider.FIREBASE_AI_LOGIC &&
+                        activeFreeProviderCount > 0
+                    )
+                val isSelected = selectedModelId == directModel.internalId
+                val shortBadge = when (directModel.hostingProvider) {
+                    com.example.models.HostingProvider.FIREBASE_AI_LOGIC -> "GEMINI"
+                    com.example.models.HostingProvider.GROQ -> "GROQ"
+                    com.example.models.HostingProvider.OPENROUTER_FREE -> "OPENROUTER"
+                    com.example.models.HostingProvider.CEREBRAS -> "CEREBRAS"
+                    com.example.models.HostingProvider.NVIDIA_NIM -> "NVIDIA"
+                    com.example.models.HostingProvider.MISTRAL_DIRECT -> "MISTRAL"
+                    else -> directModel.hostingProvider.id.uppercase()
                 }
+                val ctxLabel = if (directModel.contextWindow >= 1_000_000) "1M ctx" else "${directModel.contextWindow / 1000}K ctx"
+                val keyStatus = if (isDirectSelectable) {
+                    "$0.00 Free"
+                } else {
+                    providerKeyStatusLookup?.invoke(directModel.hostingProvider)?.let { "$it • Tap Settings" }
+                        ?: "Tap Settings to configure key"
+                }
+                DropdownMenuItem(
+                    enabled = true,
+                    onClick = {
+                        expanded = false
+                        if (isDirectSelectable || onOpenSettings == null) {
+                            onSelectModel(directModel.internalId)
+                        } else {
+                            onOpenSettings.invoke()
+                        }
+                    },
+                    trailingIcon = {
+                        if (isSelected) {
+                            Icon(Icons.Outlined.Check, contentDescription = "Selected", tint = tokens.colors.success)
+                        }
+                    },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "#${index + 1} ${directModel.modelName}",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                Surface(
+                                    color = tokens.colors.surfaceBackground,
+                                    shape = RoundedCornerShape(tokens.radii.pill),
+                                    modifier = Modifier.border(
+                                        1.dp,
+                                        (if (isDirectSelectable) tokens.colors.primaryAccent else tokens.colors.warning).copy(alpha = 0.4f),
+                                        RoundedCornerShape(tokens.radii.pill)
+                                    )
+                                ) {
+                                    Text(
+                                        text = shortBadge,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (isDirectSelectable) tokens.colors.primaryAccent else tokens.colors.warning,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                    )
+                                }
+                            }
+                            Text(
+                                text = "${directModel.originCompany.displayName} • ${directModel.officialModelId} • $ctxLabel • $keyStatus",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isDirectSelectable) tokens.colors.secondaryText else tokens.colors.warning
+                            )
+                        }
+                    },
+                    modifier = Modifier.testTag("model_option_${directModel.internalId}")
+                )
+            }
+
+            HorizontalDivider(color = tokens.colors.divider)
+
+            // SECTION 2 (LAST): MADE BY THE OWNER • CREATOR — Strictly 6 Elite Owner Models
+            DropdownMenuItem(
+                enabled = false,
+                onClick = {},
+                text = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.AutoAwesome,
+                            contentDescription = "Made by the Owner",
+                            tint = tokens.colors.primaryAccent,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "MADE BY THE OWNER • CREATOR",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = tokens.colors.primaryAccent,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        Surface(
+                            color = tokens.colors.surfaceBackground,
+                            shape = RoundedCornerShape(tokens.radii.pill),
+                            modifier = Modifier.border(
+                                1.dp,
+                                tokens.colors.primaryAccent.copy(alpha = 0.45f),
+                                RoundedCornerShape(tokens.radii.pill)
+                            )
+                        ) {
+                            Text(
+                                text = "OWNER BUILT",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = tokens.colors.primaryAccent,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                            )
+                        }
+                    }
+                },
+                modifier = Modifier.testTag("owner_section_header")
             )
 
             val normalizedSelected = FrontierEngineCatalog.normalizeEngineId(selectedModelId)
-            val authorizedStatuses = setOf(
-                EngineOperationalStatus.READY,
-                EngineOperationalStatus.LIMITED,
-                EngineOperationalStatus.PARTIALLY_AVAILABLE
-            )
-            val visibleCompoundEngines = FrontierEngineCatalog.allTopFormulaAndFusionEngines.filter { engineDesc ->
-                if (engineDesc.id == FrontierEngineId.SUPER_MIXED) {
-                    true
-                } else {
-                    val hasLiveFlag = when (engineDesc.id) {
-                        FrontierEngineId.CARBON_4 -> engineRuntimeStatus.engines.carbon4LiveApi
-                        FrontierEngineId.NEON_4 -> engineRuntimeStatus.engines.neon4LiveApi
-                        FrontierEngineId.ASTRA_6_3 -> engineRuntimeStatus.engines.astra63LiveApi
-                        FrontierEngineId.OPUS_5_5 -> engineRuntimeStatus.engines.opus55LiveApi
-                        else -> false
-                    }
-                    val matrixAuthorized = frontierAccessMatrices.find { it.modelId == engineDesc.canonicalModelId }
-                        ?.operationalStatus in authorizedStatuses
-                    hasLiveFlag || matrixAuthorized
-                }
-            }
+            val visibleCompoundEngines = FrontierEngineCatalog.allTopFormulaAndFusionEngines
             visibleCompoundEngines.forEach { engineDesc ->
                 val isSelected = FrontierEngineCatalog.isCompoundEngineId(selectedModelId) &&
                     normalizedSelected == engineDesc.id
                 val tierLabel = FrontierEngineCatalog.liveTierLabelForEngine(engineDesc.id, engineRuntimeStatus)
+                val tierBadgeText = when (tierLabel) {
+                    com.example.fusion.EngineTierMode.PAID_FRONTIER.label -> "LIVE PAID API"
+                    com.example.fusion.EngineTierMode.HYBRID.label -> "HYBRID"
+                    else -> "FREE POOL ACTIVE"
+                }
                 val isSuperMixedEntry = engineDesc.id == FrontierEngineId.SUPER_MIXED
                 val optionTag = if (isSuperMixedEntry) {
                     "model_option_super_mixed"
@@ -553,18 +682,17 @@ fun ModelSelectorDropdownPill(
                 } else {
                     "#${engineDesc.rank} ${engineDesc.displayName}"
                 }
-                val badgeText = engineDesc.scoreBadge
-                val badgeColor = if (isSuperMixedEntry) {
-                    operationalStatusColor(carbonFusionStatus)
-                } else {
-                    tokens.colors.primaryAccent
+                val badgeColor = when (tierBadgeText) {
+                    "LIVE PAID API" -> tokens.colors.primaryAccent
+                    "HYBRID" -> tokens.colors.secondaryAccent
+                    else -> if (isUnifiedEngineAvailable) tokens.colors.success else tokens.colors.warning
                 }
                 val subtitleText = when {
-                    isUnifiedEngineAvailable -> "${engineDesc.subLabel} • $tierLabel"
+                    isUnifiedEngineAvailable -> "${engineDesc.scoreBadge} • ${engineDesc.subLabel}"
                     else -> "Unavailable (cooling down — auto-recovers on reset)"
                 }
                 DropdownMenuItem(
-                    enabled = isSuperMixedEntry || isUnifiedEngineAvailable,
+                    enabled = true,
                     onClick = {
                         onSelectModel(engineDesc.id)
                         expanded = false
@@ -573,7 +701,7 @@ fun ModelSelectorDropdownPill(
                         Icon(
                             imageVector = Icons.Filled.AutoAwesome,
                             contentDescription = null,
-                            tint = if (isSuperMixedEntry || isUnifiedEngineAvailable) tokens.colors.primaryAccent else tokens.colors.disabled
+                            tint = tokens.colors.primaryAccent
                         )
                     },
                     trailingIcon = {
@@ -595,6 +723,25 @@ fun ModelSelectorDropdownPill(
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier.weight(1f, fill = false)
                                 )
+                                if (isSuperMixedEntry) {
+                                    Surface(
+                                        color = tokens.colors.surfaceBackground,
+                                        shape = RoundedCornerShape(tokens.radii.pill),
+                                        modifier = Modifier.border(
+                                            1.dp,
+                                            tokens.colors.primaryAccent.copy(alpha = 0.45f),
+                                            RoundedCornerShape(tokens.radii.pill)
+                                        )
+                                    ) {
+                                        Text(
+                                            text = "SUPER FUSION",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = tokens.colors.primaryAccent,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                        )
+                                    }
+                                }
                                 Surface(
                                     color = tokens.colors.surfaceBackground,
                                     shape = RoundedCornerShape(tokens.radii.pill),
@@ -609,7 +756,7 @@ fun ModelSelectorDropdownPill(
                                         }
                                 ) {
                                     Text(
-                                        text = badgeText,
+                                        text = tierBadgeText,
                                         style = MaterialTheme.typography.labelSmall,
                                         color = badgeColor,
                                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
@@ -638,173 +785,90 @@ fun ModelSelectorDropdownPill(
                 )
             }
 
-            HorizontalDivider(color = tokens.colors.divider)
-
-            DropdownMenuItem(
-                enabled = false,
-                onClick = {},
-                text = {
-                    Text(
-                        text = "DIRECT BEST FREE API MODELS ($0.00)",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontWeight = FontWeight.Bold,
-                        color = tokens.colors.primaryAccent
-                    )
-                }
-            )
-
-            val providerOrder = listOf(
-                com.example.models.HostingProvider.FIREBASE_AI_LOGIC,
-                com.example.models.HostingProvider.NVIDIA_NIM,
-                com.example.models.HostingProvider.OPENROUTER_FREE,
-                com.example.models.HostingProvider.GROQ,
-                com.example.models.HostingProvider.MISTRAL_DIRECT,
-                com.example.models.HostingProvider.CEREBRAS
-            )
-            var runningRank = 7
-            val unconfiguredProviders = mutableListOf<com.example.models.HostingProvider>()
-
-            providerOrder.forEach { provider ->
-                // Keep ONLY active, live-selectable models in the main list (zero greyed-out retired clutter).
-                val groupModels = topRankedModels.filter {
-                    it.model.hostingProvider == provider && it.isSelectable
-                }
-                if (groupModels.isEmpty()) {
-                    unconfiguredProviders.add(provider)
-                } else {
-                    val (groupTitle, shortBadge) = when (provider) {
-                        com.example.models.HostingProvider.FIREBASE_AI_LOGIC -> "Gemini" to "GEMINI"
-                        com.example.models.HostingProvider.NVIDIA_NIM -> "NVIDIA Build" to "NVIDIA"
-                        com.example.models.HostingProvider.OPENROUTER_FREE -> "OpenRouter Free" to "OPENROUTER"
-                        com.example.models.HostingProvider.GROQ -> "Groq Ultra-Fast" to "GROQ"
-                        com.example.models.HostingProvider.MISTRAL_DIRECT -> "Mistral AI" to "MISTRAL"
-                        com.example.models.HostingProvider.CEREBRAS -> "Cerebras" to "CEREBRAS"
-                        else -> provider.displayName to provider.id.uppercase()
-                    }
-                    DropdownMenuItem(
-                        enabled = false,
-                        onClick = {},
-                        text = {
-                            Text(
-                                text = "$groupTitle • $shortBadge (${groupModels.size} live)",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = tokens.colors.secondaryAccent
-                            )
+            val customVaultModels = ownerModels.filterNot { it.isBuiltIn }
+            customVaultModels.forEach { customModel ->
+                val isSelected = selectedModelId == customModel.id
+                DropdownMenuItem(
+                    enabled = isUnifiedEngineAvailable,
+                    onClick = {
+                        onSelectModel(customModel.id)
+                        expanded = false
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Filled.AutoAwesome,
+                            contentDescription = null,
+                            tint = tokens.colors.primaryAccent
+                        )
+                    },
+                    trailingIcon = {
+                        if (isSelected) {
+                            Icon(Icons.Outlined.Check, contentDescription = "Selected", tint = tokens.colors.success)
                         }
-                    )
-                    groupModels.forEach { item ->
-                        val isSelected = selectedModelId == item.model.internalId
-                        val displayRank = runningRank++
-                        val ctxLabel = if (item.model.contextWindow >= 1_000_000) "1M ctx" else "${item.model.contextWindow / 1000}K ctx"
-                        DropdownMenuItem(
-                            enabled = true,
-                            onClick = {
-                                onSelectModel(item.model.internalId)
-                                expanded = false
-                            },
-                            trailingIcon = {
-                                if (isSelected) {
-                                    Icon(Icons.Outlined.Check, contentDescription = "Selected", tint = tokens.colors.success)
-                                }
-                            },
-                            text = {
-                                Column(
-                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                    },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = customModel.displayName,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                Surface(
+                                    color = tokens.colors.surfaceBackground,
+                                    shape = RoundedCornerShape(tokens.radii.pill),
+                                    modifier = Modifier.border(
+                                        1.dp,
+                                        tokens.colors.success.copy(alpha = 0.45f),
+                                        RoundedCornerShape(tokens.radii.pill)
+                                    )
                                 ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        Text(
-                                            text = "#$displayRank ${item.model.modelName}",
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            fontWeight = FontWeight.SemiBold,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.weight(1f, fill = false)
-                                        )
-                                        Surface(
-                                            color = tokens.colors.surfaceBackground,
-                                            shape = RoundedCornerShape(tokens.radii.pill),
-                                            modifier = Modifier.border(
-                                                1.dp,
-                                                tokens.colors.primaryAccent.copy(alpha = 0.35f),
-                                                RoundedCornerShape(tokens.radii.pill)
-                                            )
-                                        ) {
-                                            Text(
-                                                text = shortBadge,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = tokens.colors.primaryAccent,
-                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
-                                            )
-                                        }
-                                    }
                                     Text(
-                                        text = "${item.model.originCompany.displayName} • ${item.model.officialModelId} • $ctxLabel • $0.00 Free",
+                                        text = "FREE POOL ACTIVE",
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = tokens.colors.secondaryText
+                                        color = tokens.colors.success,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
                                     )
                                 }
-                            },
-                            modifier = Modifier.testTag("model_option_${item.model.internalId}")
-                        )
-                    }
-                }
+                            }
+                            Text(
+                                text = "${customModel.scoreBadge} • ${customModel.systemDirective.take(72)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = tokens.colors.secondaryText,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    },
+                    modifier = Modifier.testTag("model_option_${customModel.id.replace('-', '_')}")
+                )
             }
 
-            if (unconfiguredProviders.isNotEmpty()) {
-                HorizontalDivider(color = tokens.colors.divider)
+            if (onOpenOwnerVault != null || onOpenSettings != null) {
                 DropdownMenuItem(
-                    onClick = { showUnconfiguredProviders = !showUnconfiguredProviders },
-                    trailingIcon = {
-                        Icon(
-                            imageVector = Icons.Outlined.KeyboardArrowDown,
-                            contentDescription = "Toggle unconfigured providers",
-                            tint = tokens.colors.secondaryText,
-                            modifier = Modifier.size(18.dp)
-                        )
+                    onClick = {
+                        expanded = false
+                        (onOpenOwnerVault ?: onOpenSettings)?.invoke()
                     },
                     text = {
                         Text(
-                            text = "Add More Free Providers (Configure Key) (${unconfiguredProviders.size})",
+                            text = "Owner Models & Backup Vault (.json) • Manage / Restore",
                             style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = tokens.colors.secondaryText
+                            fontWeight = FontWeight.SemiBold,
+                            color = tokens.colors.primaryAccent
                         )
                     },
-                    modifier = Modifier.testTag("add_more_free_providers_toggle")
+                    modifier = Modifier.testTag("owner_vault_dropdown_footer")
                 )
-                if (showUnconfiguredProviders) {
-                    unconfiguredProviders.forEach { provider ->
-                        val statusLine = providerKeyStatusLookup?.invoke(provider)
-                            ?: "Gateway Secret: Missing | Local Key: Not Set"
-                        DropdownMenuItem(
-                            onClick = {
-                                expanded = false
-                                onOpenSettings?.invoke()
-                            },
-                            text = {
-                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Text(
-                                        text = provider.displayName,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = tokens.colors.primaryText
-                                    )
-                                    Text(
-                                        text = "$statusLine • Tap to configure",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = tokens.colors.secondaryText
-                                    )
-                                }
-                            },
-                            modifier = Modifier.testTag("configure_provider_${provider.id}")
-                        )
-                    }
-                }
             }
+
+            // Secondary models stay in ModelRegistry as the Silent Background Failover Pool.
 
             val authorizedCommercial = commercialDescriptors.filter { desc ->
                 val accessMatrix = frontierAccessMatrices.find { it.modelId == desc.officialModelId }

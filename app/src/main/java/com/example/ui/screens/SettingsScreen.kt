@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -71,6 +72,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -159,6 +161,8 @@ fun SettingsScreen(
     isAuthBusy: Boolean = false,
     onEditLocalName: ((String) -> Unit)? = null,
     onSignInWithGoogle: () -> Unit = {},
+    scrollToSectionKey: String? = null,
+    onConsumeScrollToSection: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val tokens = SuperMixedDesign.tokens
@@ -294,7 +298,16 @@ fun SettingsScreen(
                 }
             }
 
+            val listState = rememberLazyListState()
+            LaunchedEffect(scrollToSectionKey) {
+                if (scrollToSectionKey == "section_owner") {
+                    listState.animateScrollToItem(3)
+                    onConsumeScrollToSection()
+                }
+            }
+
             LazyColumn(
+                state = listState,
                 modifier = Modifier
                     .weight(1f)
                     .widthIn(max = 820.dp)
@@ -351,7 +364,7 @@ fun SettingsScreen(
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Text(
-                                    text = "Provider key editing is protected by Owner Settings. Unlock inside Advanced & Diagnostics below to edit keys.",
+                                    text = "Provider key editing is protected by Owner Settings. Unlock in Owner Settings & Vault below to edit keys.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.error,
                                     modifier = Modifier.padding(10.dp)
@@ -709,6 +722,26 @@ fun SettingsScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
+                }
+
+                // SECTION 3B: OWNER SETTINGS & MODEL VAULT (Always accessible for Backup/Restore & Custom Owner Models)
+                item(key = "section_owner") {
+                    OwnerSettingsCard(
+                        isPasscodeConfigured = uiState.isOwnerPasscodeConfigured,
+                        isUnlocked = uiState.isOwnerUnlocked,
+                        statusMessage = uiState.ownerStatusMessage,
+                        onSetupPasscode = viewModel::setupOwnerPasscode,
+                        onUnlock = viewModel::unlockOwnerSettings,
+                        onLock = viewModel::lockOwnerSettings,
+                        onChangePasscode = viewModel::changeOwnerPasscode,
+                        onResetAndWipeKeys = viewModel::resetOwnerCredentialAndKeys,
+                        ownerModels = uiState.ownerModels,
+                        ownerVaultStatusMessage = uiState.ownerVaultStatusMessage,
+                        onExportOwnerModels = { uri -> viewModel.exportOwnerModelsBackup(context, uri) },
+                        onImportOwnerModels = { uri -> viewModel.importOwnerModelsBackup(context, uri) },
+                        onCreateCustomOwnerModel = viewModel::createCustomOwnerModel,
+                        onDeleteCustomOwnerModel = viewModel::deleteCustomOwnerModel
+                    )
                 }
 
                 // SECTION 4: COLLAPSED ADVANCED & DIAGNOSTICS (preserves 100% of existing tools)
@@ -2766,19 +2799,6 @@ fun SettingsScreen(
                         SettingsSectionCard(title = "Diagnostics") {
                             com.example.ui.components.DiagnosticsCrashLogSectionContent()
                         }
-                    }
-
-                    item(key = "section_owner") {
-                        OwnerSettingsCard(
-                            isPasscodeConfigured = uiState.isOwnerPasscodeConfigured,
-                            isUnlocked = uiState.isOwnerUnlocked,
-                            statusMessage = uiState.ownerStatusMessage,
-                            onSetupPasscode = viewModel::setupOwnerPasscode,
-                            onUnlock = viewModel::unlockOwnerSettings,
-                            onLock = viewModel::lockOwnerSettings,
-                            onChangePasscode = viewModel::changeOwnerPasscode,
-                            onResetAndWipeKeys = viewModel::resetOwnerCredentialAndKeys
-                        )
                     }
                 }
 

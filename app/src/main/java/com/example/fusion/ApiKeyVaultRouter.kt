@@ -101,7 +101,8 @@ class ApiKeyVaultRouter(
             astra63LiveApi = hasOpenAiKey,
             neon4LiveApi = hasPaidGeminiKey,
             carbon4LiveApi = hasPaidGeminiKey,
-            opus55LiveApi = hasAnthropicKey
+            opus55LiveApi = hasAnthropicKey,
+            fable52LiveApi = hasOpenAiKey || hasAnthropicKey || hasPaidGeminiKey
         )
 
         val anyPaidActive = hasOpenAiKey || hasAnthropicKey || hasPaidGeminiKey

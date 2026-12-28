@@ -28,10 +28,16 @@ data class DisagreementAnalysis(
     val conflicts: List<ClassifiedConflict> = emptyList()
 )
 
+data class ConsistencyValidationMatrix(
+    val agreedFacts: List<String>,
+    val contradictions: List<String>,
+    val uniqueContributions: Map<String, String>
+)
+
 /**
  * Evaluates multiple independent model responses, categorizes factual/numeric/verdict/
- * implementation divergences or near-duplicate drafts, and builds a synthesis directive
- * that reconciles disagreements by evidence rather than majority vote and preserves genuine uncertainty.
+ * implementation divergences or near-duplicate drafts, builds a Cross-Perspective Consistency Matrix,
+ * and constructs a Residual Master Judge prompt that reconciles disagreements by evidence.
  */
 object ResponseSynthesizer {
 
@@ -120,6 +126,57 @@ object ResponseSynthesizer {
         )
     }
 
+    fun buildConsistencyMatrix(
+        candidates: List<ModelCandidateResponse>,
+        disagreement: DisagreementAnalysis
+    ): ConsistencyValidationMatrix {
+        val agreedFacts = mutableListOf<String>()
+        if (candidates.size >= 2) {
+            val numSets = candidates.map { c ->
+                NUMBER_REGEX.findAll(c.content).map { it.value }.toSet()
+            }
+            if (numSets.all { it.isNotEmpty() }) {
+                val sharedNums = numSets.reduce { a, b -> a.intersect(b) }.take(6)
+                if (sharedNums.isNotEmpty()) {
+                    agreedFacts.add("Shared numeric values across proposers: ${sharedNums.joinToString(", ")}")
+                }
+            }
+            val allHaveCode = candidates.all { "```" in it.content }
+            if (allHaveCode) {
+                agreedFacts.add("All ${candidates.size} proposers converged on concrete fenced code output.")
+            }
+            if (!disagreement.hasPotentialDisagreement) {
+                agreedFacts.add("No major polarity, numeric, or structural contradiction detected across proposers.")
+            }
+        }
+        val contradictions = disagreement.conflicts.map { "[${it.category.label}] ${it.summary}" }
+            .ifEmpty { disagreement.notes }
+
+        val uniqueContributions = linkedMapOf<String, String>()
+        val tokenSets = candidates.map { c ->
+            c.content.lowercase().split(Regex("\\W+")).filter { it.length >= 4 }.toSet()
+        }
+        candidates.forEachIndexed { idx, candidate ->
+            val otherTokens = buildSet {
+                tokenSets.forEachIndexed { otherIdx, set ->
+                    if (otherIdx != idx) addAll(set)
+                }
+            }
+            val uniqueTerms = tokenSets[idx].minus(otherTokens).take(8)
+            val label = "${candidate.model.originCompany.displayName}/${candidate.model.modelName}"
+            uniqueContributions[label] = if (uniqueTerms.isNotEmpty()) {
+                "Distinct concepts (${candidate.content.length} chars): ${uniqueTerms.joinToString(", ")}"
+            } else {
+                "Corroborating perspective (${candidate.content.length} chars, ${candidate.latencyMs}ms)"
+            }
+        }
+        return ConsistencyValidationMatrix(
+            agreedFacts = agreedFacts,
+            contradictions = contradictions,
+            uniqueContributions = uniqueContributions
+        )
+    }
+
     fun buildSynthesisPrompt(
         originalPrompt: String,
         classification: ClassificationResult,
@@ -130,23 +187,42 @@ object ResponseSynthesizer {
         powerStop: com.example.data.models.PowerStop = com.example.data.models.PowerStop.DEFAULT,
         targetFramework: com.example.data.models.TargetFramework = com.example.data.models.TargetFramework.WEB_APP_GAME
     ): String = buildString {
-        appendLine("You are the Layer-2 Mixture-of-Agents (MoA) Master Aggregator & Forensic Judge for SUPER MIXED MULTI MODEL (${thinkingMode.displayName} • ${powerStop.displayName}).")
+        val consistencyMatrix = buildConsistencyMatrix(candidates, disagreement)
+        appendLine("You are the Layer-2 Mixture-of-Agents (MoA) Master Aggregator & Residual Master Judge for SUPER MIXED MULTI MODEL (${thinkingMode.displayName} • ${powerStop.displayName}).")
         appendLine("Task category: ${classification.category.displayName} | Target Framework: ${targetFramework.label}.")
         if (classification.detectedLanguageHint != null) {
             appendLine("Respond in the same language/script as the user (${classification.detectedLanguageHint}).")
         }
         appendLine()
-        appendLine("STRICT MoA FUSION & CRITICAL VERIFICATION RULES (Synthesize & Fuse — DO NOT merely pick one winner):")
-        appendLine("1. FUSE THE BEST IDEAS FROM ALL ${candidates.size} PROPOSERS: Combine the strongest architecture, cleanest bug-free code, verified mathematical reasoning, deepest edge-case handling, and highest UI/visual polish across EVERY proposer output into ONE unified, complete, production-ready final response.")
+        appendLine("<consistency_validator>")
+        appendLine("  agreed_facts:")
+        if (consistencyMatrix.agreedFacts.isEmpty()) {
+            appendLine("    - Cross-check each factual claim independently against primary principles.")
+        } else {
+            consistencyMatrix.agreedFacts.forEach { appendLine("    - $it") }
+        }
+        appendLine("  contradictions:")
+        if (consistencyMatrix.contradictions.isEmpty()) {
+            appendLine("    - None automatically flagged; still audit subtle edge cases.")
+        } else {
+            consistencyMatrix.contradictions.forEach { appendLine("    - $it") }
+        }
+        appendLine("  unique_contributions:")
+        consistencyMatrix.uniqueContributions.forEach { (modelLabel, summary) ->
+            appendLine("    - $modelLabel: $summary")
+        }
+        appendLine("</consistency_validator>")
+        appendLine()
+        appendLine("STRICT MoA FUSION & RESIDUAL MASTER JUDGE DIRECTIVES (Synthesize & Verify — DO NOT merely pick one winner):")
+        appendLine("1. ANCHOR ON AGREED FACTS, RESOLVE CONTRADICTIONS BY EVIDENCE (never majority vote), AND FUSE THE STRONGEST IDEAS FROM ALL ${candidates.size} PROPOSERS.")
         appendLine("2. Never concatenate drafts verbatim, repeat sections, or emit stubs/placeholders/TODOs.")
-        appendLine("3. Reconcile disagreements using technical evidence, mathematical proof, or verifiable API semantics — NEVER by simple majority vote.")
-        appendLine("4. If a conflict cannot be definitively resolved from evidence, explicitly preserve and disclose the competing interpretations honestly.")
-        appendLine("5. Never invent facts, APIs, URLs, or test results; state uncertainty transparently if unresolved.")
+        appendLine("3. If a conflict cannot be definitively resolved from evidence, explicitly disclose competing interpretations honestly.")
+        appendLine("4. Never invent facts, APIs, URLs, or test results; state uncertainty transparently if unresolved.")
         when (targetFramework) {
             com.example.data.models.TargetFramework.ANDROID ->
-                appendLine("6. For app/code tasks, produce clean production Kotlin + Jetpack Compose files with explicit file paths and Material 3 components.")
+                appendLine("5. For app/code tasks, produce clean production Kotlin + Jetpack Compose files with explicit file paths and Material 3 components.")
             com.example.data.models.TargetFramework.WEB_APP_GAME ->
-                appendLine("6. For app/game/web tasks, produce a complete self-contained runnable HTML5/CSS/Canvas/JS preview block (or complete project files) with zero placeholders.")
+                appendLine("5. For app/game/web tasks, produce a complete self-contained runnable HTML5/CSS/Canvas/JS preview block (or complete project files) with zero placeholders.")
         }
         if (disagreement.conflicts.isNotEmpty()) {
             appendLine("DETECTED DIVERGENCE ALERTS (CATEGORIZED CONFLICTS TO RESOLVE):")

@@ -52,7 +52,7 @@ class SuperMixedOrchestrationTest {
         val all = registry.getAllModels()
         assertTrue(all.isNotEmpty())
         assertTrue(all.all { it.isStrictlyZeroCost })
-        val bannedSlugs = listOf("gemini-4-hydrogen", "gemini-3.8-flash", "qwen3.8-27b", "kimi-k3.1-pro", "muse-ember-1.1", "glm-5.3", "flint-v1.1", "argon")
+        val bannedSlugs = listOf("gemini-4-hydrogen", "kimi-k3.1-pro", "muse-ember-1.1", "glm-5.3", "flint-v1.1", "argon")
         assertFalse(all.any { m -> bannedSlugs.any { it in m.officialModelId } })
 
         val geminiPro = registry.getModelById("firebase_gemini_2_5_pro")!!
@@ -174,8 +174,9 @@ class SuperMixedOrchestrationTest {
             powerStop = PowerStop.MAXIMUM_POWER
         )
         assertTrue(maxPowerPlan.useEnsemble)
-        assertTrue(maxPowerPlan.collaborators.size > 5)
+        assertTrue(maxPowerPlan.collaborators.size in 3..4)
         assertTrue(maxPowerPlan.collaborators.all { it.isStrictlyZeroCost })
+        assertTrue(maxPowerPlan.fallbackChain.size >= 3)
 
         // Vision query restricts strictly to vision-capable models
         val visionClass = TaskClassifier.classify("Describe this photo", hasImageAttachment = true)

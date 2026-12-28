@@ -35,28 +35,34 @@ object ReasoningCapabilityRegistry {
     )
 
     private val FIREBASE_MINIMAL_CAPABLE = setOf(
+        "gemini-3.8-flash",
         "gemini-2.5-flash-lite",
         "gemma-3-27b-it"
     )
 
     private val GROQ_REASONING_MODELS = setOf(
         "openai/gpt-oss-120b",
-        "openai/gpt-oss-20b"
+        "openai/gpt-oss-20b",
+        "qwen/qwen3.8-27b"
     )
 
     private val OPENAI_REASONING_EFFORT_MODELS = setOf(
+        "gemini-3.8-flash",
         "gemini-2.5-pro",
         "gemini-2.5-flash",
         "gemini-2.5-flash-lite",
         "openai/gpt-oss-120b",
-        "openai/gpt-oss-20b"
+        "openai/gpt-oss-20b",
+        "gpt-oss-120b",
+        "qwen-3.8-27b",
+        "qwen/qwen3.8-27b"
     )
 
     fun supportsFirebaseThinkingLevel(officialModelId: String, level: ThinkingLevel): Boolean {
         return when {
             officialModelId in FIREBASE_LOW_ONLY_MINIMAL_BANNED ->
                 level == ThinkingLevel.LOW || level == ThinkingLevel.MEDIUM || level == ThinkingLevel.HIGH
-            officialModelId in FIREBASE_MINIMAL_CAPABLE ->
+            officialModelId in FIREBASE_MINIMAL_CAPABLE || officialModelId.startsWith("gemini-3") || officialModelId.startsWith("gemini-4") ->
                 level == ThinkingLevel.MINIMAL || level == ThinkingLevel.LOW ||
                     level == ThinkingLevel.MEDIUM || level == ThinkingLevel.HIGH
             else -> level == ThinkingLevel.LOW || level == ThinkingLevel.MEDIUM || level == ThinkingLevel.HIGH
@@ -75,7 +81,11 @@ object ReasoningCapabilityRegistry {
 
     fun supportsReasoningObject(model: ModelMetadata): Boolean {
         return model.supportsReasoningObject ||
-            model.officialModelId == "deepseek/deepseek-r1:free"
+            model.officialModelId in setOf(
+                "deepseek/deepseek-r1:free",
+                "nvidia/nemotron-3.5-super-vl:free",
+                "google/gemma-4-26b-a4b:free"
+            )
     }
 }
 

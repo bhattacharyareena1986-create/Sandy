@@ -43,6 +43,7 @@ import com.example.fusion.ModelAccessVerificationMatrix
 import com.example.models.HostingProvider
 import com.example.models.ModelAvailabilityStatus
 import com.example.models.RankedModelItem
+import com.example.orchestration.ActiveModelHealthManager
 import com.example.orchestration.ActiveGenerationSnapshot
 import com.example.orchestration.BackgroundGenerationRegistry
 import com.example.orchestration.IntelligentRouter
@@ -75,6 +76,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -84,10 +86,15 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.util.UUID
 
 data class StarterPromptCardData(
@@ -151,7 +158,8 @@ data class ChatUiState(
     val liveNetStatusNote: String? = null,
     val sourcesByMessageId: Map<String, List<LiveNetSource>> = emptyMap(),
     val latencyByMessageId: Map<String, Long> = emptyMap(),
-    val activeSkillPreset: com.example.ui.components.SkillPreset? = null
+    val activeSkillPreset: com.example.ui.components.SkillPreset? = null,
+    val ownerModels: List<com.example.fusion.OwnerModelDefinition> = emptyList()
 ) {
     val importedContextAttachments: List<String>
         get() = attachedFiles.filter { it.state == AttachmentImportState.READY }.map { it.contextBlock }
@@ -182,7 +190,15 @@ class ChatViewModel(
     private val generationRegistry: BackgroundGenerationRegistry = BackgroundGenerationRegistry(),
     private val geminiTestRunner: GeminiTestRunner? = null,
     private val networkMonitor: NetworkMonitor? = null,
-    private val liveNetEngine: LiveNetEngine? = null
+    private val liveNetEngine: LiveNetEngine? = null,
+    private val ownerModelVaultStore: com.example.fusion.OwnerModelVaultStore? = null,
+    private val activeModelHealthManager: ActiveModelHealthManager? = null,
+    private val modelCooldownRegistry: com.example.quota.ModelCooldownRegistry? = null,
+    private val carbonImageRepository: com.example.multimodal.image.CarbonImageRepository? = null,
+    private val carbonVideoRepository: com.example.multimodal.video.CarbonVideoRepository? = null,
+    private val applicationContext: Context? = null,
+    private val mediaJobDao: com.example.database.MediaJobDao? = null,
+    private val videoHistoryDao: com.example.database.VideoHistoryDao? = null
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(ChatUiState())
@@ -320,6 +336,14 @@ class ChatViewModel(
                 cgm.snapshot.collect { snap ->
                     _uiState.update { it.copy(costGovernanceSnapshot = snap) }
                     recomputeCarbonFusionStatus()
+                }
+            }
+        }
+        ownerModelVaultStore?.let { vault ->
+            _uiState.update { it.copy(ownerModels = vault.getAllModels()) }
+            viewModelScope.launch {
+                vault.modelsFlow.collect { models ->
+                    _uiState.update { it.copy(ownerModels = models) }
                 }
             }
         }
@@ -590,7 +614,15 @@ class ChatViewModel(
     }
 
     fun selectModelOrUnifiedEngine(modelId: String) {
-        _uiState.update { it.copy(selectedModelId = modelId, errorBanner = null) }
+        if (com.example.fusion.FrontierEngineCatalog.isCompoundEngineId(modelId)) {
+            activeModelHealthManager?.clearDegradedAndDead()
+            modelCooldownRegistry?.clearAll()
+        } else {
+            activeModelHealthManager?.clearModelHealth(modelId)
+            modelCooldownRegistry?.clearModel(modelId)
+        }
+        refreshActiveProviderCount()
+        _uiState.update { it.copy(selectedModelId = modelId, errorBanner = null, allModelsExhaustedRetryUntilMs = null) }
         viewModelScope.launch {
             preferencesRepository.setSelectedEngineId(modelId)
         }
@@ -1275,7 +1307,28 @@ class ChatViewModel(
         }
     }
 
-    fun sendPrompt(overridePrompt: String? = null, skipUserMessageInsert: Boolean = false) {
+    fun animateInlineImageToVideo(
+        imagePath: String,
+        prompt: String,
+        aspectRatio: String = "16:9"
+    ) {
+        val cleanPrompt = prompt.trim().ifBlank { "Animate scene smoothly with cinematic motion" }
+        sendPrompt(
+            overridePrompt = "Animate this image into a video: $cleanPrompt",
+            skipUserMessageInsert = false,
+            forcedInlineReferenceImagePath = imagePath,
+            forcedAspectRatio = aspectRatio,
+            forcedExecutionMode = com.example.orchestration.ExecutionMode.INLINE_VIDEO_GEN
+        )
+    }
+
+    fun sendPrompt(
+        overridePrompt: String? = null,
+        skipUserMessageInsert: Boolean = false,
+        forcedInlineReferenceImagePath: String? = null,
+        forcedAspectRatio: String? = null,
+        forcedExecutionMode: com.example.orchestration.ExecutionMode? = null
+    ) {
         val currentState = _uiState.value
         if (currentState.isGenerating) return
 
@@ -1407,6 +1460,21 @@ class ChatViewModel(
                     val historyTurns = priorMessages
                         .filter { !it.isError && it.content.isNotBlank() && it.terminalState != "IN_PROGRESS" }
                         .map { ChatTurn(role = it.role, text = it.content) }
+                    val recentContextPairs = priorMessages
+                        .filter { !it.isError && it.content.isNotBlank() && it.terminalState != "IN_PROGRESS" }
+                        .takeLast(6)
+                        .map { it.role to it.content }
+                    val priorInlineImagePath = priorMessages
+                        .asReversed()
+                        .firstNotNullOfOrNull { msg ->
+                            com.example.multimodal.InlineMediaArtifactCodec
+                                .decodeMediaArtifacts(msg.artifactsJson)
+                                .lastOrNull {
+                                    it.kind == com.example.multimodal.InlineMediaKind.IMAGE &&
+                                        java.io.File(it.filePath).exists()
+                                }
+                                ?.filePath
+                        }
 
                     val lastUserTimestamp = if (skipUserMessageInsert) {
                         priorMessages.lastOrNull { it.role == "user" }?.timestamp ?: System.currentTimeMillis()
@@ -1438,12 +1506,17 @@ class ChatViewModel(
                         terminalState = "IN_PROGRESS",
                         syncToCloud = false
                     )
-                    Triple(cId, historyTurns, aId)
+                    listOf(cId, historyTurns, aId, recentContextPairs, priorInlineImagePath)
                 }
 
-                val targetConvId = convId.first
-                val historyTurns = convId.second
-                val aId = convId.third
+                @Suppress("UNCHECKED_CAST")
+                val targetConvId = convId[0] as String
+                @Suppress("UNCHECKED_CAST")
+                val historyTurns = convId[1] as List<ChatTurn>
+                val aId = convId[2] as String
+                @Suppress("UNCHECKED_CAST")
+                val recentContextPairs = convId[3] as List<Pair<String, String>>
+                val priorInlineImagePath = convId[4] as String?
 
                 if (selfJob != null) {
                     generationRegistry.register(
@@ -1570,6 +1643,55 @@ class ChatViewModel(
                     "${groundedResult?.contextBlock}\n\nUSER PROMPT:\n$effectivePromptForEngine"
                 } else {
                     effectivePromptForEngine
+                }
+
+                val fastClassification = com.example.orchestration.TaskClassifier.classify(
+                    prompt = basePrompt,
+                    hasImageAttachment = attachedBitmap != null
+                )
+                val resolvedExecMode = forcedExecutionMode ?: if (isCompoundSelected) {
+                    com.example.orchestration.FastPathIntentClassifier.classify(basePrompt, fastClassification)
+                } else {
+                    com.example.orchestration.ExecutionMode.FAST_CHAT
+                }
+                val canRunInlineImage = carbonImageRepository != null && applicationContext != null
+                val canRunInlineVideo = applicationContext != null && credentialStore != null
+                val shouldRunInlineMedia = (forcedExecutionMode != null || isCompoundSelected) && (
+                    (resolvedExecMode == com.example.orchestration.ExecutionMode.INLINE_IMAGE_GEN && canRunInlineImage) ||
+                        (resolvedExecMode == com.example.orchestration.ExecutionMode.INLINE_VIDEO_GEN && canRunInlineVideo) ||
+                        (resolvedExecMode == com.example.orchestration.ExecutionMode.HYBRID_TEXT_PLUS_MEDIA && (canRunInlineImage || canRunInlineVideo))
+                    )
+
+                if (shouldRunInlineMedia) {
+                    val handledInline = runInlineMultimodalPipeline(
+                        executionMode = resolvedExecMode,
+                        basePrompt = basePrompt,
+                        groundedPrompt = groundedPrompt,
+                        recentContextPairs = recentContextPairs,
+                        priorInlineImagePath = forcedInlineReferenceImagePath ?: priorInlineImagePath,
+                        attachedBitmap = attachedBitmap,
+                        forcedAspectRatio = forcedAspectRatio,
+                        targetConvId = targetConvId,
+                        assistantMessageId = aId,
+                        assistantCreatedAt = assistantCreatedAt,
+                        requestId = requestId,
+                        startElapsedMs = startElapsedMs,
+                        pinnedEngineLabel = pinnedEngineLabel,
+                        activeThinking = activeThinking,
+                        activePower = activePower,
+                        activeFramework = activeFramework,
+                        historyTurns = historyTurns,
+                        prefs = prefs,
+                        currentState = currentState,
+                        snapshotLock = snapshotLock,
+                        updateLatestText = { txt -> latestStreamText = txt; isDirtyForDb = true },
+                        finishFlag = isFinished,
+                        cancelTicker = { tickerJob?.cancel() },
+                        isViewingThisConversation = ::isViewingThisConversation
+                    )
+                    if (handledInline) {
+                        return@launch
+                    }
                 }
 
                 val studioControls = com.example.providers.StudioRequestControls(
@@ -2274,6 +2396,9 @@ class ChatViewModel(
         val currentMessages = messages.value
         val lastUserMsg = currentMessages.lastOrNull { it.role == "user" } ?: return
         val lastAssistantMsg = currentMessages.lastOrNull()
+        activeModelHealthManager?.clearDegradedAndDead()
+        modelCooldownRegistry?.clearAll()
+        _uiState.update { it.copy(errorBanner = null, allModelsExhaustedRetryUntilMs = null) }
         viewModelScope.launch {
             if (lastAssistantMsg != null && lastAssistantMsg.role == "assistant") {
                 conversationRepository.deleteMessage(lastAssistantMsg.id)
@@ -2319,6 +2444,457 @@ class ChatViewModel(
         }
     }.getOrNull()
 
+    private suspend fun runInlineMultimodalPipeline(
+        executionMode: com.example.orchestration.ExecutionMode,
+        basePrompt: String,
+        groundedPrompt: String,
+        recentContextPairs: List<Pair<String, String>>,
+        priorInlineImagePath: String?,
+        attachedBitmap: Bitmap?,
+        forcedAspectRatio: String?,
+        targetConvId: String,
+        assistantMessageId: String,
+        assistantCreatedAt: Long,
+        requestId: String,
+        startElapsedMs: Long,
+        pinnedEngineLabel: String,
+        activeThinking: ThinkingMode,
+        activePower: PowerStop,
+        activeFramework: TargetFramework,
+        historyTurns: List<ChatTurn>,
+        prefs: AppPreferences,
+        currentState: ChatUiState,
+        snapshotLock: Any,
+        updateLatestText: (String) -> Unit,
+        finishFlag: java.util.concurrent.atomic.AtomicBoolean,
+        cancelTicker: () -> Unit,
+        isViewingThisConversation: () -> Boolean
+    ): Boolean {
+        val ctx = applicationContext ?: return false
+        val expandedMediaPrompt = com.example.orchestration.FastPathIntentClassifier.buildContextualMediaPrompt(
+            userPrompt = basePrompt,
+            recentMessages = recentContextPairs
+        )
+        val wantsVideoMedia = executionMode == com.example.orchestration.ExecutionMode.INLINE_VIDEO_GEN || (
+            executionMode == com.example.orchestration.ExecutionMode.HYBRID_TEXT_PLUS_MEDIA &&
+                Regex(
+                    "\\b(?:video|reel|short|clip|movie|cinema|animation|motion\\s+clip|timelapse|trailer)\\b|ভিডিও|এনিমেশন|वीडियो|एनीमेशन",
+                    RegexOption.IGNORE_CASE
+                ).containsMatchIn(basePrompt)
+            )
+        val chosenAspect = forcedAspectRatio ?: when {
+            Regex("\\b(9:16|portrait|vertical|reel|short|story)\\b", RegexOption.IGNORE_CASE).containsMatchIn(basePrompt) -> "9:16"
+            Regex("\\b(16:9|landscape|widescreen|cinematic|wallpaper|banner)\\b", RegexOption.IGNORE_CASE).containsMatchIn(basePrompt) -> "16:9"
+            wantsVideoMedia -> "16:9"
+            else -> "1:1"
+        }
+
+        val initialMix = SuperMixExecutionState(
+            isRunning = true,
+            activeEngineName = pinnedEngineLabel,
+            currentStage = SuperMixStage.PARALLEL_THINKING,
+            progressPercent = 18,
+            elapsedMillis = (monotonicNowMs() - startElapsedMs).coerceAtLeast(0L),
+            remainingStepsSummary = if (wantsVideoMedia) {
+                "Directing inline video via Chronos Apex-V ($0.00 tier)..."
+            } else {
+                "Rendering inline image via Lumina Apex-X ($0.00 tier)..."
+            },
+            topologyLabel = com.example.orchestration.ExecutionTopology.INLINE_OMNI_MEDIA.label,
+            activePoolSummary = if (wantsVideoMedia) "Chronos Video" else "Lumina Image"
+        )
+        if (isViewingThisConversation()) {
+            updateSuperMixState(initialMix)
+            _uiState.update {
+                if (it.activeRequestId != requestId) it
+                else it.copy(
+                    taskState = TaskState.RUNNING,
+                    statusBanner = initialMix.remainingStepsSummary
+                )
+            }
+        }
+
+        val tempRefFile: File? = attachedBitmap?.let { bmp ->
+            runCatching {
+                val f = File(ctx.cacheDir, "inline_ref_${System.currentTimeMillis()}.jpg")
+                FileOutputStream(f).use { out ->
+                    bmp.compress(Bitmap.CompressFormat.JPEG, 88, out)
+                }
+                f
+            }.getOrNull()
+        }
+        val effectiveRefImagePath = tempRefFile?.absolutePath ?: priorInlineImagePath
+
+        try {
+            val inlineMediaList = mutableListOf<com.example.multimodal.InlineMediaArtifact>()
+            var mediaNarrative = ""
+
+            val textJobResult: PipelineEvent.Completed? = if (executionMode == com.example.orchestration.ExecutionMode.HYBRID_TEXT_PLUS_MEDIA) {
+                var completedText: PipelineEvent.Completed? = null
+                supervisorScope {
+                    val studioControls = com.example.providers.StudioRequestControls(
+                        temperature = prefs.studioTemperature,
+                        maxOutputTokens = prefs.studioMaxOutputTokens,
+                        reasoningEnabled = prefs.studioReasoningEnabled,
+                        jsonOutputMode = prefs.studioJsonOutputMode,
+                        customSystemInstructions = prefs.systemInstructions,
+                        presetSystemDirective = currentState.activeSkillPreset?.systemDirective.orEmpty()
+                    )
+                    val textAsync = async<PipelineEvent.Completed?> {
+                        val events = engine.processPrompt(
+                            prompt = groundedPrompt,
+                            history = historyTurns,
+                            imageBitmap = attachedBitmap,
+                            collaborationEnabled = false,
+                            thinkingMode = activeThinking,
+                            powerStop = PowerStop.DEFAULT,
+                            targetFramework = activeFramework,
+                            workspaceFileCount = 0,
+                            selectedModelId = IntelligentRouter.SUPER_MIXED_ENGINE_ID,
+                            preferredLanguage = prefs.preferredLanguage,
+                            engineOverrides = currentState.engineOverrides,
+                            studioControls = studioControls,
+                            thinkingLevelOverride = com.example.data.models.ThinkingLevelOption.NORMAL
+                        ).toList()
+                        events.filterIsInstance<PipelineEvent.Completed>().firstOrNull()
+                    }
+                    val mediaPair = generateSingleInlineMedia(
+                        wantsVideo = wantsVideoMedia,
+                        expandedPrompt = expandedMediaPrompt,
+                        aspectRatio = chosenAspect,
+                        referenceImagePath = effectiveRefImagePath,
+                        referenceBitmap = attachedBitmap,
+                        requestId = requestId,
+                        startElapsedMs = startElapsedMs,
+                        pinnedEngineLabel = pinnedEngineLabel,
+                        isViewingThisConversation = isViewingThisConversation
+                    )
+                    completedText = textAsync.await()
+                    mediaPair.first?.let { inlineMediaList.add(it) }
+                    mediaNarrative = mediaPair.second
+                }
+                completedText
+            } else {
+                val mediaPair = generateSingleInlineMedia(
+                    wantsVideo = wantsVideoMedia,
+                    expandedPrompt = expandedMediaPrompt,
+                    aspectRatio = chosenAspect,
+                    referenceImagePath = effectiveRefImagePath,
+                    referenceBitmap = attachedBitmap,
+                    requestId = requestId,
+                    startElapsedMs = startElapsedMs,
+                    pinnedEngineLabel = pinnedEngineLabel,
+                    isViewingThisConversation = isViewingThisConversation
+                )
+                mediaPair.first?.let { inlineMediaList.add(it) }
+                mediaNarrative = mediaPair.second
+                null
+            }
+
+            if (inlineMediaList.isEmpty() && textJobResult == null) {
+                throw IllegalStateException(
+                    mediaNarrative.ifBlank { "Inline media generation did not return an output." }
+                )
+            }
+
+            finishFlag.set(true)
+            cancelTicker()
+
+            val elapsed = (monotonicNowMs() - startElapsedMs).coerceAtLeast(1L)
+            val finalMarkdown = buildString {
+                val txt = textJobResult?.finalAnswerMarkdown?.trim().orEmpty()
+                if (txt.isNotBlank()) {
+                    append(txt)
+                    if (mediaNarrative.isNotBlank()) {
+                        append("\n\n---\n\n")
+                        append(mediaNarrative)
+                    }
+                } else {
+                    append(mediaNarrative.ifBlank { "Generated inline media." })
+                }
+            }
+            val codeArtifacts = textJobResult?.artifacts.orEmpty()
+            val encodedArtifactsJson = com.example.multimodal.InlineMediaArtifactCodec.encodeCombinedJson(
+                codeFiles = codeArtifacts,
+                mediaArtifacts = inlineMediaList
+            )
+            synchronized(snapshotLock) {
+                updateLatestText(finalMarkdown)
+            }
+
+            val finalModelBadge = inlineMediaList.firstOrNull()?.modelBadge ?: pinnedEngineLabel
+            withContext(NonCancellable) {
+                if (codeArtifacts.isNotEmpty() || !textJobResult?.previewHtml.isNullOrBlank()) {
+                    val validation = textJobResult?.codeValidation
+                        ?: FrameworkTemplateRegistry.validateForFramework(
+                            activeFramework,
+                            codeArtifacts,
+                            textJobResult?.previewHtml
+                        )
+                    workspaceManager.updateFromTurnOutput(
+                        conversationId = targetConvId,
+                        markdownResponse = finalMarkdown,
+                        files = codeArtifacts,
+                        previewHtml = textJobResult?.previewHtml,
+                        validation = validation,
+                        summaryNote = basePrompt.take(80),
+                        targetFramework = activeFramework
+                    )
+                }
+                conversationRepository.upsertAssistantProgress(
+                    conversationId = targetConvId,
+                    messageId = assistantMessageId,
+                    createdAtTimestamp = assistantCreatedAt,
+                    content = finalMarkdown,
+                    taskCategory = if (wantsVideoMedia) "Inline Video" else "Inline Image",
+                    routingSummary = "OMNI INLINE • $finalModelBadge • ${elapsed}ms",
+                    latencyMs = elapsed,
+                    isError = false,
+                    thinkingMode = activeThinking.displayName,
+                    ensembleMode = "INLINE_OMNI_MEDIA",
+                    traces = textJobResult?.traces.orEmpty(),
+                    artifacts = codeArtifacts,
+                    rawArtifactsJson = encodedArtifactsJson,
+                    previewHtml = textJobResult?.previewHtml,
+                    modelDisplayName = pinnedEngineLabel,
+                    terminalState = TaskState.COMPLETED.name,
+                    syncToCloud = true
+                )
+                generationRegistry.complete(targetConvId, requestId)
+            }
+
+            val finishedMixState = SuperMixExecutionState(
+                isRunning = false,
+                activeEngineName = pinnedEngineLabel,
+                currentStage = SuperMixStage.COMPLETED,
+                progressPercent = 100,
+                elapsedMillis = elapsed,
+                remainingStepsSummary = "Completed",
+                topologyLabel = com.example.orchestration.ExecutionTopology.INLINE_OMNI_MEDIA.label,
+                activePoolSummary = finalModelBadge
+            )
+            if (isViewingThisConversation()) {
+                _superMixExecutionState.value = finishedMixState
+                _uiState.update {
+                    it.copy(
+                        isGenerating = false,
+                        activeRequestId = null,
+                        activeAssistantMessageId = null,
+                        taskState = TaskState.COMPLETED,
+                        streamingText = "",
+                        streamingThinkingText = "",
+                        statusBanner = null,
+                        streamingModelLabel = null,
+                        thinkingCompletedDurationMs = elapsed,
+                        allModelsExhaustedRetryUntilMs = null,
+                        superMixExecutionState = finishedMixState,
+                        latencyByMessageId = it.latencyByMessageId + (assistantMessageId to elapsed)
+                    )
+                }
+            }
+            return true
+        } finally {
+            runCatching { tempRefFile?.delete() }
+        }
+    }
+
+    private suspend fun generateSingleInlineMedia(
+        wantsVideo: Boolean,
+        expandedPrompt: String,
+        aspectRatio: String,
+        referenceImagePath: String?,
+        referenceBitmap: Bitmap?,
+        requestId: String,
+        startElapsedMs: Long,
+        pinnedEngineLabel: String,
+        isViewingThisConversation: () -> Boolean
+    ): Pair<com.example.multimodal.InlineMediaArtifact?, String> {
+        val ctx = applicationContext ?: return null to "Application context unavailable."
+        if (!wantsVideo) {
+            val imgRepo = carbonImageRepository ?: return null to "Image repository unavailable."
+            val refs = buildList {
+                if (referenceBitmap != null) {
+                    val baos = ByteArrayOutputStream()
+                    referenceBitmap.compress(Bitmap.CompressFormat.JPEG, 85, baos)
+                    val b64 = android.util.Base64.encodeToString(baos.toByteArray(), android.util.Base64.NO_WRAP)
+                    add(
+                        com.example.multimodal.image.CarbonImageReference(
+                            localPath = referenceImagePath.orEmpty(),
+                            role = com.example.multimodal.image.CarbonImageReferenceRole.SUBJECT,
+                            mimeType = "image/jpeg",
+                            dataBase64 = b64
+                        )
+                    )
+                } else if (!referenceImagePath.isNullOrBlank()) {
+                    val refFile = File(referenceImagePath)
+                    if (refFile.exists() && refFile.length() > 0L) {
+                        val b64 = android.util.Base64.encodeToString(refFile.readBytes(), android.util.Base64.NO_WRAP)
+                        add(
+                            com.example.multimodal.image.CarbonImageReference(
+                                localPath = refFile.absolutePath,
+                                role = com.example.multimodal.image.CarbonImageReferenceRole.SUBJECT,
+                                mimeType = "image/jpeg",
+                                dataBase64 = b64
+                            )
+                        )
+                    }
+                }
+            }
+            val planResult = runCatching {
+                imgRepo.planImageParallelFusion(
+                    prompt = expandedPrompt,
+                    routingMode = com.example.multimodal.image.CarbonImageRoutingMode.AUTO,
+                    aspectRatio = aspectRatio,
+                    resolution = "1K",
+                    outputFormat = "png",
+                    background = "opaque",
+                    numberOfImages = 1,
+                    references = refs
+                )
+            }.getOrNull()
+
+            if (isViewingThisConversation()) {
+                val stageState = SuperMixExecutionState(
+                    isRunning = true,
+                    activeEngineName = pinnedEngineLabel,
+                    currentStage = SuperMixStage.DEEP_SYNTHESIS,
+                    progressPercent = 58,
+                    elapsedMillis = (monotonicNowMs() - startElapsedMs).coerceAtLeast(0L),
+                    remainingStepsSummary = "Generating image via ${planResult?.fusedBrainLabel ?: "Lumina Apex-X"}...",
+                    topologyLabel = com.example.orchestration.ExecutionTopology.INLINE_OMNI_MEDIA.label,
+                    activePoolSummary = "Lumina Image"
+                )
+                updateSuperMixState(stageState)
+            }
+
+            val genRes = imgRepo.generateFreeSuperMixParallel(
+                prompt = expandedPrompt,
+                blueprint = planResult?.mergedPlan?.blueprint,
+                aspectRatio = aspectRatio,
+                resolution = "1K",
+                outputFormat = "png",
+                background = "opaque",
+                references = refs
+            ).recoverCatching {
+                imgRepo.generateImage(
+                    prompt = expandedPrompt,
+                    thinkingMode = com.example.multimodal.image.VisualThinkingMode.HIGH_VISUAL,
+                    routingMode = com.example.multimodal.image.CarbonImageRoutingMode.AUTO,
+                    aspectRatio = aspectRatio,
+                    resolution = "1K",
+                    outputFormat = "png",
+                    background = "opaque",
+                    numberOfImages = 1,
+                    references = refs,
+                    confirmPaidRender = false
+                ).getOrThrow()
+            }
+
+            val ok = genRes.getOrElse { err ->
+                return null to (err.localizedMessage ?: "Inline image generation failed.")
+            }
+            val primary = ok.savedArtifacts.firstOrNull()
+                ?: return null to "Image generator returned zero image artifacts."
+            val winner = ok.parallelCandidates.firstOrNull()
+            val badge = ok.fusedEngineSummary?.ifBlank { null }
+                ?: winner?.backendLabel?.ifBlank { null }
+                ?: ok.modelId
+            val artifact = com.example.multimodal.InlineMediaArtifact(
+                kind = com.example.multimodal.InlineMediaKind.IMAGE,
+                filePath = primary.localPath,
+                mimeType = primary.mimeType,
+                prompt = expandedPrompt,
+                modelBadge = badge,
+                aspectRatio = aspectRatio,
+                width = winner?.width ?: 0,
+                height = winner?.height ?: 0
+            )
+            val summary = "Generated image for **${expandedPrompt.take(90)}** via `$badge` ($0.00 tier)."
+            return artifact to summary
+        } else {
+            val credStore = credentialStore ?: return null to "Credentials store unavailable for video generation."
+            val chronosEngine = com.example.multimodal.video.ChronosApexVEngine(
+                context = ctx,
+                credentialStore = credStore,
+                gatewayBaseUrlProvider = { AppPreferences.effectiveGatewayBaseUrl(preferences.value) },
+                authCredentialProvider = { forceRefresh ->
+                    providerManager.smartGatewayAdapter?.resolveCredential(forceRefresh)
+                }
+            )
+            val chronosRes = chronosEngine.generate(
+                rawPrompt = expandedPrompt,
+                aspectRatio = aspectRatio,
+                durationSeconds = 8,
+                referenceImagePath = referenceImagePath,
+                thinkingLevel = _uiState.value.thinkingLevelOverride,
+                genre = com.example.multimodal.video.ChronosGenre.AUTO,
+                voiceoverMuted = false,
+                autoAdaptiveThinking = true
+            ) { stage, pct, msg ->
+                if (isViewingThisConversation()) {
+                    val stageEnum = when {
+                        pct >= 85 -> SuperMixStage.EXTRACTING_PREVIEW
+                        pct >= 30 -> SuperMixStage.DEEP_SYNTHESIS
+                        else -> SuperMixStage.PARALLEL_THINKING
+                    }
+                    updateSuperMixState(
+                        SuperMixExecutionState(
+                            isRunning = true,
+                            activeEngineName = pinnedEngineLabel,
+                            currentStage = stageEnum,
+                            progressPercent = pct.coerceIn(10, 96),
+                            elapsedMillis = (monotonicNowMs() - startElapsedMs).coerceAtLeast(0L),
+                            remainingStepsSummary = "$stage: $msg",
+                            topologyLabel = com.example.orchestration.ExecutionTopology.INLINE_OMNI_MEDIA.label,
+                            activePoolSummary = "Chronos Video"
+                        )
+                    )
+                    _uiState.update {
+                        if (it.activeRequestId != requestId) it
+                        else it.copy(statusBanner = msg)
+                    }
+                }
+            }
+
+            val result = chronosRes.getOrElse { err ->
+                return null to (err.localizedMessage ?: "Inline video generation failed.")
+            }
+            val valid = com.example.multimodal.video.StoryboardMp4Renderer.validateMp4Integrity(result.file)
+            if (!valid.isValid) {
+                return null to "Rendered MP4 failed integrity check (${valid.reason ?: "corrupt"})."
+            }
+            val vidId = "inline_vid_${System.currentTimeMillis()}"
+            runCatching {
+                videoHistoryDao?.upsert(
+                    com.example.database.VideoHistoryEntity(
+                        id = vidId,
+                        title = result.plan.title.ifBlank { expandedPrompt.take(48) },
+                        prompt = expandedPrompt,
+                        genre = "INLINE",
+                        aspectRatio = aspectRatio,
+                        targetDurationMs = 8_000L,
+                        actualDurationMs = 8_000L,
+                        filePath = result.file.absolutePath,
+                        modelBadge = result.backendLabel,
+                        chaptersCount = result.plan.scenes.size.coerceAtLeast(1)
+                    )
+                )
+            }
+            val artifact = com.example.multimodal.InlineMediaArtifact(
+                kind = com.example.multimodal.InlineMediaKind.VIDEO,
+                filePath = result.file.absolutePath,
+                mimeType = "video/mp4",
+                prompt = expandedPrompt,
+                modelBadge = result.provenanceChip.ifBlank { result.backendLabel },
+                aspectRatio = aspectRatio,
+                durationSec = 8
+            )
+            val fallbackNote = result.fallbackBannerMessage?.takeIf { it.isNotBlank() }?.let { "\n\n_$it" }.orEmpty()
+            val summary = "Generated **${result.plan.title.ifBlank { "Video Sequence" }}** via `${result.backendLabel}` ($0.00 tier).$fallbackNote"
+            return artifact to summary
+        }
+    }
+
     class Factory(
         private val engine: SuperMixedEngine,
         private val conversationRepository: ConversationRepository,
@@ -2336,7 +2912,15 @@ class ChatViewModel(
         private val generationRegistry: BackgroundGenerationRegistry = BackgroundGenerationRegistry(),
         private val geminiTestRunner: GeminiTestRunner? = null,
         private val networkMonitor: NetworkMonitor? = null,
-        private val liveNetEngine: LiveNetEngine? = null
+        private val liveNetEngine: LiveNetEngine? = null,
+        private val ownerModelVaultStore: com.example.fusion.OwnerModelVaultStore? = null,
+        private val activeModelHealthManager: ActiveModelHealthManager? = null,
+        private val modelCooldownRegistry: com.example.quota.ModelCooldownRegistry? = null,
+        private val carbonImageRepository: com.example.multimodal.image.CarbonImageRepository? = null,
+        private val carbonVideoRepository: com.example.multimodal.video.CarbonVideoRepository? = null,
+        private val applicationContext: Context? = null,
+        private val mediaJobDao: com.example.database.MediaJobDao? = null,
+        private val videoHistoryDao: com.example.database.VideoHistoryDao? = null
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -2357,7 +2941,15 @@ class ChatViewModel(
                 generationRegistry = generationRegistry,
                 geminiTestRunner = geminiTestRunner,
                 networkMonitor = networkMonitor,
-                liveNetEngine = liveNetEngine
+                liveNetEngine = liveNetEngine,
+                ownerModelVaultStore = ownerModelVaultStore,
+                activeModelHealthManager = activeModelHealthManager,
+                modelCooldownRegistry = modelCooldownRegistry,
+                carbonImageRepository = carbonImageRepository,
+                carbonVideoRepository = carbonVideoRepository,
+                applicationContext = applicationContext,
+                mediaJobDao = mediaJobDao,
+                videoHistoryDao = videoHistoryDao
             ) as T
         }
     }

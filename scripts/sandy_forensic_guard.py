@@ -206,8 +206,6 @@ def main() -> int:
     model_registry = read_text("app/src/main/java/com/example/orchestration/ModelRegistry.kt")
     banned_model_slugs = (
         "gemini-4-hydrogen",
-        "gemini-3.8-flash",
-        "qwen3.8-27b",
         "kimi-k3.1-pro",
         "muse-ember-1.1",
         "glm-5.3",

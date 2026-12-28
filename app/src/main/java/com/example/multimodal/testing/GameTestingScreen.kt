@@ -92,14 +92,26 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.fusion.EngineRuntimeStatus
+import com.example.fusion.ModelAccessVerificationMatrix
+import com.example.fusion.OwnerModelDefinition
+import com.example.models.RankedModelItem
 import com.example.multimodal.testing.recorder.QaAccessibilityService
 import com.example.multimodal.testing.recorder.QaTimelineReviewPlayer
+import com.example.ui.components.ModelSelectorDropdownPill
 
 @Composable
 fun GameTestingScreen(
     resetTrigger: Int,
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier,
+    topRankedModels: List<RankedModelItem> = emptyList(),
+    isUnifiedEngineAvailable: Boolean = true,
+    activeFreeProviderCount: Int = 1,
+    engineRuntimeStatus: EngineRuntimeStatus = EngineRuntimeStatus(),
+    frontierAccessMatrices: List<ModelAccessVerificationMatrix> = emptyList(),
+    ownerModels: List<OwnerModelDefinition> = emptyList(),
+    onOpenOwnerVault: (() -> Unit)? = null,
     viewModel: GameTestingViewModel = viewModel()
 ) {
     val context = LocalContext.current
@@ -108,7 +120,6 @@ fun GameTestingScreen(
 
     var showModeDialog by remember { mutableStateOf(false) }
     var showGitHubSettingsDialog by remember { mutableStateOf(false) }
-    var modelMenuExpanded by remember { mutableStateOf(false) }
     var thinkingMenuExpanded by remember { mutableStateOf(false) }
     var copiedNotice by remember { mutableStateOf(false) }
 
@@ -356,52 +367,25 @@ fun GameTestingScreen(
                             }
                         }
 
-                        // Model & Thinking Dropdown Row
+                        // Model & Thinking Dropdown Row (Full MADE BY THE OWNER • CREATOR + Free Pool Selector)
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Box(modifier = Modifier.weight(1.25f)) {
-                                OutlinedButton(
-                                    onClick = { modelMenuExpanded = true },
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .minimumInteractiveComponentSize()
-                                        .testTag("qa_model_dropdown")
-                                ) {
-                                    Text(
-                                        text = uiState.selectedModel.displayName,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                    Icon(Icons.Outlined.KeyboardArrowDown, contentDescription = "Select QA model")
-                                }
-                                DropdownMenu(
-                                    expanded = modelMenuExpanded,
-                                    onDismissRequest = { modelMenuExpanded = false }
-                                ) {
-                                    QaModelChoice.entries.forEach { choice ->
-                                        DropdownMenuItem(
-                                            text = {
-                                                Column {
-                                                    Text(choice.displayName, fontWeight = FontWeight.SemiBold)
-                                                    Text(
-                                                        choice.subtitle,
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                    )
-                                                }
-                                            },
-                                            onClick = {
-                                                viewModel.selectModel(choice)
-                                                modelMenuExpanded = false
-                                            },
-                                            modifier = Modifier.testTag("qa_model_option_${choice.name.lowercase()}")
-                                        )
-                                    }
-                                }
+                            Box(modifier = Modifier.weight(1.35f)) {
+                                ModelSelectorDropdownPill(
+                                    selectedModelId = uiState.selectedModelId,
+                                    topRankedModels = topRankedModels,
+                                    isUnifiedEngineAvailable = isUnifiedEngineAvailable,
+                                    activeFreeProviderCount = activeFreeProviderCount,
+                                    onSelectModel = { modelId -> viewModel.selectModelId(modelId) },
+                                    engineRuntimeStatus = engineRuntimeStatus,
+                                    frontierAccessMatrices = frontierAccessMatrices,
+                                    onOpenSettings = onOpenSettings,
+                                    ownerModels = ownerModels,
+                                    onOpenOwnerVault = onOpenOwnerVault ?: onOpenSettings
+                                )
                             }
 
                             Box(modifier = Modifier.weight(0.95f)) {

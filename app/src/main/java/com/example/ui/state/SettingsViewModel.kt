@@ -180,7 +180,9 @@ data class SettingsUiState(
     val carbonVideoProviders: com.example.multimodal.video.CarbonProvidersSnapshot? = null,
     val isLoadingCarbonVideoProviders: Boolean = false,
     val carbonImageProviders: com.example.multimodal.image.CarbonImageProvidersSnapshot? = null,
-    val isLoadingCarbonImageProviders: Boolean = false
+    val isLoadingCarbonImageProviders: Boolean = false,
+    val ownerModels: List<com.example.fusion.OwnerModelDefinition> = emptyList(),
+    val ownerVaultStatusMessage: String? = null
 )
 
 class SettingsViewModel(
@@ -213,7 +215,8 @@ class SettingsViewModel(
     private val carbonImageRepository: com.example.multimodal.image.CarbonImageRepository? = null,
     private val onGoogleSignInActivated: (suspend () -> GatewayVerificationResult?)? = null,
     private val activeModelHealthManager: com.example.orchestration.ActiveModelHealthManager? = null,
-    private val modelCooldownRegistry: com.example.quota.ModelCooldownRegistry? = null
+    private val modelCooldownRegistry: com.example.quota.ModelCooldownRegistry? = null,
+    private val ownerModelVaultStore: com.example.fusion.OwnerModelVaultStore? = null
 ) : ViewModel() {
 
     private val probeResultsByModel = mutableMapOf<String, ModelProbeResult>()
@@ -338,6 +341,14 @@ class SettingsViewModel(
             viewModelScope.launch {
                 repo.providersFlow.collect { snap ->
                     _uiState.update { it.copy(carbonImageProviders = snap) }
+                }
+            }
+        }
+        ownerModelVaultStore?.let { vault ->
+            _uiState.update { it.copy(ownerModels = vault.getAllModels()) }
+            viewModelScope.launch {
+                vault.modelsFlow.collect { models ->
+                    _uiState.update { it.copy(ownerModels = models) }
                 }
             }
         }
@@ -911,6 +922,8 @@ class SettingsViewModel(
     fun restoreEncryptedVault(vaultJson: String, pin: String): Result<Int> =
         com.example.security.EncryptedKeyVaultManager.restoreIntoStore(credentialStore, vaultJson, pin)
             .onSuccess { restoredCount ->
+                activeModelHealthManager?.clearDegradedAndDead()
+                modelCooldownRegistry?.clearAll()
                 refreshAll()
                 val activeCount = _uiState.value.activeFusedModelsCount
                     .coerceAtLeast(_uiState.value.topRankedModels.count { it.isSelectable })
@@ -1619,7 +1632,8 @@ class SettingsViewModel(
         private val carbonImageRepository: com.example.multimodal.image.CarbonImageRepository? = null,
         private val onGoogleSignInActivated: (suspend () -> GatewayVerificationResult?)? = null,
         private val activeModelHealthManager: com.example.orchestration.ActiveModelHealthManager? = null,
-        private val modelCooldownRegistry: com.example.quota.ModelCooldownRegistry? = null
+        private val modelCooldownRegistry: com.example.quota.ModelCooldownRegistry? = null,
+        private val ownerModelVaultStore: com.example.fusion.OwnerModelVaultStore? = null
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -1652,7 +1666,8 @@ class SettingsViewModel(
                 carbonImageRepository = carbonImageRepository,
                 onGoogleSignInActivated = onGoogleSignInActivated,
                 activeModelHealthManager = activeModelHealthManager,
-                modelCooldownRegistry = modelCooldownRegistry
+                modelCooldownRegistry = modelCooldownRegistry,
+                ownerModelVaultStore = ownerModelVaultStore
             ) as T
         }
     }
@@ -1874,6 +1889,8 @@ class SettingsViewModel(
     fun testGatewayAndSyncModels() {
         val gwAdapter = providerManager.smartGatewayAdapter
         if (_uiState.value.isTestingGateway || gwAdapter?.isVerifyingFlow?.value == true) return
+        activeModelHealthManager?.clearDegradedAndDead()
+        modelCooldownRegistry?.clearAll()
         _uiState.update { it.copy(isTestingGateway = true, gatewayHealthResult = null) }
         viewModelScope.launch {
             try {
@@ -1995,6 +2012,95 @@ class SettingsViewModel(
                     )
                 }
             }
+        }
+    }
+
+    fun createCustomOwnerModel(
+        displayName: String,
+        systemDirective: String,
+        preferredProviderOrder: List<String>,
+        defaultThinkingMode: String = "CRITICAL"
+    ) {
+        val vault = ownerModelVaultStore ?: return
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            vault.createCustomModel(
+                displayName = displayName,
+                systemDirective = systemDirective,
+                preferredProviderOrder = preferredProviderOrder,
+                defaultThinkingMode = defaultThinkingMode
+            ).onSuccess { created ->
+                _uiState.update {
+                    it.copy(
+                        ownerVaultStatusMessage = "Created '${created.displayName}' and pinned to MADE BY THE OWNER • CREATOR.",
+                        feedbackBanner = "Custom Owner Model '${created.displayName}' saved to Vault."
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(ownerVaultStatusMessage = err.message ?: "Failed to create custom Owner model.")
+                }
+            }
+        }
+    }
+
+    fun deleteCustomOwnerModel(modelId: String) {
+        val vault = ownerModelVaultStore ?: return
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            val removed = vault.deleteCustomModel(modelId)
+            _uiState.update {
+                it.copy(
+                    ownerVaultStatusMessage = if (removed) {
+                        "Removed custom Owner model from Vault."
+                    } else {
+                        "Built-in Owner formulas are permanently protected."
+                    }
+                )
+            }
+        }
+    }
+
+    fun exportOwnerModelsBackup(context: Context, uri: android.net.Uri) {
+        val vault = ownerModelVaultStore ?: return
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            vault.exportToUri(context.applicationContext.contentResolver, uri)
+                .onSuccess { count ->
+                    _uiState.update {
+                        it.copy(
+                            ownerVaultStatusMessage = "Exported $count Owner model(s) cleanly to JSON backup.",
+                            feedbackBanner = "Exported $count Owner model(s) backup (.json)."
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            ownerVaultStatusMessage = err.message ?: "Failed to export Owner Models backup."
+                        )
+                    }
+                }
+        }
+    }
+
+    fun importOwnerModelsBackup(context: Context, uri: android.net.Uri) {
+        val vault = ownerModelVaultStore ?: return
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            vault.importFromUri(context.applicationContext.contentResolver, uri)
+                .onSuccess { res ->
+                    val summary = "Restored ${res.restoredCount} new, updated ${res.updatedCount}, kept ${res.skippedCount} built-in (${res.totalActiveCount} total Owner models live)."
+                    _uiState.update {
+                        it.copy(
+                            ownerVaultStatusMessage = summary,
+                            feedbackBanner = summary
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            ownerVaultStatusMessage = err.message ?: "Failed to import Owner Models backup."
+                        )
+                    }
+                }
         }
     }
 }

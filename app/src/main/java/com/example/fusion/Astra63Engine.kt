@@ -35,7 +35,7 @@ object Astra63Blueprints {
         AstraBlueprint(
             id = MODULE_PERSISTENT_LOOP,
             displayName = "Persistent Problem-Solving Loop",
-            systemDirective = "Inspect prior failed hypotheses, isolate root causes across code and tests, and iterate cleanly until verified (capped at 1 extra refinement pass on Free Pool, 3 on Paid API)."
+            systemDirective = "Inspect prior failed hypotheses, isolate root causes across code and tests, and iterate cleanly until verified (capped at 2 refinement passes on Free Pool, 3 on Paid API)."
         ),
         AstraBlueprint(
             id = MODULE_VISUAL_MULTIMODAL,
@@ -77,7 +77,7 @@ object Astra63Engine {
     fun maxRefinementPasses(tier: EngineTierMode): Int = when (tier) {
         EngineTierMode.PAID_FRONTIER -> 3
         EngineTierMode.HYBRID -> 2
-        EngineTierMode.FREE_POOL -> 1
+        EngineTierMode.FREE_POOL -> 2
     }
 
     /**

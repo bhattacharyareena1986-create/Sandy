@@ -70,6 +70,10 @@ object TaskClassifier {
         "\\b(build|create|make|generate|design|scaffold|code|write|debug|refactor|implement|prove|derive|solve|analyze|analyse|compare|calculate|compute|architect|optimize)\\b.{0,40}\\b(app|web\\s*app|website|webpage|page|game|html|html5|canvas|3d|2d|ui|widget|dashboard|calculator|todo|arcade|shooter|puzzle|clone|tool|project|screen|layout|component|code|function|class|script|algorithm|theorem|proof|equation|integral|derivative|story|poem|essay|architecture|system|api|sql|query)\\b",
         RegexOption.IGNORE_CASE
     )
+    private val INLINE_MEDIA_COMMAND_REGEX = Regex(
+        "(?:\\b(?:generate|create|make|draw|paint|sketch|render|illustrate|animate|produce|shoot|film|direct|baniye|banao|tairi|ekta|ek)\\b.{0,48}\\b(?:image|img|picture|pic|photo|photograph|portrait|wallpaper|poster|logo|artwork|illustration|painting|sketch|avatar|banner|video|reel|short|clip|movie|cinema|animation|timelapse|trailer|chobi|chhobi|tasveer|tashvir)\\b)|(?:\\b(?:image|picture|photo|portrait|wallpaper|poster|logo|illustration|video|reel|clip|animation|chobi|chhobi|tasveer|tashvir)\\b.{0,28}\\b(?:of|baniye|banao|tairi|koro|karo|dao)\\b)|(?:ছবি|ফটো|পোস্টার|লোগো|ভিডিও|এনিমেশন|রিল|শর্টস|तस्वीर|फ़ोटो|फोटो|चित्र|वीडियो|एनीमेशन|रील)",
+        RegexOption.IGNORE_CASE
+    )
     private val FAST_CHAT_SELF_INTRO_OR_SOCIAL_PREFIXES = listOf(
         "my name is", "i am ", "i'm ", "call me ", "amar nam", "amar naam",
         "tomake amar", "amar tomake", "amar khub bhalo", "তোমাকে আমার",
@@ -135,7 +139,8 @@ object TaskClassifier {
             containsAnyKeyword(lower, CREATIVE_KEYWORDS) ||
             containsAnyKeyword(lower, CREATIVE_NON_FAST_WORDS) ||
             containsAnyKeyword(lower, TRANSLATION_KEYWORDS) ||
-            NON_CONVERSATIONAL_VERB_TARGET_REGEX.containsMatchIn(trimmed)
+            NON_CONVERSATIONAL_VERB_TARGET_REGEX.containsMatchIn(trimmed) ||
+            INLINE_MEDIA_COMMAND_REGEX.containsMatchIn(trimmed)
         if (hasTechnicalOrDeepSignal) return false
 
         val clean = lower.replace(Regex("[!?,.]"), " ").trim()

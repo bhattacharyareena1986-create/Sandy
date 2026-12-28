@@ -10,6 +10,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToKey
 import androidx.compose.ui.test.performScrollToNode
 import androidx.room.Room
@@ -109,22 +110,24 @@ class Top5FrontierEnginesTest {
     @Test
     fun `top frontier ranking order and model dropdown cleanliness`() {
         val topFrontier = FrontierEngineCatalog.topFrontierEngines
-        assertEquals(4, topFrontier.size)
+        assertEquals(5, topFrontier.size)
         assertEquals(
             listOf(
                 FrontierEngineId.CARBON_4,
                 FrontierEngineId.NEON_4,
                 FrontierEngineId.ASTRA_6_3,
-                FrontierEngineId.OPUS_5_5
+                FrontierEngineId.OPUS_5_5,
+                FrontierEngineId.FABLE_5_2
             ),
             topFrontier.map { it.id }
         )
-        assertEquals(listOf(1, 2, 3, 4), topFrontier.map { it.rank })
+        assertEquals(listOf(1, 2, 3, 4, 5), topFrontier.map { it.rank })
         assertTrue(topFrontier.first().isDefault)
         assertEquals("gemini-4-carbon", topFrontier[0].canonicalModelId)
         assertEquals("gemini-4-neon", topFrontier[1].canonicalModelId)
         assertEquals("gpt-6.3-astra", topFrontier[2].canonicalModelId)
         assertEquals("claude-opus-5-5", topFrontier[3].canonicalModelId)
+        assertEquals("fable-5.2-owner", topFrontier[4].canonicalModelId)
 
         val registry = ModelRegistry()
         val quota = QuotaManager()
@@ -154,18 +157,20 @@ class Top5FrontierEnginesTest {
         composeRule.onNodeWithTag("model_selector_pill").performClick()
         composeRule.waitForIdle()
 
-        // Unconfigured commercial/frontier compound engines remain hidden until configured/authorized
-        composeRule.onNodeWithTag("model_option_carbon_4_compound").assertDoesNotExist()
-        composeRule.onNodeWithTag("model_option_neon_4_compound").assertDoesNotExist()
-        composeRule.onNodeWithTag("model_option_astra_6_3_compound").assertDoesNotExist()
-        composeRule.onNodeWithTag("model_option_opus_5_5_compound").assertDoesNotExist()
+        // All 6 MADE BY THE OWNER models (including Fable 5.2) remain visible & usable in $0.00 Free Pool mode
+        composeRule.onNodeWithTag("owner_section_header").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("model_option_carbon_4_compound").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("model_option_neon_4_compound").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("model_option_astra_6_3_compound").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("model_option_opus_5_5_compound").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("model_option_fable_5_2_compound").performScrollTo().assertIsDisplayed()
 
-        composeRule.onNodeWithTag("model_option_super_mixed").assertIsDisplayed()
+        composeRule.onNodeWithTag("model_option_super_mixed").performScrollTo().assertIsDisplayed()
         composeRule.onNode(
             hasText("SUPER MIXED MULTI MODEL") and hasAnyAncestor(hasTestTag("model_option_super_mixed")),
             useUnmergedTree = true
-        ).assertIsDisplayed()
-        composeRule.onNodeWithTag("carbon_fusion_status_badge", useUnmergedTree = true).assertIsDisplayed()
+        ).performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("carbon_fusion_status_badge", useUnmergedTree = true).performScrollTo().assertIsDisplayed()
 
         // Strictly zero paid clutter tags
         composeRule.onNodeWithText("Paid API Only", substring = true).assertDoesNotExist()
@@ -216,9 +221,18 @@ class Top5FrontierEnginesTest {
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("model_selector_pill").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("model_option_astra_6_3_compound").assertIsDisplayed()
-        composeRule.onNodeWithText("#3 GPT-6.3 Astra").assertIsDisplayed()
-        composeRule.onNodeWithTag("model_option_carbon_4_compound").assertDoesNotExist()
+        composeRule.onNodeWithTag("model_option_astra_6_3_compound").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("#3 GPT-6.3 Astra").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("model_option_carbon_4_compound").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("model_option_fable_5_2_compound").performScrollTo().assertIsDisplayed()
+        composeRule.onNode(
+            hasText("HYBRID") and hasAnyAncestor(hasTestTag("model_option_astra_6_3_compound")),
+            useUnmergedTree = true
+        ).performScrollTo().assertIsDisplayed()
+        composeRule.onNode(
+            hasText("FREE POOL ACTIVE") and hasAnyAncestor(hasTestTag("model_option_carbon_4_compound")),
+            useUnmergedTree = true
+        ).performScrollTo().assertIsDisplayed()
     }
 
     @Test

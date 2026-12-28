@@ -637,11 +637,11 @@ class CarbonFusionEngineMasterTest {
         composeRule.onNode(
             hasText("SUPER MIXED MULTI MODEL") and hasAnyAncestor(hasTestTag("model_option_super_mixed")),
             useUnmergedTree = true
-        ).assertIsDisplayed()
+        ).performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText(
             "SUPER FUSION"
-        ).assertIsDisplayed()
-        composeRule.onNodeWithTag("carbon_fusion_status_badge", useUnmergedTree = true).assertIsDisplayed()
+        ).performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("carbon_fusion_status_badge", useUnmergedTree = true).performScrollTo().assertIsDisplayed()
 
         // Unconfigured Frontier Research Models are hidden from main picker by default
         composeRule.onNodeWithTag("model_option_google_gemini_4_carbon").assertDoesNotExist()

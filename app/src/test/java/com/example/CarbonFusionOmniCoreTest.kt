@@ -390,7 +390,8 @@ class CarbonFusionOmniCoreTest {
                         activeFreeProviderCount = 2,
                         onSelectModel = {},
                         isOmniAutoSelected = true,
-                        onSelectTriCoreEngine = { pickedTriCore = it }
+                        onSelectTriCoreEngine = { pickedTriCore = it },
+                        showTriCoreEngines = true
                     )
                     CarbonThinkingTierSelectorStrip(
                         selectedTier = activeTier,
@@ -422,11 +423,11 @@ class CarbonFusionOmniCoreTest {
         composeRule.onNodeWithTag("tricore_option_core_super_mixed").assertIsDisplayed()
         composeRule.onNodeWithTag("tricore_option_image_lumina").assertIsDisplayed()
         composeRule.onNodeWithTag("tricore_option_video_chronos").assertIsDisplayed()
-        composeRule.onNodeWithTag("model_option_super_mixed").assertIsDisplayed()
+        composeRule.onNodeWithTag("model_option_super_mixed").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("Paid API Only", substring = true).assertDoesNotExist()
         composeRule.onNodeWithText("· Paid", substring = true).assertDoesNotExist()
 
-        composeRule.onNodeWithTag("tricore_option_video_chronos").performClick()
+        composeRule.onNodeWithTag("tricore_option_video_chronos").performScrollTo().performClick()
         composeRule.waitForIdle()
         assertEquals(CarbonEngineType.VIDEO_CHRONOS_APEX_V, pickedTriCore)
     }

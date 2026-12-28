@@ -117,6 +117,7 @@ fun StudioNavigationShell(
     videoHistoryDao: com.example.database.VideoHistoryDao? = null,
     hasByokVideoKey: Boolean,
     onOpenSettings: () -> Unit,
+    onOpenOwnerVault: () -> Unit = onOpenSettings,
     userDisplayName: String = "Local Creator",
     userEmail: String? = null,
     userPhotoUrl: String? = null,
@@ -458,6 +459,8 @@ fun StudioNavigationShell(
                                         unifiedEngines = unifiedEngines,
                                         onSelectTriCoreEngine = selectTriCoreEngine,
                                         onOpenSettings = onOpenSettings,
+                                        ownerModels = uiState.ownerModels,
+                                        onOpenOwnerVault = onOpenOwnerVault,
                                         providerKeyStatusLookup = { provider ->
                                             val gwActive = chatViewModel.isProviderActiveOnGateway(provider)
                                             val localActive = chatViewModel.hasLocalByokKey(provider)
@@ -627,11 +630,19 @@ fun StudioNavigationShell(
                         )
                         StudioMode.GAME_TESTING -> com.example.multimodal.testing.GameTestingScreen(
                             resetTrigger = gameTestingResetTrigger,
-                            onOpenSettings = onOpenSettings
+                            onOpenSettings = onOpenSettings,
+                            topRankedModels = uiState.topRankedModels,
+                            isUnifiedEngineAvailable = uiState.isUnifiedEngineAvailable,
+                            activeFreeProviderCount = uiState.activeFreeProviderCount,
+                            engineRuntimeStatus = uiState.engineRuntimeStatus,
+                            frontierAccessMatrices = uiState.frontierAccessMatrices,
+                            ownerModels = uiState.ownerModels,
+                            onOpenOwnerVault = onOpenOwnerVault
                         )
                         StudioMode.APP_GENERATION -> ChatScreen(
                             viewModel = chatViewModel,
-                            onOpenSettings = onOpenSettings
+                            onOpenSettings = onOpenSettings,
+                            onOpenOwnerVault = onOpenOwnerVault
                         )
                     }
                 }

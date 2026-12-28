@@ -90,7 +90,7 @@ describe("cloudflare-smart-gateway failover & streaming", () => {
     assert.equal(resp.status, 200);
     assert.equal(calls.length, 3, "Expected Groq key 1 (429), Groq key 2 (429), then Gemini success");
     assert.equal(resp.headers.get("X-Gateway-Provider"), "gemini");
-    assert.equal(resp.headers.get("X-Gateway-Model"), "gemini-2.5-flash");
+    assert.equal(resp.headers.get("X-Gateway-Model"), "gemini-3.8-flash");
     assert.equal(resp.headers.get("X-Gateway-Fallback-Count"), "2");
     assert.ok(resp.headers.get("X-Gateway-Latency-Ms") !== null);
 

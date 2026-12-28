@@ -119,7 +119,7 @@ class FastChatAndHardeningUnitTest {
             selectedModelId = IntelligentRouter.SUPER_MIXED_ENGINE_ID,
             rawPrompt = buildPrompt
         )
-        assertEquals("MULTI_PROVIDER_MOA", buildPlan.ensembleMode)
+        assertEquals("SEQUENTIAL_RELAY_REPAIR", buildPlan.ensembleMode)
         assertTrue(buildPlan.collaborators.size >= 2)
     }
 
