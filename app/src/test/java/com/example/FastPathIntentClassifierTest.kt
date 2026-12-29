@@ -7,6 +7,7 @@ import com.example.orchestration.ExecutionMode
 import com.example.orchestration.FastPathIntentClassifier
 import com.example.orchestration.TaskClassifier
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -95,5 +96,36 @@ class FastPathIntentClassifierTest {
             isCasualGreeting = true
         )
         assertEquals(ExecutionMode.FAST_CHAT, FastPathIntentClassifier.classify("hi there", greeting))
+    }
+
+    @Test
+    fun `isMediaFollowUpReference rejects fresh prompts and matches multilingual follow-ups`() {
+        val freshPrompts = listOf(
+            "generate a snowy mountain",
+            "create a cyberpunk city wallpaper",
+            "draw a peaceful river valley at dawn"
+        )
+        freshPrompts.forEach { prompt ->
+            assertFalse(
+                "Expected false for fresh prompt: $prompt",
+                FastPathIntentClassifier.isMediaFollowUpReference(prompt)
+            )
+        }
+
+        val followUpPrompts = listOf(
+            "এটার একটা ভিডিও বানাও",
+            "change the background of this image",
+            "animate this",
+            "remix that photo",
+            "একই ছবির রং বদলে দাও",
+            "इस फोटो का बैकग्राउंड बदल दो",
+            "etar ekta video banao"
+        )
+        followUpPrompts.forEach { prompt ->
+            assertTrue(
+                "Expected true for follow-up prompt: $prompt",
+                FastPathIntentClassifier.isMediaFollowUpReference(prompt)
+            )
+        }
     }
 }

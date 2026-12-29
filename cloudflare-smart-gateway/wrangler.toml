@@ -36,3 +36,13 @@ FIREBASE_PROJECT_ID = "sandeep-8cde3"
 #   RUNWAY_API_KEY
 #   SEEDANCE_API_KEY
 #   DASHSCOPE_API_KEY
+# Optional Multi-Voice Neural TTS Secrets (Workers AI MeloTTS works free with none):
+#   GOOGLE_TTS_API_KEY     (Google Cloud TTS Chirp 3: HD)
+#   ELEVENLABS_API_KEY     (ElevenLabs multilingual_v2 optional secondary)
+# Optional Cloudflare Workers Rate Limiting binding (uncomment when enabled in dashboard):
+# [[unsafe.bindings]]
+# name = "RATE_LIMITER"
+# type = "ratelimit"
+# namespace_id = "1001"
+# simple = { limit = 60, period = 60 }
+

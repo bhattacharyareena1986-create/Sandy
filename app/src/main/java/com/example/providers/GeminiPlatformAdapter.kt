@@ -253,12 +253,32 @@ class GeminiPlatformAdapter(
                 }
                 try {
                     call.execute().use { response ->
-                        if (!response.isSuccessful) {
+                    val activeResponse = if (
+                        response.code == 400 &&
+                        payload.has("safetySettings")
+                    ) {
+                        val errBody = response.body?.string().orEmpty()
+                        if (com.example.fusion.reliability.ApiSafetyConfig.isUnsupportedSafetySettingHttp400(400, errBody)) {
                             watchdogJob.cancel()
-                            val errBody = response.body?.string().orEmpty()
+                            val strippedPayload = JSONObject(payload.toString()).apply { remove("safetySettings") }
+                            val retryReq = httpRequest.newBuilder()
+                                .post(strippedPayload.toString().toRequestBody(jsonMediaType))
+                                .build()
+                            buildClient(timeouts).newCall(retryReq).execute()
+                        } else {
+                            watchdogJob.cancel()
                             throw mapHttpFailure(response.code, response.headers, errBody)
                         }
-                        val body = response.body ?: run {
+                    } else {
+                        response
+                    }
+                    activeResponse.use { finalResponse ->
+                        if (!finalResponse.isSuccessful) {
+                            watchdogJob.cancel()
+                            val errBody = finalResponse.body?.string().orEmpty()
+                            throw mapHttpFailure(finalResponse.code, finalResponse.headers, errBody)
+                        }
+                        val body = finalResponse.body ?: run {
                             watchdogJob.cancel()
                             throw ProviderException(
                                 httpCode = 500,
@@ -267,11 +287,14 @@ class GeminiPlatformAdapter(
                             )
                         }
 
-                        val contentType = response.header("Content-Type").orEmpty().lowercase()
+                        val contentType = finalResponse.header("Content-Type").orEmpty().lowercase()
                         val textBuffer = StringBuilder()
                         var promptTokens: Int? = null
                         var completionTokens: Int? = null
                         var returnedModelVersion: String? = null
+                        var lastFinishReason: String? = null
+                        var lastPromptBlockReason: String? = null
+                        var wasSafetyBlocked = false
 
                         if ("text/event-stream" in contentType || "stream" in contentType) {
                             val source: BufferedSource = body.source()
@@ -287,6 +310,9 @@ class GeminiPlatformAdapter(
                                 parsed.promptTokens?.let { promptTokens = it }
                                 parsed.completionTokens?.let { completionTokens = it }
                                 parsed.modelVersion?.let { returnedModelVersion = it }
+                                parsed.finishReason?.let { lastFinishReason = it }
+                                parsed.promptBlockReason?.let { lastPromptBlockReason = it }
+                                if (parsed.isSafetyBlocked) wasSafetyBlocked = true
                                 if (parsed.thoughtText.isNotEmpty()) {
                                     if (receivedFirstToken.compareAndSet(false, true)) {
                                         watchdogJob.cancel()
@@ -306,6 +332,9 @@ class GeminiPlatformAdapter(
                             promptTokens = parsed.promptTokens
                             completionTokens = parsed.completionTokens
                             returnedModelVersion = parsed.modelVersion
+                            lastFinishReason = parsed.finishReason
+                            lastPromptBlockReason = parsed.promptBlockReason
+                            wasSafetyBlocked = parsed.isSafetyBlocked
                             if (parsed.thoughtText.isNotEmpty()) {
                                 if (receivedFirstToken.compareAndSet(false, true)) {
                                     watchdogJob.cancel()
@@ -324,6 +353,17 @@ class GeminiPlatformAdapter(
                         watchdogJob.cancel()
                         val finalText = textBuffer.toString()
                         if (finalText.isBlank()) {
+                            if (wasSafetyBlocked) {
+                                val reasonDetail = lastPromptBlockReason ?: lastFinishReason ?: "SAFETY"
+                                throw ProviderException(
+                                    httpCode = 200,
+                                    isTransient = false,
+                                    isSafetyBlock = true,
+                                    finishReason = lastFinishReason,
+                                    promptBlockReason = lastPromptBlockReason,
+                                    message = "Google Gemini Platform stopped response due to upstream safety filter ($reasonDetail)."
+                                )
+                            }
                             throw ProviderException(
                                 httpCode = 500,
                                 isTransient = true,
@@ -341,10 +381,13 @@ class GeminiPlatformAdapter(
                                     latencyMs = System.currentTimeMillis() - start,
                                     appliedReasoningConfig = appliedCfg,
                                     serverReturnedModelId = returnedModelVersion ?: modelId,
-                                    rawServerModelId = returnedModelVersion
+                                    rawServerModelId = returnedModelVersion,
+                                    finishReason = lastFinishReason,
+                                    promptBlockReason = lastPromptBlockReason
                                 )
                             )
                         )
+                    }
                     }
                 } finally {
                     watchdogJob.cancel()
@@ -413,28 +456,29 @@ class GeminiPlatformAdapter(
             }
             try {
                 call.execute().use { response ->
-                    val bodyStr = response.body?.string().orEmpty()
+                    val firstBodyStr = if (!response.isSuccessful) response.body?.string().orEmpty() else ""
+                    if (
+                        response.code == 400 &&
+                        payload.has("safetySettings") &&
+                        com.example.fusion.reliability.ApiSafetyConfig.isUnsupportedSafetySettingHttp400(400, firstBodyStr)
+                    ) {
+                        val strippedPayload = JSONObject(payload.toString()).apply { remove("safetySettings") }
+                        val retryReq = httpRequest.newBuilder()
+                            .post(strippedPayload.toString().toRequestBody(jsonMediaType))
+                            .build()
+                        buildClient(resolveTimeouts(request)).newCall(retryReq).execute().use { retryResp ->
+                            val retryBody = retryResp.body?.string().orEmpty()
+                            if (!retryResp.isSuccessful) {
+                                throw mapHttpFailure(retryResp.code, retryResp.headers, retryBody)
+                            }
+                            return@withContext parseUnaryCompletionResult(retryBody, modelId, appliedCfg, start)
+                        }
+                    }
+                    val bodyStr = if (!response.isSuccessful) firstBodyStr else response.body?.string().orEmpty()
                     if (!response.isSuccessful) {
                         throw mapHttpFailure(response.code, response.headers, bodyStr)
                     }
-                    val parsed = parseGenerateContentChunk(JSONObject(bodyStr))
-                    if (parsed.text.isBlank()) {
-                        throw ProviderException(
-                            httpCode = 500,
-                            isTransient = true,
-                            message = "Google Gemini Platform returned an empty response."
-                        )
-                    }
-                    ProviderCompletionResult(
-                        text = parsed.text,
-                        promptTokens = parsed.promptTokens,
-                        completionTokens = parsed.completionTokens,
-                        quotaNote = QUOTA_UNAVAILABLE_MSG,
-                        latencyMs = System.currentTimeMillis() - start,
-                        appliedReasoningConfig = appliedCfg,
-                        serverReturnedModelId = parsed.modelVersion ?: modelId,
-                        rawServerModelId = parsed.modelVersion
-                    )
+                    parseUnaryCompletionResult(bodyStr, modelId, appliedCfg, start)
                 }
             } catch (e: CancellationException) {
                 call.cancel()
@@ -510,13 +554,11 @@ class GeminiPlatformAdapter(
         )
     ): JSONObject {
         val modelId = request.model.officialModelId.removePrefix("models/")
-        val effectiveRequestedEffort = if (
-            modelId.contains("neon", ignoreCase = true) &&
-            thinkingLevel.equals("MINIMAL", ignoreCase = true)
-        ) {
-            "MEDIUM"
-        } else {
-            thinkingLevel
+        val effectiveRequestedEffort = when {
+            modelId.contains("neon", ignoreCase = true) && thinkingLevel.equals("MINIMAL", ignoreCase = true) -> "MEDIUM"
+            (modelId.contains("carbon", ignoreCase = true) || modelId.contains("argon", ignoreCase = true)) &&
+                thinkingLevel.equals("MINIMAL", ignoreCase = true) -> "LOW"
+            else -> thinkingLevel
         }
         val sanitized = com.example.thinking.RequestParameterSanitizer.sanitize(
             provider = hostingProvider,
@@ -585,7 +627,50 @@ class GeminiPlatformAdapter(
             }
             put("contents", contents)
             put("generationConfig", genConfig)
+            if (com.example.fusion.reliability.ApiSafetyConfig.shouldAttachSafetySettings(hostingProvider, modelId)) {
+                val safetyThreshold = com.example.fusion.reliability.GeminiSafetyThreshold.fromRaw(request.geminiSafetyThreshold)
+                put("safetySettings", com.example.fusion.reliability.ApiSafetyConfig.buildSafetySettingsJsonArray(safetyThreshold))
+            }
         }
+    }
+
+    private fun parseUnaryCompletionResult(
+        bodyStr: String,
+        modelId: String,
+        appliedCfg: String,
+        start: Long
+    ): ProviderCompletionResult {
+        val parsed = parseGenerateContentChunk(JSONObject(bodyStr))
+        if (parsed.text.isBlank()) {
+            if (parsed.isSafetyBlocked) {
+                val reasonDetail = parsed.promptBlockReason ?: parsed.finishReason ?: "SAFETY"
+                throw ProviderException(
+                    httpCode = 200,
+                    isTransient = false,
+                    isSafetyBlock = true,
+                    finishReason = parsed.finishReason,
+                    promptBlockReason = parsed.promptBlockReason,
+                    message = "Google Gemini Platform stopped response due to upstream safety filter ($reasonDetail)."
+                )
+            }
+            throw ProviderException(
+                httpCode = 500,
+                isTransient = true,
+                message = "Google Gemini Platform returned an empty response."
+            )
+        }
+        return ProviderCompletionResult(
+            text = parsed.text,
+            promptTokens = parsed.promptTokens,
+            completionTokens = parsed.completionTokens,
+            quotaNote = QUOTA_UNAVAILABLE_MSG,
+            latencyMs = System.currentTimeMillis() - start,
+            appliedReasoningConfig = appliedCfg,
+            serverReturnedModelId = parsed.modelVersion ?: modelId,
+            rawServerModelId = parsed.modelVersion,
+            finishReason = parsed.finishReason,
+            promptBlockReason = parsed.promptBlockReason
+        )
     }
 
     /**
@@ -626,10 +711,14 @@ class GeminiPlatformAdapter(
         val thoughtText: String,
         val promptTokens: Int?,
         val completionTokens: Int?,
-        val modelVersion: String?
+        val modelVersion: String?,
+        val finishReason: String? = null,
+        val promptBlockReason: String? = null,
+        val isSafetyBlocked: Boolean = false
     )
 
     private fun parseGenerateContentChunk(root: JSONObject): ParsedChunk {
+        val blockInfo = com.example.fusion.reliability.ApiSafetyConfig.inspectGeminiResponseBlock(root)
         val candidates = root.optJSONArray("candidates") ?: JSONArray()
         val sb = StringBuilder()
         val thoughtSb = StringBuilder()
@@ -653,7 +742,16 @@ class GeminiPlatformAdapter(
         val pTok = usage?.takeIf { it.has("promptTokenCount") }?.optInt("promptTokenCount")
         val cTok = usage?.takeIf { it.has("candidatesTokenCount") }?.optInt("candidatesTokenCount")
         val ver = root.optString("modelVersion", "").takeIf { it.isNotBlank() }
-        return ParsedChunk(sb.toString(), thoughtSb.toString(), pTok, cTok, ver)
+        return ParsedChunk(
+            text = sb.toString(),
+            thoughtText = thoughtSb.toString(),
+            promptTokens = pTok,
+            completionTokens = cTok,
+            modelVersion = ver,
+            finishReason = blockInfo.finishReason,
+            promptBlockReason = blockInfo.promptBlockReason,
+            isSafetyBlocked = blockInfo.isBlocked
+        )
     }
 
     private fun mapHttpFailure(code: Int, headers: okhttp3.Headers, rawBody: String): ProviderException {
@@ -666,6 +764,16 @@ class GeminiPlatformAdapter(
         val detail = parsedMsg.ifBlank { "HTTP $code from Google Gemini Platform" }
 
         return when (code) {
+            400 -> {
+                val safetyCheck = com.example.fusion.reliability.ResponseSafetyHandler.inspectHttpError(400, rawBody)
+                ProviderException(
+                    httpCode = 400,
+                    isTransient = false,
+                    isSafetyBlock = safetyCheck.isBlocked,
+                    finishReason = if (safetyCheck.isBlocked) safetyCheck.rawReason else null,
+                    message = "Gemini Platform rejected request (400): $detail"
+                )
+            }
             401 -> ProviderException(
                 httpCode = 401,
                 isAuthFailure = true,

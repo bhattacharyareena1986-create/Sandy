@@ -20,6 +20,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.withContext
+import com.example.branding.ServerBranding
+import com.example.voice.CloudVoiceLibrary
+import com.example.voice.CloudVoicePersona
+import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -88,7 +92,9 @@ data class GatewayVerificationResult(
     val stageName: String? = null,
     val message: String,
     val httpCode: Int? = null,
-    val latencyMs: Long = 0L
+    val latencyMs: Long = 0L,
+    val brandName: String = ServerBranding.SERVER_BRAND_NAME,
+    val serverVersion: String = ServerBranding.SERVER_VERSION
 ) {
     fun formatFailureHeadline(): String {
         val stage = failedStage
@@ -141,7 +147,29 @@ data class GatewayHealthResult(
     val freeTierOnly: Boolean = true,
     val unlimitedFreeAccess: Boolean = true,
     val syncedModelsCount: Int = 0,
-    val rejectedPaidCount: Int = 0
+    val rejectedPaidCount: Int = 0,
+    val brandName: String = ServerBranding.SERVER_BRAND_NAME,
+    val serverVersion: String = ServerBranding.SERVER_VERSION
+)
+
+data class GatewayKeyPoolEntry(
+    val provider: String,
+    val configured: Boolean,
+    val totalKeys: Int,
+    val healthyKeys: Int,
+    val coolingDownKeys: Int,
+    val avgLatencyMs: Long? = null,
+    val healthScore: Int = 0
+)
+
+data class GatewayKeyPoolSnapshot(
+    val ok: Boolean,
+    val brandName: String = ServerBranding.SERVER_BRAND_NAME,
+    val activeProviderCount: Int = 0,
+    val totalHealthyKeys: Int = 0,
+    val providers: List<GatewayKeyPoolEntry> = emptyList(),
+    val latencyMs: Long = 0L,
+    val message: String = ""
 )
 
 data class ProviderTelemetrySnapshot(
@@ -439,6 +467,10 @@ open class SmartGatewayAdapter(
                 }
                 val freeOnly = json?.optBoolean("free_tier_only", true) ?: true
                 val unlimitedFree = json?.optBoolean("unlimited_free_access", true) ?: true
+                val brandName = json?.optString("brand_name")?.takeIf { it.isNotBlank() }
+                    ?: ServerBranding.SERVER_BRAND_NAME
+                val serverVersion = json?.optString("version")?.takeIf { it.isNotBlank() }
+                    ?: ServerBranding.SERVER_VERSION
                 if (configuredMap.values.any { it }) {
                     verifiedGatewayProviders = configuredMap
                 }
@@ -449,7 +481,9 @@ open class SmartGatewayAdapter(
                     httpCode = resp.code,
                     configuredProviders = configuredMap,
                     freeTierOnly = freeOnly,
-                    unlimitedFreeAccess = unlimitedFree
+                    unlimitedFreeAccess = unlimitedFree,
+                    brandName = brandName,
+                    serverVersion = serverVersion
                 )
             }
         } catch (err: Exception) {
@@ -460,6 +494,127 @@ open class SmartGatewayAdapter(
                 latencyMs = System.currentTimeMillis() - start
             )
         }
+    }
+
+    /**
+     * Silent connection-pool warm-up ping (`HEAD /v1/health`) to pre-establish TLS/HTTP2 sockets
+     * so the user's first AI prompt, key check, or voice request responds instantaneously.
+     */
+    suspend fun warmUpConnection(): Long = withContext(Dispatchers.IO) {
+        val base = normalizedBaseUrl()
+        if (!AppPreferences.isValidGatewayUrl(base)) return@withContext -1L
+        val start = System.currentTimeMillis()
+        val fastClient = client.newBuilder()
+            .callTimeout(6, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .build()
+        val req = Request.Builder()
+            .url("$base/v1/health")
+            .head()
+            .build()
+        runCatching {
+            fastClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) System.currentTimeMillis() - start else -1L
+            }
+        }.getOrDefault(-1L)
+    }
+
+    /**
+     * Fetches zero-secret key pool health telemetry (`GET /v1/keys/pool?provider=...`).
+     */
+    suspend fun fetchKeyPoolStatus(provider: String = "all"): GatewayKeyPoolSnapshot = withContext(Dispatchers.IO) {
+        val base = normalizedBaseUrl()
+        if (!AppPreferences.isValidGatewayUrl(base)) {
+            return@withContext GatewayKeyPoolSnapshot(ok = false, message = "Invalid gateway URL.")
+        }
+        val cred = resolveCredential(forceRefresh = false)
+            ?: return@withContext GatewayKeyPoolSnapshot(ok = false, message = "Sign in or configure gateway token first.")
+        val start = System.currentTimeMillis()
+        val fastClient = client.newBuilder()
+            .callTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .build()
+        val safeProvider = provider.trim().lowercase().ifBlank { "all" }
+        val req = Request.Builder()
+            .url("$base/v1/keys/pool?provider=$safeProvider")
+            .applyGatewayHeaders(cred.token, accept = "application/json")
+            .get()
+            .build()
+        try {
+            fastClient.newCall(req).execute().use { resp ->
+                val latency = System.currentTimeMillis() - start
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    return@withContext GatewayKeyPoolSnapshot(
+                        ok = false,
+                        latencyMs = latency,
+                        message = describeGatewayFailure(resp.code, raw)
+                    )
+                }
+                val json = JSONObject(raw)
+                val arr = json.optJSONArray("providers") ?: JSONArray()
+                val entries = buildList {
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        add(
+                            GatewayKeyPoolEntry(
+                                provider = obj.optString("provider"),
+                                configured = obj.optBoolean("configured", false),
+                                totalKeys = obj.optInt("total_keys", 0),
+                                healthyKeys = obj.optInt("healthy_keys", 0),
+                                coolingDownKeys = obj.optInt("cooling_down_keys", 0),
+                                avgLatencyMs = obj.takeIf { it.has("avg_latency_ms") && !it.isNull("avg_latency_ms") }
+                                    ?.optLong("avg_latency_ms"),
+                                healthScore = obj.optInt("health_score", 0)
+                            )
+                        )
+                    }
+                }
+                GatewayKeyPoolSnapshot(
+                    ok = true,
+                    brandName = json.optString("brand_name").ifBlank { ServerBranding.SERVER_BRAND_NAME },
+                    activeProviderCount = json.optInt("active_provider_count", entries.count { it.configured }),
+                    totalHealthyKeys = json.optInt("total_healthy_keys", entries.sumOf { it.healthyKeys }),
+                    providers = entries,
+                    latencyMs = latency,
+                    message = "OK"
+                )
+            }
+        } catch (err: Exception) {
+            if (err is kotlinx.coroutines.CancellationException) throw err
+            GatewayKeyPoolSnapshot(
+                ok = false,
+                latencyMs = System.currentTimeMillis() - start,
+                message = err.localizedMessage ?: "Failed to fetch key pool status."
+            )
+        }
+    }
+
+    /**
+     * Fetches the curated Cloud Neural Voice Library (`GET /v1/voices`), falling back cleanly to the
+     * built-in catalog when offline or unauthenticated.
+     */
+    suspend fun fetchVoiceLibrary(): List<CloudVoicePersona> = withContext(Dispatchers.IO) {
+        val base = normalizedBaseUrl()
+        val cred = resolveCredential(forceRefresh = false)
+        if (!AppPreferences.isValidGatewayUrl(base) || cred == null) {
+            return@withContext CloudVoiceLibrary.DEFAULT_VOICES
+        }
+        val fastClient = client.newBuilder()
+            .callTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .build()
+        val req = Request.Builder()
+            .url("$base/v1/voices")
+            .applyGatewayHeaders(cred.token, accept = "application/json")
+            .get()
+            .build()
+        runCatching {
+            fastClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use CloudVoiceLibrary.DEFAULT_VOICES
+                CloudVoiceLibrary.parseRemoteVoicesJson(resp.body?.string().orEmpty())
+            }
+        }.getOrDefault(CloudVoiceLibrary.DEFAULT_VOICES)
     }
 
     /**
@@ -614,6 +769,10 @@ open class SmartGatewayAdapter(
                             configuredProviders = configuredMap,
                             workersAiBound = workersAiBound,
                             liveProbeResults = liveProbes,
+                            brandName = json?.optString("brand_name")?.takeIf { it.isNotBlank() }
+                                ?: ServerBranding.SERVER_BRAND_NAME,
+                            serverVersion = json?.optString("version")?.takeIf { it.isNotBlank() }
+                                ?: ServerBranding.SERVER_VERSION,
                             failedStage = when {
                                 !nonceValid -> 1
                                 !liveProbeOk -> 4
@@ -800,6 +959,7 @@ open class SmartGatewayAdapter(
                     var promptTokens: Int? = null
                     var completionTokens: Int? = null
                     var returnedModel: String? = headers.model
+                    var lastFinishReason: String? = null
 
                     BufferedReader(InputStreamReader(body.byteStream(), Charsets.UTF_8)).use { reader ->
                         var line = reader.readLine()
@@ -820,7 +980,13 @@ open class SmartGatewayAdapter(
                                             if (usage.has("completion_tokens")) completionTokens = usage.optInt("completion_tokens")
                                         }
                                         val choices = chunk.optJSONArray("choices")
-                                        val delta = choices?.optJSONObject(0)?.optJSONObject("delta")
+                                        val firstChoice = choices?.optJSONObject(0)
+                                        val finishReason = firstChoice?.optString("finish_reason")
+                                            ?.takeIf { it.isNotBlank() && it != "null" }
+                                        if (finishReason != null) {
+                                            lastFinishReason = finishReason
+                                        }
+                                        val delta = firstChoice?.optJSONObject("delta")
                                         val explicitReasoning = extractReasoningText(delta)
                                         if (explicitReasoning.isNotEmpty()) {
                                             trySend(ProviderStreamEvent.ThinkingDelta(explicitReasoning))
@@ -850,6 +1016,23 @@ open class SmartGatewayAdapter(
                     if (tail.text.isNotEmpty()) {
                         fullText.append(tail.text)
                         trySend(ProviderStreamEvent.TextDelta(tail.text))
+                    }
+
+                    val safetyInspection = com.example.fusion.reliability.ResponseSafetyHandler.inspectOpenAiChoiceFinishReason(
+                        lastFinishReason
+                    )
+                    if (safetyInspection.isBlocked && fullText.isBlank()) {
+                        close(
+                            ProviderException(
+                                httpCode = 200,
+                                isTransient = false,
+                                isSafetyBlock = true,
+                                finishReason = lastFinishReason,
+                                isGatewayFallbackEligible = false,
+                                message = "Response stopped by upstream content filter (${lastFinishReason ?: "SAFETY"})."
+                            )
+                        )
+                        return@use true
                     }
 
                     val totalLatency = if (headers.latencyMs > 0L) headers.latencyMs else (System.currentTimeMillis() - startMs)
@@ -884,6 +1067,7 @@ open class SmartGatewayAdapter(
                                 appliedReasoningConfig = appliedReasoning,
                                 serverReturnedModelId = headers.model ?: returnedModel,
                                 rawServerModelId = returnedModel,
+                                finishReason = lastFinishReason,
                                 gatewayProvider = headers.provider,
                                 gatewayModel = headers.model,
                                 gatewayFallbackCount = headers.fallbackCount,
@@ -962,27 +1146,47 @@ open class SmartGatewayAdapter(
                                     return@use null
                                 }
                             }
+                            val httpSafetyCheck = com.example.fusion.reliability.ResponseSafetyHandler.inspectHttpError(resp.code, raw)
                             throw ProviderException(
                                 httpCode = resp.code,
                                 isRateLimit = resp.code == 429,
                                 isAuthFailure = resp.code == 401 || resp.code == 403,
-                                isTransient = resp.code >= 500 || resp.code == 429,
-                                isGatewayFallbackEligible = isFallbackEligibleStatus(resp.code, raw),
+                                isTransient = !httpSafetyCheck.isBlocked && (resp.code >= 500 || resp.code == 429),
+                                isSafetyBlock = httpSafetyCheck.isBlocked,
+                                finishReason = httpSafetyCheck.rawReason,
+                                isGatewayFallbackEligible = !httpSafetyCheck.isBlocked && isFallbackEligibleStatus(resp.code, raw),
                                 message = describeGatewayFailure(resp.code, raw)
                             )
                         }
                         val json = JSONObject(raw)
                         val choices = json.optJSONArray("choices")
-                        val message = choices?.optJSONObject(0)?.optJSONObject("message")
+                        val firstChoice = choices?.optJSONObject(0)
+                        val finishReason = firstChoice?.optString("finish_reason")
+                            ?.takeIf { it.isNotBlank() && it != "null" }
+                        val message = firstChoice?.optJSONObject("message")
                         val rawText = message?.optString("content").orEmpty()
                         val splitter = InlineThinkStreamSplitter()
                         val piece = splitter.process(rawText)
                         val tail = splitter.flush()
                         val text = piece.text + tail.text
 
+                        val safetyInspection = com.example.fusion.reliability.ResponseSafetyHandler.inspectOpenAiChoiceFinishReason(
+                            finishReason
+                        )
+                        if (safetyInspection.isBlocked && text.isBlank()) {
+                            throw ProviderException(
+                                httpCode = 200,
+                                isTransient = false,
+                                isSafetyBlock = true,
+                                finishReason = finishReason,
+                                isGatewayFallbackEligible = false,
+                                message = "Response stopped by upstream content filter (${finishReason ?: "SAFETY"})."
+                            )
+                        }
+
                         val usage = json.optJSONObject("usage")
                         val promptTokens = usage?.takeIf { it.has("prompt_tokens") }?.optInt("prompt_tokens")
-                            ?: estimateTokens(request.prompt + request.systemInstruction.orEmpty())
+                            ?: estimateTokens(request.prompt + (request.systemInstruction.orEmpty()))
                         val completionTokens = usage?.takeIf { it.has("completion_tokens") }?.optInt("completion_tokens")
                             ?: estimateTokens(text)
                         val returnedModel = json.optString("model").takeIf { it.isNotBlank() }
@@ -1016,6 +1220,7 @@ open class SmartGatewayAdapter(
                             appliedReasoningConfig = appliedReasoning,
                             serverReturnedModelId = headers.model ?: returnedModel,
                             rawServerModelId = returnedModel,
+                            finishReason = finishReason,
                             gatewayProvider = headers.provider,
                             gatewayModel = headers.model,
                             gatewayFallbackCount = headers.fallbackCount,
@@ -1432,13 +1637,20 @@ open class SmartGatewayAdapter(
             return parsed
         }
 
-        fun defaultGatewayClient(): OkHttpClient = OkHttpClient.Builder()
-            .connectTimeout(10, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
-            .writeTimeout(20, TimeUnit.SECONDS)
-            .callTimeout(45, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(true)
-            .build()
+        private val sharedGatewayPool = ConnectionPool(8, 5, TimeUnit.MINUTES)
+
+        private val sharedOkHttpClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectionPool(sharedGatewayPool)
+                .connectTimeout(6, TimeUnit.SECONDS)
+                .readTimeout(20, TimeUnit.SECONDS)
+                .writeTimeout(20, TimeUnit.SECONDS)
+                .callTimeout(45, TimeUnit.SECONDS)
+                .retryOnConnectionFailure(true)
+                .build()
+        }
+
+        fun defaultGatewayClient(): OkHttpClient = sharedOkHttpClient
 
         fun parseTelemetryHeaders(
             headerLookup: (String) -> String?,

@@ -30,7 +30,20 @@ import java.util.concurrent.atomic.AtomicLong
  */
 class QaAccessibilityService : AccessibilityService() {
 
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        com.example.automation.ScopedAgentSessionBridge.attachService(this)
+    }
+
+    override fun onDestroy() {
+        com.example.automation.ScopedAgentSessionBridge.detachService()
+        super.onDestroy()
+    }
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        if (event != null && com.example.automation.ScopedAgentSessionBridge.isAgentActive()) {
+            com.example.automation.ScopedAgentSessionBridge.onWindowEvent(event)
+        }
         if (event == null || !QaEventSessionBridge.isRecordingActive()) return
 
         val type = when (event.eventType) {

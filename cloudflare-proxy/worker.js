@@ -1,5 +1,10 @@
 /**
- * Cloudflare Worker Smart Proxy for SUPER MIXED MULTI MODEL ($0.00 Free Tier).
+ * @deprecated CONSOLIDATED INTO `cloudflare-smart-gateway/` (Apex AI Smart Gateway v2.0.0).
+ * All routes including `/v1/audio/speech` (multi-voice neural TTS + MeloTTS fallback) and
+ * Workers AI Llama fallback are now served by `cloudflare-smart-gateway/src/index.ts`.
+ * Keep this file only for historical reference; deploy from `cloudflare-smart-gateway/`.
+ *
+ * Legacy Cloudflare Worker Smart Proxy for SUPER MIXED MULTI MODEL ($0.00 Free Tier).
  * Powers:
  *   - LUMINA APEX-X  : POST /v1/images/generations (FLUX.1-Schnell -> FLUX.2-Klein-4B -> Leonardo Phoenix 1.0)
  *   - CHRONOS APEX-V : POST /v1/audio/speech       (@cf/myshell-ai/melotts free TTS boost)

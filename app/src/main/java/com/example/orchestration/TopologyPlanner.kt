@@ -164,3 +164,70 @@ object TopologyPlanner {
         return pool.firstOrNull { it.internalId !in excludedIds } ?: fallback
     }
 }
+
+/**
+ * Deterministic post-stream quality gate for FAST_CASCADE fast-path responses.
+ * Flags empty, boilerplate-refusal, unclosed code-fence, or truncated outputs so
+ * EnsembleCoordinator performs at most ONE sequential escalation to a different provider.
+ */
+object FastCascadeQualityGate {
+
+    private val REFUSAL_SIGNATURES = listOf(
+        "as an ai language model",
+        "as an ai",
+        "i don't have access",
+        "i do not have access",
+        "i cannot fulfill",
+        "i am unable to",
+        "i'm unable to",
+        "error generating response",
+        "rate limit exceeded"
+    )
+
+    private val CODE_OR_DEBUG_INTENT_REGEX = Regex(
+        "\\b(kotlin|python|java|javascript|typescript|html|compose|function|class|debug|stacktrace|code)\\b",
+        RegexOption.IGNORE_CASE
+    )
+
+    /**
+     * Returns a non-null escalation reason when the fast response is blank, truncated,
+     * has an unclosed code fence, or contains boilerplate refusal; returns null when healthy.
+     */
+    fun needsEscalation(prompt: String, response: String): String? {
+        val trimmed = response.trim()
+        if (trimmed.isEmpty()) return "blank response"
+
+        val promptTrimmed = prompt.trim()
+        if (promptTrimmed.length > 25 && trimmed.length < 12) {
+            return "response too short (${trimmed.length} chars) for prompt"
+        }
+
+        val lower = trimmed.lowercase()
+        if (REFUSAL_SIGNATURES.any { sig -> lower.contains(sig) } && trimmed.length < 320) {
+            return "generic refusal/error boilerplate"
+        }
+
+        val promptWords = promptTrimmed.split(Regex("\\s+")).count { it.isNotBlank() }
+        if (promptWords >= 18 && trimmed.length < 60) {
+            return "under-elaborated response for complex prompt"
+        }
+
+        val fenceCount = Regex("```").findAll(trimmed).count()
+        if (fenceCount % 2 != 0) {
+            return "unclosed triple-backtick code block"
+        }
+
+        if (CODE_OR_DEBUG_INTENT_REGEX.containsMatchIn(promptTrimmed) &&
+            trimmed.length < 80 &&
+            "```" !in trimmed
+        ) {
+            return "incomplete coding answer"
+        }
+
+        if ((trimmed.endsWith("...") || trimmed.endsWith("…")) && trimmed.length < 300) {
+            return "mid-sentence truncation marker"
+        }
+
+        return null
+    }
+}

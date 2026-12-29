@@ -348,6 +348,17 @@ class SuperMixedEngine(
             safePrompt
         }
 
+        val intentCalibration = com.example.fusion.reliability.IntentCalibrationEngine.classify(safePrompt)
+        val combinedExtraDirective = com.example.fusion.reliability.AssistantToneConfig.appendToSystemInstruction(
+            baseInstruction = listOfNotNull(
+                memoryBlock,
+                engineDirective,
+                intentCalibration.systemDirective,
+                studioControls.presetSystemDirective.trim().takeIf { it.isNotEmpty() },
+                studioControls.customSystemInstructions.trim().takeIf { it.isNotEmpty() }?.let { "USER SYSTEM INSTRUCTIONS:\n$it" }
+            ).joinToString("\n\n"),
+            compactForLiveVoice = false
+        )
         emitAll(
             coordinator.execute(
                 prompt = effectivePrompt,
@@ -360,12 +371,7 @@ class SuperMixedEngine(
                 targetFramework = targetFramework,
                 workspaceFileCount = workspaceFileCount,
                 selectedEngineLabel = engineLabel,
-                extraSystemDirective = listOfNotNull(
-                    memoryBlock,
-                    engineDirective,
-                    studioControls.presetSystemDirective.trim().takeIf { it.isNotEmpty() },
-                    studioControls.customSystemInstructions.trim().takeIf { it.isNotEmpty() }?.let { "USER SYSTEM INSTRUCTIONS:\n$it" }
-                ).joinToString("\n\n"),
+                extraSystemDirective = combinedExtraDirective,
                 redactionsApplied = preparedContext.redactionsApplied,
                 engineOverrides = engineOverrides,
                 selectedModelId = selectedModelId,

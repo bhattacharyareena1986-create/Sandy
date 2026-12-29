@@ -74,43 +74,215 @@ export interface FailoverRuntimeOptions {
   verificationHeaders?: Record<string, string>;
 }
 
+export interface KeyPoolHealthSummary {
+  provider: ProviderKey;
+  total_keys: number;
+  healthy_keys: number;
+  cooling_down_keys: number;
+  avg_latency_ms: number | null;
+  health_score: number;
+}
+
+/**
+ * Parses upstream Retry-After header (seconds or HTTP date) and clamps to 30s..90s for 429 circuit breaking.
+ */
+export function parseRetryAfterMs(headerValue: string | null | undefined, defaultMs = 60_000, nowMs = Date.now()): number {
+  if (!headerValue) return defaultMs;
+  const trimmed = headerValue.trim();
+  const asSeconds = Number(trimmed);
+  if (Number.isFinite(asSeconds) && asSeconds > 0) {
+    return Math.min(90_000, Math.max(30_000, Math.round(asSeconds * 1_000)));
+  }
+  const asDate = Date.parse(trimmed);
+  if (Number.isFinite(asDate)) {
+    const delta = asDate - nowMs;
+    if (delta > 0) {
+      return Math.min(90_000, Math.max(30_000, Math.round(delta)));
+    }
+  }
+  return defaultMs;
+}
+
 class KeyCooldownStore {
   private readonly cooldownUntil = new Map<string, number>();
+  private readonly ewmaLatencyMs = new Map<string, number>();
   private readonly rrCounters = new Map<ProviderKey, number>();
+  private readonly ewmaAlpha = 0.3;
+
+  private slotKey(provider: ProviderKey, keyIndex: number): string {
+    return `${provider}:${keyIndex}`;
+  }
 
   isCoolingDown(provider: ProviderKey, keyIndex: number, nowMs: number): boolean {
-    const until = this.cooldownUntil.get(`${provider}:${keyIndex}`) ?? 0;
+    const until = this.cooldownUntil.get(this.slotKey(provider, keyIndex)) ?? 0;
     return until > nowMs;
   }
 
-  markCooldown(provider: ProviderKey, keyIndex: number, status: number, nowMs: number): void {
+  recordLatency(provider: ProviderKey, keyIndex: number, latencyMs: number): void {
+    if (!Number.isFinite(latencyMs) || latencyMs < 0) return;
+    const key = this.slotKey(provider, keyIndex);
+    const prev = this.ewmaLatencyMs.get(key);
+    const next = prev === undefined
+      ? latencyMs
+      : prev * (1 - this.ewmaAlpha) + latencyMs * this.ewmaAlpha;
+    this.ewmaLatencyMs.set(key, Math.round(next));
+  }
+
+  getEwmaLatency(provider: ProviderKey, keyIndex: number): number | null {
+    const val = this.ewmaLatencyMs.get(this.slotKey(provider, keyIndex));
+    return val === undefined ? null : val;
+  }
+
+  markCooldown(
+    provider: ProviderKey,
+    keyIndex: number,
+    status: number,
+    nowMs: number,
+    retryAfterHeader?: string | null
+  ): void {
     const durationMs =
       status === 429
-        ? 60_000
+        ? parseRetryAfterMs(retryAfterHeader, 60_000, nowMs)
         : status === 401 || status === 402 || status === 403
           ? 300_000
           : 20_000;
-    this.cooldownUntil.set(`${provider}:${keyIndex}`, nowMs + durationMs);
+    this.cooldownUntil.set(this.slotKey(provider, keyIndex), nowMs + durationMs);
   }
 
   orderKeyIndices(provider: ProviderKey, totalKeys: number, nowMs: number): number[] {
     if (totalKeys <= 0) return [];
     const start = (this.rrCounters.get(provider) ?? 0) % totalKeys;
     this.rrCounters.set(provider, (start + 1) % totalKeys);
-    const ordered: number[] = [];
+    const ordered: Array<{ idx: number; rrPos: number; latency: number | null }> = [];
     for (let offset = 0; offset < totalKeys; offset++) {
-      ordered.push((start + offset) % totalKeys);
+      const idx = (start + offset) % totalKeys;
+      if (!this.isCoolingDown(provider, idx, nowMs)) {
+        ordered.push({ idx, rrPos: offset, latency: this.getEwmaLatency(provider, idx) });
+      }
     }
-    return ordered.filter((idx) => !this.isCoolingDown(provider, idx, nowMs));
+    ordered.sort((a, b) => {
+      if (a.latency !== null && b.latency !== null) {
+        if (Math.abs(a.latency - b.latency) > 75) return a.latency - b.latency;
+      }
+      return a.rrPos - b.rrPos;
+    });
+    return ordered.map((e) => e.idx);
+  }
+
+  getKeyHealthSummary(provider: ProviderKey, totalKeys: number, nowMs: number): KeyPoolHealthSummary {
+    if (totalKeys <= 0) {
+      return {
+        provider,
+        total_keys: 0,
+        healthy_keys: 0,
+        cooling_down_keys: 0,
+        avg_latency_ms: null,
+        health_score: 0
+      };
+    }
+    let cooling = 0;
+    let latencySum = 0;
+    let latencyCount = 0;
+    for (let i = 0; i < totalKeys; i++) {
+      if (this.isCoolingDown(provider, i, nowMs)) cooling += 1;
+      const lat = this.getEwmaLatency(provider, i);
+      if (lat !== null) {
+        latencySum += lat;
+        latencyCount += 1;
+      }
+    }
+    const healthy = Math.max(0, totalKeys - cooling);
+    const avgLatency = latencyCount > 0 ? Math.round(latencySum / latencyCount) : null;
+    const availabilityRatio = healthy / totalKeys;
+    const latencyPenalty = avgLatency === null ? 0 : Math.min(25, Math.max(0, Math.round((avgLatency - 400) / 160)));
+    const score = healthy === 0 ? 0 : Math.max(5, Math.min(100, Math.round(availabilityRatio * 100) - latencyPenalty));
+    return {
+      provider,
+      total_keys: totalKeys,
+      healthy_keys: healthy,
+      cooling_down_keys: cooling,
+      avg_latency_ms: avgLatency,
+      health_score: score
+    };
   }
 
   clearAll(): void {
     this.cooldownUntil.clear();
+    this.ewmaLatencyMs.clear();
     this.rrCounters.clear();
   }
 }
 
 export const sharedCooldownStore = new KeyCooldownStore();
+
+const WORKERS_AI_CHAT_FALLBACK_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast";
+
+async function tryWorkersAiChatFallback(
+  body: ChatCompletionRequestBody,
+  env: GatewayEnv,
+  startMs: number,
+  nowFn: () => number,
+  fallbackCount: number,
+  vHeaders: Record<string, string>
+): Promise<Response | null> {
+  if (!env.AI || typeof env.AI.run !== "function") return null;
+  try {
+    const normalizedMessages = body.messages.map((m) => ({
+      role: m.role,
+      content: typeof m.content === "string"
+        ? m.content
+        : Array.isArray(m.content)
+          ? m.content
+              .map((part) => (part && typeof part === "object" && "text" in part ? String((part as { text?: unknown }).text ?? "") : ""))
+              .join("\n")
+          : String(m.content ?? "")
+    }));
+    const raw = (await env.AI.run(WORKERS_AI_CHAT_FALLBACK_MODEL, {
+      messages: normalizedMessages,
+      max_tokens: typeof body.max_tokens === "number" ? Math.min(body.max_tokens, 2048) : 1024
+    })) as { response?: unknown; text?: unknown } | string | null;
+    const text =
+      typeof raw === "string"
+        ? raw
+        : raw && typeof raw.response === "string"
+          ? raw.response
+          : raw && typeof raw.text === "string"
+            ? raw.text
+            : "";
+    if (!text.trim()) return null;
+    const latencyMs = Math.max(0, nowFn() - startMs);
+    return jsonResponse(
+      {
+        id: `chatcmpl-cf-${Date.now()}`,
+        object: "chat.completion",
+        created: Math.floor(nowFn() / 1000),
+        model: WORKERS_AI_CHAT_FALLBACK_MODEL,
+        choices: [
+          {
+            index: 0,
+            message: { role: "assistant", content: text },
+            finish_reason: "stop"
+          }
+        ]
+      },
+      200,
+      {
+        ...vHeaders,
+        "X-Gateway-Provider": "cloudflare_workers_ai",
+        "X-Upstream-Provider": "cloudflare_workers_ai",
+        "X-Actual-Provider": "cloudflare_workers_ai",
+        "X-Gateway-Model": WORKERS_AI_CHAT_FALLBACK_MODEL,
+        "X-Upstream-Model": WORKERS_AI_CHAT_FALLBACK_MODEL,
+        "X-Actual-Model": WORKERS_AI_CHAT_FALLBACK_MODEL,
+        "X-Gateway-Fallback-Count": String(fallbackCount + 1),
+        "X-Gateway-Latency-Ms": String(latencyMs),
+        "X-Gateway-Cache-Status": "WORKERS_AI_FALLBACK"
+      }
+    );
+  } catch {
+    return null;
+  }
+}
 
 function hasRequestedReasoning(body: ChatCompletionRequestBody): boolean {
   const hasStr =
@@ -154,9 +326,14 @@ export async function handleChatCompletionsWithFailover(
 
   const configuredProviders = listConfiguredProviders(env);
   if (configuredProviders.length === 0) {
+    if (body.strict_provider !== true && body.stream !== true) {
+      const cfFallback = await tryWorkersAiChatFallback(body, env, startMs, nowFn, 0, vHeaders);
+      if (cfFallback) return cfFallback;
+    }
     return jsonResponse(
       {
         error: {
+          code: "KEY_POOL_EXHAUSTED",
           message: "No upstream provider API keys configured in Wrangler secrets.",
           type: "configuration_error"
         }
@@ -314,6 +491,7 @@ export async function handleChatCompletionsWithFailover(
 
           if (upstream.ok) {
             const latencyMs = Math.max(0, nowFn() - startMs);
+            cooldownStore.recordLatency(candidate.provider, keyIndex, latencyMs);
             const cfCacheStatus =
               upstream.headers.get("cf-cache-status") ??
               upstream.headers.get("cf-aig-cache-status") ??
@@ -412,11 +590,12 @@ export async function handleChatCompletionsWithFailover(
             break; // Exit key loop immediately to try next model/provider
           }
 
+          const retryAfterHeader = upstream.headers.get("Retry-After");
           // Cancel failed body immediately to free Cloudflare's 6-connection slot.
           await upstream.body?.cancel().catch(() => {});
 
           if (RETRYABLE_HTTP_STATUSES.has(errStatus)) {
-            cooldownStore.markCooldown(candidate.provider, keyIndex, errStatus, nowFn());
+            cooldownStore.markCooldown(candidate.provider, keyIndex, errStatus, nowFn(), retryAfterHeader);
             failureNotes.push(`${candidate.provider}[k${keyIndex}]: HTTP ${errStatus}`);
             candidateFailures.push({
               provider: candidate.provider,
@@ -477,9 +656,11 @@ export async function handleChatCompletionsWithFailover(
   }
 
   if (strictProvider && requestedProvider) {
+    const saw429 = candidateFailures.some((f) => f.status === 429);
     return jsonResponse(
       {
         error: {
+          code: saw429 ? "UPSTREAM_RATE_LIMITED" : "KEY_POOL_EXHAUSTED",
           message: redactSecrets(
             `Requested provider '${requestedProvider}' failed on the Smart Gateway (${failureNotes.join("; ")}).`,
             secrets
@@ -499,9 +680,16 @@ export async function handleChatCompletionsWithFailover(
     );
   }
 
+  if (body.stream !== true) {
+    const cfFallback = await tryWorkersAiChatFallback(body, env, startMs, nowFn, fallbackCount, vHeaders);
+    if (cfFallback) return cfFallback;
+  }
+
+  const sawRateLimit = candidateFailures.some((f) => f.status === 429);
   return jsonResponse(
     {
       error: {
+        code: sawRateLimit ? "UPSTREAM_RATE_LIMITED" : "KEY_POOL_EXHAUSTED",
         message: redactSecrets(
           `All configured free-tier providers failed (${failureNotes.join("; ")}).`,
           secrets
@@ -725,13 +913,15 @@ export async function handleSuperMixedParallel(
             const rawText = await upstream.text().catch(() => "");
             if (upstream.ok) {
               const content = extractChatContent(rawText);
+              const reqLatencyMs = Math.max(0, nowFn() - pStart);
               if (content.trim().length > 0) {
+                cooldownStore.recordLatency(candidate.provider, keyIndex, reqLatencyMs);
                 return {
                   provider: candidate.provider,
                   model: candidate.modelId,
                   ok: true,
                   http_status: upstream.status,
-                  latency_ms: Math.max(0, nowFn() - pStart),
+                  latency_ms: reqLatencyMs,
                   reasoning_applied: currentBuilt.reasoningApplied,
                   content
                 };
@@ -761,7 +951,13 @@ export async function handleSuperMixedParallel(
               secrets
             );
             if (RETRYABLE_HTTP_STATUSES.has(lastStatus)) {
-              cooldownStore.markCooldown(candidate.provider, keyIndex, lastStatus, nowFn());
+              cooldownStore.markCooldown(
+                candidate.provider,
+                keyIndex,
+                lastStatus,
+                nowFn(),
+                upstream.headers.get("Retry-After")
+              );
               break; // try next backup key for this provider
             }
             return {

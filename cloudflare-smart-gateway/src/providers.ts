@@ -6,6 +6,14 @@
 import type { ProviderKey } from "./registry.js";
 import { clampMaxTokens } from "./security.js";
 
+export const SERVER_BRAND_NAME = "Apex AI";
+export const SERVER_SERVICE_NAME = "apex-ai-smart-gateway";
+export const SERVER_VERSION = "2.0.0";
+
+export interface RateLimiterBinding {
+  limit(input: { key: string }): Promise<{ success: boolean }>;
+}
+
 export interface GatewayEnv {
   GATEWAY_CLIENT_TOKEN?: string;
   FIREBASE_PROJECT_ID?: string;
@@ -65,6 +73,9 @@ export interface GatewayEnv {
   BFL_BASE_URL?: string;
   RECRAFT_API_TOKEN?: string;
   RECRAFT_BASE_URL?: string;
+  GOOGLE_TTS_API_KEY?: string;
+  ELEVENLABS_API_KEY?: string;
+  RATE_LIMITER?: RateLimiterBinding;
   AI?: {
     run(model: string, input: Record<string, unknown>): Promise<unknown>;
   };
@@ -207,7 +218,9 @@ export function collectAllConfiguredSecrets(env: GatewayEnv): string[] {
     env.GEMINI_NANO_BANANA_KEY,
     env.IDEOGRAM_API_KEY,
     env.BFL_API_KEY,
-    env.RECRAFT_API_TOKEN
+    env.RECRAFT_API_TOKEN,
+    env.GOOGLE_TTS_API_KEY,
+    env.ELEVENLABS_API_KEY
   ];
   for (const csv of videoKeyFields) {
     secrets.push(...parseKeyPool(csv));
@@ -332,12 +345,14 @@ function extractRequestedEffort(body: ChatCompletionRequestBody): {
 }
 
 export type ExclusiveGeminiThinkingConfig =
-  | { thinkingLevel: "MINIMAL" | "LOW" | "MEDIUM" | "HIGH" }
+  | { thinkingLevel: "MINIMAL" | "LOW" | "MEDIUM" | "HIGH" | "XHIGH" }
   | { thinkingBudget: number };
 
 /**
  * Enforces strict mutual exclusion between Gemini 2.5 legacy `thinkingBudget`
  * and Gemini 3.x / 4.x / Gemma `thinkingLevel` — NEVER emits both.
+ * Also supports XHIGH on Gemini 4 Neon and auto-promotes disallowed MINIMAL -> LOW
+ * on gemini-4-carbon, gemini-4-neon, and gemini-4-argon.
  */
 export function sanitizeGeminiThinkingConfig(
   modelId: string,
@@ -371,12 +386,25 @@ export function sanitizeGeminiThinkingConfig(
     return { thinkingLevel: gemmaLevel };
   }
 
-  let normalized: "MINIMAL" | "LOW" | "MEDIUM" | "HIGH";
+  const isGemini4MinimalBlocked =
+    lower.includes("gemini-4-carbon") ||
+    lower.includes("gemini-4-neon") ||
+    lower.includes("gemini-4-argon");
+  const supportsXhigh =
+    lower.includes("gemini-4-neon") ||
+    (lower.startsWith("gemini-4") &&
+      !lower.includes("flash") &&
+      !lower.includes("carbon") &&
+      !lower.includes("argon"));
+
+  let normalized: "MINIMAL" | "LOW" | "MEDIUM" | "HIGH" | "XHIGH";
   if (raw === "minimal") {
-    normalized = lower.includes("pro") ? "LOW" : "MINIMAL";
+    normalized = lower.includes("pro") || isGemini4MinimalBlocked ? "LOW" : "MINIMAL";
   } else if (raw === "medium") {
     normalized = lower.includes("pro") ? "HIGH" : "MEDIUM";
-  } else if (raw === "high" || raw === "xhigh" || raw === "max" || raw === "extreme") {
+  } else if (raw === "xhigh" || raw === "max" || raw === "extreme") {
+    normalized = supportsXhigh ? "XHIGH" : "HIGH";
+  } else if (raw === "high") {
     normalized = "HIGH";
   } else {
     normalized = "LOW";

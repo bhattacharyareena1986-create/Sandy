@@ -18,6 +18,28 @@ describe("Gemini thinking parameter mutual exclusion sanitizer", () => {
     }
   });
 
+  it("emits ONLY thinkingBudget for Gemini 2.5 Flash and Flash-Lite models", () => {
+    for (const model of ["gemini-2.5-flash", "gemini-2.5-flash-lite"]) {
+      const cfg = sanitizeGeminiThinkingConfig(model, "high", null);
+      assert.ok("thinkingBudget" in cfg, `Expected thinkingBudget for ${model}`);
+      assert.equal("thinkingLevel" in cfg, false, `Expected NO thinkingLevel for ${model}`);
+    }
+  });
+
+  it("allows XHIGH on gemini-4-neon without thinkingBudget", () => {
+    const cfg = sanitizeGeminiThinkingConfig("gemini-4-neon", "xhigh", 8192);
+    assert.deepEqual(cfg, { thinkingLevel: "XHIGH" });
+    assert.equal("thinkingBudget" in cfg, false);
+  });
+
+  it("auto-promotes MINIMAL to LOW on gemini-4-carbon, gemini-4-neon, and gemini-4-argon", () => {
+    for (const model of ["gemini-4-carbon", "gemini-4-neon", "gemini-4-argon"]) {
+      const cfg = sanitizeGeminiThinkingConfig(model, "minimal", null);
+      assert.deepEqual(cfg, { thinkingLevel: "LOW" }, `Expected LOW for ${model} on minimal`);
+      assert.equal("thinkingBudget" in cfg, false, `Expected NO thinkingBudget for ${model}`);
+    }
+  });
+
   it("strips conflicting raw thinking fields from upstream gateway payloads", () => {
     const payload = buildUpstreamPayload(
       {

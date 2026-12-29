@@ -3,6 +3,7 @@ package com.example
 import com.example.models.HostingProvider
 import com.example.thinking.RequestParameterSanitizer
 import org.json.JSONObject
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -16,14 +17,16 @@ class ThinkingSanitizerTest {
 
     @Test
     fun `Gemini 2_5 emits thinkingBudget ONLY and never thinkingLevel`() {
-        val cfg = RequestParameterSanitizer.sanitizeThinkingConfigMap(
-            provider = HostingProvider.GEMINI_PLATFORM_DIRECT,
-            officialModelId = "gemini-2.5-pro",
-            requestedLevel = "high",
-            requestedBudget = 8192
-        )
-        assertTrue(cfg.containsKey("thinkingBudget"))
-        assertFalse(cfg.containsKey("thinkingLevel"))
+        listOf("gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite").forEach { modelId ->
+            val cfg = RequestParameterSanitizer.sanitizeThinkingConfigMap(
+                provider = HostingProvider.GEMINI_PLATFORM_DIRECT,
+                officialModelId = modelId,
+                requestedLevel = "high",
+                requestedBudget = 8192
+            )
+            assertTrue("Expected thinkingBudget for $modelId", cfg.containsKey("thinkingBudget"))
+            assertFalse("Expected NO thinkingLevel for $modelId", cfg.containsKey("thinkingLevel"))
+        }
     }
 
     @Test
@@ -36,6 +39,32 @@ class ThinkingSanitizerTest {
                 requestedBudget = 16384
             )
             assertTrue("Expected thinkingLevel for $modelId", cfg.containsKey("thinkingLevel"))
+            assertFalse("Expected NO thinkingBudget for $modelId", cfg.containsKey("thinkingBudget"))
+        }
+    }
+
+    @Test
+    fun `Gemini 4 Neon accepts XHIGH without thinkingBudget`() {
+        val cfg = RequestParameterSanitizer.sanitizeThinkingConfigMap(
+            provider = HostingProvider.GEMINI_PLATFORM_DIRECT,
+            officialModelId = "gemini-4-neon",
+            requestedLevel = "xhigh",
+            requestedBudget = 8192
+        )
+        assertEquals("XHIGH", cfg["thinkingLevel"])
+        assertFalse("Expected NO thinkingBudget for gemini-4-neon", cfg.containsKey("thinkingBudget"))
+    }
+
+    @Test
+    fun `Gemini 4 Carbon Neon and Argon auto-promote MINIMAL to LOW without thinkingBudget`() {
+        listOf("gemini-4-carbon", "gemini-4-neon", "gemini-4-argon").forEach { modelId ->
+            val cfg = RequestParameterSanitizer.sanitizeThinkingConfigMap(
+                provider = HostingProvider.GEMINI_PLATFORM_DIRECT,
+                officialModelId = modelId,
+                requestedLevel = "minimal",
+                requestedBudget = null
+            )
+            assertEquals("Expected LOW for $modelId on minimal request", "LOW", cfg["thinkingLevel"])
             assertFalse("Expected NO thinkingBudget for $modelId", cfg.containsKey("thinkingBudget"))
         }
     }

@@ -72,7 +72,9 @@ fun SmartPasteAnyKeyCard(
     subtitle: String = "Auto-detects Google Gemini, Groq, OpenRouter, or NVIDIA NIM keys.",
     showRestoreVaultButton: Boolean = false,
     onRestoreVault: ((vaultJson: String, pin: String) -> Result<Int>)? = null,
-    onVaultRestored: ((Int) -> Unit)? = null
+    onVaultRestored: ((Int) -> Unit)? = null,
+    gatewayLatencyMs: Long = 0L,
+    activeProviderCount: Int = 0
 ) {
     val context = LocalContext.current
     var draftKey by remember { mutableStateOf("") }
@@ -116,6 +118,11 @@ fun SmartPasteAnyKeyCard(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
+                RainbowServerBrandBadge(
+                    latencyMs = gatewayLatencyMs,
+                    activeProviderCount = activeProviderCount,
+                    compact = true
+                )
             }
 
             OutlinedTextField(

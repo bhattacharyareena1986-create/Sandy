@@ -61,10 +61,12 @@ import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Stop
+import androidx.compose.material.icons.outlined.TravelExplore
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.material.icons.outlined.Visibility
@@ -165,6 +167,10 @@ import com.example.ui.components.SourcesCheckedChip
 import com.example.ui.components.ThinkingDrawer
 import com.example.ui.components.ThinkingPowerSlider
 import com.example.ui.components.TopIntelligenceControlBar
+import com.example.ui.components.DeepResearchArmedChip
+import com.example.ui.components.DeepResearchProcessDrawer
+import com.example.ui.components.DeepResearchProgressCard
+import com.example.ui.components.LiveVoiceModeDialog
 import com.example.ui.components.VoiceInputButton
 import com.example.ui.components.accessibleTaskStateLabel
 import com.example.ui.components.formatElapsedDuration
@@ -186,6 +192,8 @@ fun ChatScreen(
     viewModel: ChatViewModel,
     onOpenSettings: () -> Unit,
     onOpenOwnerVault: (() -> Unit)? = null,
+    onOpenImageStudio: ((prompt: String) -> Unit)? = null,
+    onOpenVideoStudio: ((prompt: String, imagePath: String?) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
@@ -212,6 +220,7 @@ fun ChatScreen(
     var driveTokenInput by remember { mutableStateOf("") }
     var showCameraDeniedDialog by remember { mutableStateOf(false) }
     var showEngineBlueprintsDialog by remember { mutableStateOf(false) }
+    var showLiveVoiceDialog by remember { mutableStateOf(false) }
     // Strictly 2 primary mobile tabs: 0 = Chat, 1 = Preview
     var selectedMobileTab by rememberSaveable { mutableIntStateOf(0) }
     var isWideTwoPaneLayout by remember { mutableStateOf(false) }
@@ -455,6 +464,8 @@ fun ChatScreen(
                             onRegenerate = { viewModel.regenerateLastResponse() },
                             onOpenPreview = openPreviewWorkspace,
                             onAnimateToVideo = viewModel::animateInlineImageToVideo,
+                            onOpenImageStudio = onOpenImageStudio,
+                            onOpenVideoStudio = onOpenVideoStudio,
                             onUploadFiles = { openDocumentLauncher.launch(arrayOf("*/*")) },
                             onGoogleDrive = {
                                 showDriveDialog = true
@@ -464,6 +475,9 @@ fun ChatScreen(
                             },
                             onOpenGitHubImport = { showGitHubDialog = true },
                             onLaunchCamera = launchCameraWithPermissionCheck,
+                            onOpenLiveVoice = { showLiveVoiceDialog = true },
+                            onToggleDeepResearch = viewModel::toggleDeepResearch,
+                            onDisableDeepResearch = { viewModel.setDeepResearchEnabled(false) },
                             onClearImage = { viewModel.clearAttachedImage() },
                             onRemoveAttachment = { id -> viewModel.removeAttachedFile(id) },
                             onClearImportedAttachments = { viewModel.clearImportedAttachments() },
@@ -500,6 +514,7 @@ fun ChatScreen(
                             onMaxOutputTokensChanged = viewModel::setStudioMaxOutputTokens,
                             onReasoningEnabledChanged = viewModel::setStudioReasoningEnabled,
                             onJsonOutputModeChanged = viewModel::setStudioJsonOutputMode,
+                            onGeminiSafetyThresholdChanged = viewModel::setGeminiSafetyThreshold,
                             onDismissFallbackBanner = viewModel::dismissGatewayFallbackBanner,
                             modifier = Modifier
                                 .weight(0.46f)
@@ -566,6 +581,8 @@ fun ChatScreen(
                                         onRegenerate = { viewModel.regenerateLastResponse() },
                                         onOpenPreview = openPreviewWorkspace,
                                         onAnimateToVideo = viewModel::animateInlineImageToVideo,
+                                        onOpenImageStudio = onOpenImageStudio,
+                                        onOpenVideoStudio = onOpenVideoStudio,
                                         onUploadFiles = { openDocumentLauncher.launch(arrayOf("*/*")) },
                                         onGoogleDrive = {
                                             showDriveDialog = true
@@ -575,6 +592,9 @@ fun ChatScreen(
                                         },
                                         onOpenGitHubImport = { showGitHubDialog = true },
                                         onLaunchCamera = launchCameraWithPermissionCheck,
+                                        onOpenLiveVoice = { showLiveVoiceDialog = true },
+                                        onToggleDeepResearch = viewModel::toggleDeepResearch,
+                                        onDisableDeepResearch = { viewModel.setDeepResearchEnabled(false) },
                                         onClearImage = { viewModel.clearAttachedImage() },
                                         onRemoveAttachment = { id -> viewModel.removeAttachedFile(id) },
                                         onClearImportedAttachments = { viewModel.clearImportedAttachments() },
@@ -611,6 +631,7 @@ fun ChatScreen(
                                         onMaxOutputTokensChanged = viewModel::setStudioMaxOutputTokens,
                                         onReasoningEnabledChanged = viewModel::setStudioReasoningEnabled,
                                         onJsonOutputModeChanged = viewModel::setStudioJsonOutputMode,
+                                        onGeminiSafetyThresholdChanged = viewModel::setGeminiSafetyThreshold,
                                         onDismissFallbackBanner = viewModel::dismissGatewayFallbackBanner,
                                         modifier = Modifier.fillMaxSize()
                                     )
@@ -936,6 +957,26 @@ fun ChatScreen(
         )
     }
 
+    if (showLiveVoiceDialog) {
+        val latestReply = visibleMessages.lastOrNull { it.role == "assistant" }?.content
+        LiveVoiceModeDialog(
+            latestAssistantReply = latestReply,
+            isGenerating = uiState.isGenerating,
+            selectedVoiceId = preferences.voicePresetId,
+            onSelectVoiceId = viewModel::setVoicePresetId,
+            onSendSpokenPrompt = { spoken ->
+                viewModel.updatePromptInput(spoken)
+                viewModel.sendPrompt(overridePrompt = spoken)
+            },
+            onSendMultimodalTurn = { prompt, frameB64 ->
+                viewModel.sendLiveVoiceMultimodalTurn(prompt, frameB64)
+            },
+            geminiSafetyThreshold = preferences.geminiSafetyThreshold,
+            selectedEngineId = uiState.selectedModelId,
+            onDismiss = { showLiveVoiceDialog = false }
+        )
+    }
+
     if (showHistorySheet) {
         ConversationHistorySheet(
             conversations = conversations,
@@ -1019,10 +1060,15 @@ private fun ChatConversationPane(
     onRegenerate: () -> Unit,
     onOpenPreview: () -> Unit,
     onAnimateToVideo: ((String, String, String) -> Unit)? = null,
+    onOpenImageStudio: ((prompt: String) -> Unit)? = null,
+    onOpenVideoStudio: ((prompt: String, imagePath: String?) -> Unit)? = null,
     onUploadFiles: () -> Unit,
     onGoogleDrive: () -> Unit,
     onOpenGitHubImport: () -> Unit,
     onLaunchCamera: () -> Unit,
+    onOpenLiveVoice: () -> Unit = {},
+    onToggleDeepResearch: () -> Unit = {},
+    onDisableDeepResearch: () -> Unit = {},
     onClearImage: () -> Unit,
     onRemoveAttachment: (String) -> Unit,
     onClearImportedAttachments: () -> Unit,
@@ -1040,6 +1086,7 @@ private fun ChatConversationPane(
     onMaxOutputTokensChanged: (Int) -> Unit = {},
     onReasoningEnabledChanged: (Boolean) -> Unit = {},
     onJsonOutputModeChanged: (Boolean) -> Unit = {},
+    onGeminiSafetyThresholdChanged: (String) -> Unit = {},
     onDismissFallbackBanner: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
@@ -1118,8 +1165,27 @@ private fun ChatConversationPane(
                             showRoutingBadge = showRoutingBadge,
                             onRegenerate = onRegenerate,
                             onOpenPreview = onOpenPreview,
-                            onAnimateToVideo = onAnimateToVideo
+                            onAnimateToVideo = onAnimateToVideo,
+                            onOpenImageStudio = onOpenImageStudio,
+                            onOpenVideoStudio = onOpenVideoStudio
                         )
+                        val deepReport = if (message.role == "assistant") {
+                            uiState.deepResearchByMessageId[message.id]
+                        } else {
+                            null
+                        }
+                        if (deepReport != null) {
+                            DeepResearchProcessDrawer(
+                                report = deepReport,
+                                modifier = Modifier.padding(top = 6.dp)
+                            )
+                        }
+                    }
+
+                    uiState.deepResearchProgress?.let { progress ->
+                        item(key = "deep_research_progress_item") {
+                            DeepResearchProgressCard(progress = progress)
+                        }
                     }
 
                     if (uiState.executionSteps.isNotEmpty() || uiState.isGenerating || uiState.thinkingCompletedDurationMs != null || uiState.streamingThinkingText.isNotBlank()) {
@@ -1306,7 +1372,9 @@ private fun ChatConversationPane(
                             onMaxOutputTokensChanged = onMaxOutputTokensChanged,
                             onReasoningEnabledChanged = onReasoningEnabledChanged,
                             onJsonOutputModeChanged = onJsonOutputModeChanged,
-                            externalExpanded = true
+                            externalExpanded = true,
+                            geminiSafetyThreshold = preferences.geminiSafetyThreshold,
+                            onGeminiSafetyThresholdChanged = onGeminiSafetyThresholdChanged
                         )
                         Row(
                             modifier = Modifier
@@ -1351,6 +1419,9 @@ private fun ChatConversationPane(
                 onGoogleDrive = onGoogleDrive,
                 onOpenGitHubImport = onOpenGitHubImport,
                 onLaunchCamera = onLaunchCamera,
+                onOpenLiveVoice = onOpenLiveVoice,
+                onToggleDeepResearch = onToggleDeepResearch,
+                onDisableDeepResearch = onDisableDeepResearch,
                 onClearImage = onClearImage,
                 onRemoveAttachment = onRemoveAttachment,
                 onClearImportedAttachments = onClearImportedAttachments
@@ -2196,6 +2267,9 @@ private fun PromptComposer(
     onGoogleDrive: () -> Unit,
     onOpenGitHubImport: () -> Unit,
     onLaunchCamera: () -> Unit,
+    onOpenLiveVoice: () -> Unit = {},
+    onToggleDeepResearch: () -> Unit = {},
+    onDisableDeepResearch: () -> Unit = {},
     onClearImage: () -> Unit,
     onRemoveAttachment: (String) -> Unit,
     onClearImportedAttachments: () -> Unit
@@ -2213,6 +2287,9 @@ private fun PromptComposer(
         modifier = Modifier.fillMaxWidth().imePadding(),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
+        if (uiState.isDeepResearchEnabled) {
+            DeepResearchArmedChip(onRemove = onDisableDeepResearch)
+        }
         if (uiState.isLiveNetFetching && !uiState.liveNetStatusNote.isNullOrBlank()) {
             Text(
                 text = uiState.liveNetStatusNote.orEmpty(),
@@ -2460,6 +2537,38 @@ private fun PromptComposer(
                                     },
                                     modifier = Modifier.testTag("plus_option_camera")
                                 )
+                                HorizontalDivider(color = tokens.colors.divider)
+                                DropdownMenuItem(
+                                    text = {
+                                        Column {
+                                            Text(
+                                                text = "Deep Research",
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = if (uiState.isDeepResearchEnabled) tokens.colors.primaryAccent else tokens.colors.primaryText
+                                            )
+                                            Text(
+                                                text = "Multi-wave web + multi-model deep report",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = tokens.colors.secondaryText
+                                            )
+                                        }
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Outlined.TravelExplore,
+                                            contentDescription = null,
+                                            tint = if (uiState.isDeepResearchEnabled) tokens.colors.primaryAccent else tokens.colors.primaryText
+                                        )
+                                    },
+                                    trailingIcon = if (uiState.isDeepResearchEnabled) {
+                                        { Icon(Icons.Outlined.Check, contentDescription = "Active", tint = tokens.colors.primaryAccent) }
+                                    } else null,
+                                    onClick = {
+                                        showPlusMenu = false
+                                        onToggleDeepResearch()
+                                    },
+                                    modifier = Modifier.testTag("plus_option_deep_research")
+                                )
                             }
                         }
 
@@ -2549,13 +2658,18 @@ private fun PromptComposer(
                             testTag = "appgen_magic_enhance"
                         )
 
-                        VoiceInputButton(
-                            onTranscript = { spoken ->
-                                val next = if (uiState.promptInput.isBlank()) spoken else "${uiState.promptInput} $spoken"
-                                onPromptChanged(next)
-                            },
-                            testTag = "appgen_mic_button"
-                        )
+                        IconButton(
+                            onClick = onOpenLiveVoice,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("appgen_mic_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Mic,
+                                contentDescription = "Open Live Voice, Camera & Screen Share",
+                                tint = tokens.colors.primaryAccent
+                            )
+                        }
 
                         if (uiState.isGenerating) {
                             FilledIconButton(

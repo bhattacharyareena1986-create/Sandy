@@ -159,7 +159,11 @@ data class ChatUiState(
     val sourcesByMessageId: Map<String, List<LiveNetSource>> = emptyMap(),
     val latencyByMessageId: Map<String, Long> = emptyMap(),
     val activeSkillPreset: com.example.ui.components.SkillPreset? = null,
-    val ownerModels: List<com.example.fusion.OwnerModelDefinition> = emptyList()
+    val ownerModels: List<com.example.fusion.OwnerModelDefinition> = emptyList(),
+    val isOmniAutoMode: Boolean = false,
+    val isDeepResearchEnabled: Boolean = false,
+    val deepResearchProgress: com.example.research.DeepResearchProgress? = null,
+    val deepResearchByMessageId: Map<String, com.example.research.DeepResearchReport> = emptyMap()
 ) {
     val importedContextAttachments: List<String>
         get() = attachedFiles.filter { it.state == AttachmentImportState.READY }.map { it.contextBlock }
@@ -198,7 +202,8 @@ class ChatViewModel(
     private val carbonVideoRepository: com.example.multimodal.video.CarbonVideoRepository? = null,
     private val applicationContext: Context? = null,
     private val mediaJobDao: com.example.database.MediaJobDao? = null,
-    private val videoHistoryDao: com.example.database.VideoHistoryDao? = null
+    private val videoHistoryDao: com.example.database.VideoHistoryDao? = null,
+    private val deepResearchEngine: com.example.research.SuperMixedResearchEngine = com.example.research.SuperMixedResearchEngine()
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(ChatUiState())
@@ -613,6 +618,67 @@ class ChatViewModel(
         _uiState.update { it.copy(superMixExecutionState = state) }
     }
 
+    fun setOmniAutoMode(enabled: Boolean) {
+        if (enabled) {
+            activeModelHealthManager?.clearDegradedAndDead()
+            modelCooldownRegistry?.clearAll()
+        }
+        _uiState.update { it.copy(isOmniAutoMode = enabled, errorBanner = null) }
+    }
+
+    fun setDeepResearchEnabled(enabled: Boolean) {
+        _uiState.update { it.copy(isDeepResearchEnabled = enabled, errorBanner = null) }
+    }
+
+    fun toggleDeepResearch() {
+        _uiState.update { it.copy(isDeepResearchEnabled = !it.isDeepResearchEnabled, errorBanner = null) }
+    }
+
+    fun setVoicePresetId(voiceId: String) {
+        viewModelScope.launch {
+            preferencesRepository.setVoicePresetId(voiceId)
+        }
+    }
+
+    /**
+     * Seamless multi-model failover turn from Live Voice / Camera / Screen Share modal.
+     * Decodes any throttled 640px JPEG frame via BoundedBitmapDecoder and routes through
+     * the active SUPER MIXED pool without hanging or dropping the frame.
+     */
+    fun sendLiveVoiceMultimodalTurn(prompt: String, frameJpegBase64: String?) {
+        val cleaned = prompt.trim()
+        if (cleaned.isEmpty()) return
+        val hasFrame = !frameJpegBase64.isNullOrBlank()
+        if (hasFrame) {
+            val frameBitmap = com.example.voice.LiveFrameEncoder.decodeJpegBase64ToBitmap(frameJpegBase64)
+            if (frameBitmap != null) {
+                attachCapturedBitmap(frameBitmap)
+            }
+        }
+        val currentState = _uiState.value
+        val availableModels = currentState.topRankedModels.map { it.model }
+            .ifEmpty { com.example.research.UnifiedActiveModelRouter.defaultCatalog() }
+        val configuredVisionId = com.example.research.UnifiedActiveModelRouter
+            .selectDefaultVisionModel(availableModels = availableModels)
+            ?.internalId
+        val route = com.example.research.UnifiedActiveModelRouter.resolveRoute(
+            selectedModelId = currentState.selectedModelId,
+            mode = if (hasFrame) {
+                com.example.research.LiveInteractionMode.SCREEN_VIEW
+            } else {
+                com.example.research.LiveInteractionMode.VOICE
+            },
+            requiresVisionFrame = hasFrame,
+            configuredVisionFallbackId = configuredVisionId,
+            availableModels = availableModels
+        )
+        updatePromptInput(cleaned)
+        sendPrompt(
+            overridePrompt = cleaned,
+            forcedEngineId = if (route.usedVisionFallback) route.effectiveEngineId else null
+        )
+    }
+
     fun selectModelOrUnifiedEngine(modelId: String) {
         if (com.example.fusion.FrontierEngineCatalog.isCompoundEngineId(modelId)) {
             activeModelHealthManager?.clearDegradedAndDead()
@@ -622,7 +688,14 @@ class ChatViewModel(
             modelCooldownRegistry?.clearModel(modelId)
         }
         refreshActiveProviderCount()
-        _uiState.update { it.copy(selectedModelId = modelId, errorBanner = null, allModelsExhaustedRetryUntilMs = null) }
+        _uiState.update {
+            it.copy(
+                selectedModelId = modelId,
+                isOmniAutoMode = modelId == "carbon_fusion_omni_auto",
+                errorBanner = null,
+                allModelsExhaustedRetryUntilMs = null
+            )
+        }
         viewModelScope.launch {
             preferencesRepository.setSelectedEngineId(modelId)
         }
@@ -1293,6 +1366,12 @@ class ChatViewModel(
         }
     }
 
+    fun setGeminiSafetyThreshold(thresholdRaw: String) {
+        viewModelScope.launch {
+            preferencesRepository.setGeminiSafetyThreshold(thresholdRaw)
+        }
+    }
+
     fun dismissGatewayFallbackBanner() {
         providerManager.smartGatewayAdapter?.clearFallbackBanner()
     }
@@ -1327,7 +1406,8 @@ class ChatViewModel(
         skipUserMessageInsert: Boolean = false,
         forcedInlineReferenceImagePath: String? = null,
         forcedAspectRatio: String? = null,
-        forcedExecutionMode: com.example.orchestration.ExecutionMode? = null
+        forcedExecutionMode: com.example.orchestration.ExecutionMode? = null,
+        forcedEngineId: String? = null
     ) {
         val currentState = _uiState.value
         if (currentState.isGenerating) return
@@ -1368,7 +1448,7 @@ class ChatViewModel(
             }
         }
 
-        val activeEngineId = currentState.selectedModelId
+        val activeEngineId = forcedEngineId?.takeIf { it.isNotBlank() } ?: currentState.selectedModelId
         val isCompoundSelected = FrontierEngineCatalog.isCompoundEngineId(activeEngineId)
         val pinnedEngineLabel = if (isCompoundSelected) {
             FrontierEngineCatalog.displayLabelFor(activeEngineId)
@@ -1605,8 +1685,46 @@ class ChatViewModel(
                     }
                 }
 
+                val runDeepResearchForTurn = currentState.isDeepResearchEnabled && forcedExecutionMode == null
                 val activeNetMode = currentState.netMode
-                val groundedResult = if (liveNetEngine != null && liveNetEngine.shouldTriggerLiveNet(basePrompt, activeNetMode)) {
+                val deepReport = if (runDeepResearchForTurn) {
+                    val report = runCatching {
+                        deepResearchEngine.runDeepResearch(
+                            prompt = basePrompt,
+                            onProgress = { progress ->
+                                _uiState.update { cur ->
+                                    if (cur.activeRequestId != requestId) cur
+                                    else cur.copy(
+                                        deepResearchProgress = progress,
+                                        isLiveNetFetching = progress.stage.stepNumber <= 3,
+                                        liveNetStatusNote = progress.label
+                                    )
+                                }
+                            },
+                            fetchPageBodies = true
+                        )
+                    }.getOrNull()
+                    if (report != null) {
+                        _uiState.update { cur ->
+                            if (cur.activeRequestId != requestId) cur
+                            else cur.copy(
+                                isLiveNetFetching = false,
+                                liveNetStatusNote = report.statusNote,
+                                deepResearchByMessageId = cur.deepResearchByMessageId + (aId to report),
+                                sourcesByMessageId = if (report.sources.isNotEmpty()) {
+                                    cur.sourcesByMessageId + (aId to report.toLiveNetSources())
+                                } else {
+                                    cur.sourcesByMessageId
+                                }
+                            )
+                        }
+                    }
+                    report
+                } else {
+                    null
+                }
+
+                val groundedResult = if (!runDeepResearchForTurn && liveNetEngine != null && liveNetEngine.shouldTriggerLiveNet(basePrompt, activeNetMode)) {
                     _uiState.update {
                         if (it.activeRequestId != requestId) it
                         else it.copy(isLiveNetFetching = true, liveNetStatusNote = "Checking $0.00 live web sources...")
@@ -1639,28 +1757,33 @@ class ChatViewModel(
                 } else {
                     null
                 }
-                val groundedPrompt = if (!groundedResult?.contextBlock.isNullOrBlank()) {
-                    "${groundedResult?.contextBlock}\n\nUSER PROMPT:\n$effectivePromptForEngine"
-                } else {
-                    effectivePromptForEngine
+                val groundedPrompt = when {
+                    deepReport != null -> deepReport.evidencePromptBlock
+                    !groundedResult?.contextBlock.isNullOrBlank() ->
+                        "${groundedResult?.contextBlock}\n\nUSER PROMPT:\n$effectivePromptForEngine"
+                    else -> effectivePromptForEngine
                 }
 
                 val fastClassification = com.example.orchestration.TaskClassifier.classify(
                     prompt = basePrompt,
                     hasImageAttachment = attachedBitmap != null
                 )
-                val resolvedExecMode = forcedExecutionMode ?: if (isCompoundSelected) {
-                    com.example.orchestration.FastPathIntentClassifier.classify(basePrompt, fastClassification)
-                } else {
-                    com.example.orchestration.ExecutionMode.FAST_CHAT
-                }
+                val resolvedExecMode = forcedExecutionMode
+                    ?: com.example.orchestration.FastPathIntentClassifier.classify(basePrompt, fastClassification)
+                val allowsInlineOmniMedia = isCompoundSelected ||
+                    currentState.isOmniAutoMode ||
+                    activeEngineId == "carbon_fusion_omni_auto" ||
+                    activeEngineId == com.example.fusion.FrontierEngineId.SUPER_MIXED
                 val canRunInlineImage = carbonImageRepository != null && applicationContext != null
                 val canRunInlineVideo = applicationContext != null && credentialStore != null
-                val shouldRunInlineMedia = (forcedExecutionMode != null || isCompoundSelected) && (
+                val shouldRunInlineMedia = (forcedExecutionMode != null || allowsInlineOmniMedia) && (
                     (resolvedExecMode == com.example.orchestration.ExecutionMode.INLINE_IMAGE_GEN && canRunInlineImage) ||
                         (resolvedExecMode == com.example.orchestration.ExecutionMode.INLINE_VIDEO_GEN && canRunInlineVideo) ||
                         (resolvedExecMode == com.example.orchestration.ExecutionMode.HYBRID_TEXT_PLUS_MEDIA && (canRunInlineImage || canRunInlineVideo))
                     )
+                val shouldCarryOverPriorInlineImage = attachedBitmap != null ||
+                    forcedInlineReferenceImagePath != null ||
+                    com.example.orchestration.FastPathIntentClassifier.isMediaFollowUpReference(basePrompt)
 
                 if (shouldRunInlineMedia) {
                     val handledInline = runInlineMultimodalPipeline(
@@ -1668,7 +1791,8 @@ class ChatViewModel(
                         basePrompt = basePrompt,
                         groundedPrompt = groundedPrompt,
                         recentContextPairs = recentContextPairs,
-                        priorInlineImagePath = forcedInlineReferenceImagePath ?: priorInlineImagePath,
+                        priorInlineImagePath = forcedInlineReferenceImagePath
+                            ?: priorInlineImagePath.takeIf { shouldCarryOverPriorInlineImage },
                         attachedBitmap = attachedBitmap,
                         forcedAspectRatio = forcedAspectRatio,
                         targetConvId = targetConvId,
@@ -1700,7 +1824,8 @@ class ChatViewModel(
                     reasoningEnabled = prefs.studioReasoningEnabled,
                     jsonOutputMode = prefs.studioJsonOutputMode,
                     customSystemInstructions = prefs.systemInstructions,
-                    presetSystemDirective = currentState.activeSkillPreset?.systemDirective.orEmpty()
+                    presetSystemDirective = currentState.activeSkillPreset?.systemDirective.orEmpty(),
+                    geminiSafetyThreshold = prefs.geminiSafetyThreshold
                 )
                 engine.processPrompt(
                     prompt = groundedPrompt,
@@ -1804,6 +1929,13 @@ class ChatViewModel(
                             }
                         }
                         is PipelineEvent.StageStarted -> {
+                            val isEscalationStage = event.stage.equals("ESCALATION", ignoreCase = true)
+                            if (isEscalationStage) {
+                                synchronized(snapshotLock) {
+                                    latestStreamText = ""
+                                    isDirtyForDb = true
+                                }
+                            }
                             val currentSnap = generationRegistry.getSnapshot(targetConvId)
                             val msg = if (isCompoundSelected) {
                                 currentSnap?.superMixExecutionState?.remainingStepsSummary.orEmpty().ifBlank { event.message }
@@ -1811,12 +1943,18 @@ class ChatViewModel(
                                 "${event.stage}: ${event.message}"
                             }
                             generationRegistry.updateSnapshot(targetConvId) { snap ->
-                                snap.copy(statusBanner = msg)
+                                snap.copy(
+                                    statusBanner = msg,
+                                    streamingText = if (isEscalationStage) "" else snap.streamingText
+                                )
                             }
                             if (isViewingThisConversation()) {
                                 _uiState.update { current ->
                                     if (current.activeRequestId != requestId) current
-                                    else current.copy(statusBanner = msg)
+                                    else current.copy(
+                                        statusBanner = msg,
+                                        streamingText = if (isEscalationStage) "" else current.streamingText
+                                    )
                                 }
                             }
                         }
@@ -2069,7 +2207,9 @@ class ChatViewModel(
                                         thinkingCompletedDurationMs = completedElapsed,
                                         allModelsExhaustedRetryUntilMs = null,
                                         lastTurnBackingModels = backingModels,
-                                        superMixExecutionState = finishedMixState
+                                        superMixExecutionState = finishedMixState,
+                                        deepResearchProgress = null,
+                                        isLiveNetFetching = false
                                     )
                                 }
                             }
@@ -2138,7 +2278,9 @@ class ChatViewModel(
                                         streamingModelLabel = null,
                                         thinkingCompletedDurationMs = stoppedAt,
                                         errorBanner = if (event.code == "ALL_MODELS_EXHAUSTED") null else event.message,
-                                        superMixExecutionState = failedMix
+                                        superMixExecutionState = failedMix,
+                                        deepResearchProgress = null,
+                                        isLiveNetFetching = false
                                     )
                                 }
                             }
@@ -2269,6 +2411,17 @@ class ChatViewModel(
             } finally {
                 isFinished.set(true)
                 tickerJob?.cancel()
+                if (_uiState.value.activeRequestId == requestId) {
+                    _uiState.update {
+                        it.copy(
+                            isGenerating = false,
+                            activeRequestId = null,
+                            activeAssistantMessageId = null,
+                            isLiveNetFetching = false,
+                            deepResearchProgress = null
+                        )
+                    }
+                }
             }
         }
     }
@@ -2430,17 +2583,22 @@ class ChatViewModel(
     }
 
     private fun decodeScaledBitmap(context: Context, uri: Uri, maxDim: Int): Bitmap? = runCatching {
-        context.contentResolver.openInputStream(uri)?.use { stream ->
-            val original = BitmapFactory.decodeStream(stream) ?: return@runCatching null
-            val width = original.width
-            val height = original.height
-            if (width <= maxDim && height <= maxDim) return@runCatching original
-            val scale = maxDim.toFloat() / maxOf(width, height).toFloat()
-            val targetW = (width * scale).toInt().coerceAtLeast(1)
-            val targetH = (height * scale).toInt().coerceAtLeast(1)
-            Bitmap.createScaledBitmap(original, targetW, targetH, true).also {
-                if (it != original) original.recycle()
-            }
+        val safeMax = maxDim.coerceAtLeast(1)
+        val sampled = com.example.multimodal.image.BoundedBitmapDecoder.decodeBoundedStream(
+            openStream = {
+                context.contentResolver.openInputStream(uri)
+                    ?: throw java.io.FileNotFoundException("Unable to open image stream for $uri")
+            },
+            maxEdgePx = safeMax
+        ) ?: return@runCatching null
+        val width = sampled.width
+        val height = sampled.height
+        if (width <= safeMax && height <= safeMax) return@runCatching sampled
+        val scale = safeMax.toFloat() / maxOf(width, height).toFloat()
+        val targetW = (width * scale).toInt().coerceAtLeast(1)
+        val targetH = (height * scale).toInt().coerceAtLeast(1)
+        Bitmap.createScaledBitmap(sampled, targetW, targetH, true).also {
+            if (it !== sampled) sampled.recycle()
         }
     }.getOrNull()
 
@@ -2538,7 +2696,8 @@ class ChatViewModel(
                         reasoningEnabled = prefs.studioReasoningEnabled,
                         jsonOutputMode = prefs.studioJsonOutputMode,
                         customSystemInstructions = prefs.systemInstructions,
-                        presetSystemDirective = currentState.activeSkillPreset?.systemDirective.orEmpty()
+                        presetSystemDirective = currentState.activeSkillPreset?.systemDirective.orEmpty(),
+                        geminiSafetyThreshold = prefs.geminiSafetyThreshold
                     )
                     val textAsync = async<PipelineEvent.Completed?> {
                         val events = engine.processPrompt(
@@ -2712,31 +2871,45 @@ class ChatViewModel(
         val ctx = applicationContext ?: return null to "Application context unavailable."
         if (!wantsVideo) {
             val imgRepo = carbonImageRepository ?: return null to "Image repository unavailable."
-            val refs = buildList {
-                if (referenceBitmap != null) {
-                    val baos = ByteArrayOutputStream()
-                    referenceBitmap.compress(Bitmap.CompressFormat.JPEG, 85, baos)
-                    val b64 = android.util.Base64.encodeToString(baos.toByteArray(), android.util.Base64.NO_WRAP)
-                    add(
-                        com.example.multimodal.image.CarbonImageReference(
-                            localPath = referenceImagePath.orEmpty(),
-                            role = com.example.multimodal.image.CarbonImageReferenceRole.SUBJECT,
-                            mimeType = "image/jpeg",
-                            dataBase64 = b64
+            val refs = withContext(Dispatchers.IO) {
+                buildList {
+                    if (referenceBitmap != null) {
+                        val b64 = com.example.multimodal.image.BoundedBitmapDecoder.encodeBitmapToBoundedJpegBase64(
+                            bitmap = referenceBitmap,
+                            maxEdgePx = com.example.multimodal.image.BoundedBitmapDecoder.DEFAULT_REF_MAX_EDGE_PX,
+                            quality = com.example.multimodal.image.BoundedBitmapDecoder.DEFAULT_REF_JPEG_QUALITY,
+                            maxBytes = com.example.multimodal.image.BoundedBitmapDecoder.DEFAULT_REF_MAX_BYTES
                         )
-                    )
-                } else if (!referenceImagePath.isNullOrBlank()) {
-                    val refFile = File(referenceImagePath)
-                    if (refFile.exists() && refFile.length() > 0L) {
-                        val b64 = android.util.Base64.encodeToString(refFile.readBytes(), android.util.Base64.NO_WRAP)
-                        add(
-                            com.example.multimodal.image.CarbonImageReference(
-                                localPath = refFile.absolutePath,
-                                role = com.example.multimodal.image.CarbonImageReferenceRole.SUBJECT,
-                                mimeType = "image/jpeg",
-                                dataBase64 = b64
+                        if (!b64.isNullOrBlank()) {
+                            add(
+                                com.example.multimodal.image.CarbonImageReference(
+                                    localPath = referenceImagePath.orEmpty(),
+                                    role = com.example.multimodal.image.CarbonImageReferenceRole.SUBJECT,
+                                    mimeType = "image/jpeg",
+                                    dataBase64 = b64
+                                )
                             )
-                        )
+                        }
+                    } else if (!referenceImagePath.isNullOrBlank()) {
+                        val refFile = File(referenceImagePath)
+                        if (refFile.exists() && refFile.length() > 0L) {
+                            val b64 = com.example.multimodal.image.BoundedBitmapDecoder.encodeBoundedReferenceJpegBase64(
+                                file = refFile,
+                                maxEdgePx = com.example.multimodal.image.BoundedBitmapDecoder.DEFAULT_REF_MAX_EDGE_PX,
+                                quality = com.example.multimodal.image.BoundedBitmapDecoder.DEFAULT_REF_JPEG_QUALITY,
+                                maxBytes = com.example.multimodal.image.BoundedBitmapDecoder.DEFAULT_REF_MAX_BYTES
+                            )
+                            if (!b64.isNullOrBlank()) {
+                                add(
+                                    com.example.multimodal.image.CarbonImageReference(
+                                        localPath = refFile.absolutePath,
+                                        role = com.example.multimodal.image.CarbonImageReferenceRole.SUBJECT,
+                                        mimeType = "image/jpeg",
+                                        dataBase64 = b64
+                                    )
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -2920,7 +3093,8 @@ class ChatViewModel(
         private val carbonVideoRepository: com.example.multimodal.video.CarbonVideoRepository? = null,
         private val applicationContext: Context? = null,
         private val mediaJobDao: com.example.database.MediaJobDao? = null,
-        private val videoHistoryDao: com.example.database.VideoHistoryDao? = null
+        private val videoHistoryDao: com.example.database.VideoHistoryDao? = null,
+        private val deepResearchEngine: com.example.research.SuperMixedResearchEngine = com.example.research.SuperMixedResearchEngine()
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -2949,7 +3123,8 @@ class ChatViewModel(
                 carbonVideoRepository = carbonVideoRepository,
                 applicationContext = applicationContext,
                 mediaJobDao = mediaJobDao,
-                videoHistoryDao = videoHistoryDao
+                videoHistoryDao = videoHistoryDao,
+                deepResearchEngine = deepResearchEngine
             ) as T
         }
     }

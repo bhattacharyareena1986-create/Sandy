@@ -43,6 +43,40 @@ object ResponseSynthesizer {
 
     private val NUMBER_REGEX = Regex("(?<![a-zA-Z0-9.])\\d+(?:\\.\\d+)?(?![a-zA-Z0-9]|\\.\\d)")
 
+    private val LOW_SIGNAL_SIGNATURES = listOf(
+        "rate limit exceeded",
+        "temporarily unavailable",
+        "error generating response",
+        "i cannot fulfill",
+        "i'm sorry, i cannot",
+        "i am unable to assist",
+        "as an ai language model"
+    )
+
+    /**
+     * Drops empty, HTTP/error banners, or short boilerplate refusals before Master Judge synthesis
+     * so low-signal drafts never dilute consensus. Falls back to original list if all candidates
+     * would otherwise be excluded.
+     */
+    fun filterHighSignalCandidates(candidates: List<ModelCandidateResponse>): List<ModelCandidateResponse> {
+        if (candidates.isEmpty()) return candidates
+        val filtered = candidates.filter { candidate ->
+            val trimmed = candidate.content.trim()
+            if (trimmed.isEmpty()) return@filter false
+            val lower = trimmed.lowercase()
+            val looksLikeRawError = lower.startsWith("error:") ||
+                lower.startsWith("[http ") ||
+                lower.startsWith("http 4") ||
+                lower.startsWith("http 5") ||
+                lower.startsWith("⚠️")
+            if (looksLikeRawError && trimmed.length < 320) return@filter false
+            val isShortBoilerplateRefusal = trimmed.length < 240 &&
+                LOW_SIGNAL_SIGNATURES.any { sig -> lower.contains(sig) }
+            !isShortBoilerplateRefusal
+        }
+        return filtered.ifEmpty { candidates }
+    }
+
     fun analyzeDisagreements(candidates: List<ModelCandidateResponse>): DisagreementAnalysis {
         if (candidates.size < 2) {
             return DisagreementAnalysis(false, false, emptyList(), emptyList())
@@ -214,15 +248,16 @@ object ResponseSynthesizer {
         appendLine("</consistency_validator>")
         appendLine()
         appendLine("STRICT MoA FUSION & RESIDUAL MASTER JUDGE DIRECTIVES (Synthesize & Verify — DO NOT merely pick one winner):")
-        appendLine("1. ANCHOR ON AGREED FACTS, RESOLVE CONTRADICTIONS BY EVIDENCE (never majority vote), AND FUSE THE STRONGEST IDEAS FROM ALL ${candidates.size} PROPOSERS.")
-        appendLine("2. Never concatenate drafts verbatim, repeat sections, or emit stubs/placeholders/TODOs.")
-        appendLine("3. If a conflict cannot be definitively resolved from evidence, explicitly disclose competing interpretations honestly.")
-        appendLine("4. Never invent facts, APIs, URLs, or test results; state uncertainty transparently if unresolved.")
+        appendLine("1. Process the internal rubric cleanly: anchor on AGREED_FACTS, resolve CONTRADICTIONS strictly by evidence & verification (never majority vote), and integrate valid UNIQUE_CONTRIBUTIONS across all ${candidates.size} proposers.")
+        appendLine("2. NEVER echo or leak internal XML tags or rubric labels (<consistency_validator>, agreed_facts, contradictions, unique_contributions, AGREED_FACTS, CONTRADICTIONS, UNIQUE_CONTRIBUTIONS) in the user-visible output.")
+        appendLine("3. Never concatenate drafts verbatim, repeat sections, or emit stubs/placeholders/TODOs.")
+        appendLine("4. If a conflict cannot be definitively resolved from evidence, explicitly disclose competing interpretations honestly.")
+        appendLine("5. Never invent facts, APIs, URLs, or test results; state uncertainty transparently if unresolved.")
         when (targetFramework) {
             com.example.data.models.TargetFramework.ANDROID ->
-                appendLine("5. For app/code tasks, produce clean production Kotlin + Jetpack Compose files with explicit file paths and Material 3 components.")
+                appendLine("6. For app/code tasks, produce clean production Kotlin + Jetpack Compose files with explicit file paths and Material 3 components.")
             com.example.data.models.TargetFramework.WEB_APP_GAME ->
-                appendLine("5. For app/game/web tasks, produce a complete self-contained runnable HTML5/CSS/Canvas/JS preview block (or complete project files) with zero placeholders.")
+                appendLine("6. For app/game/web tasks, produce a complete self-contained runnable HTML5/CSS/Canvas/JS preview block (or complete project files) with zero placeholders.")
         }
         if (disagreement.conflicts.isNotEmpty()) {
             appendLine("DETECTED DIVERGENCE ALERTS (CATEGORIZED CONFLICTS TO RESOLVE):")

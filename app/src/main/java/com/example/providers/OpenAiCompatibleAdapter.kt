@@ -224,6 +224,7 @@ class OpenAiCompatibleAdapter(
                         var promptTokens: Int? = null
                         var completionTokens: Int? = null
                         var returnedModelId: String? = null
+                        var lastFinishReason: String? = null
 
                         if ("text/event-stream" in contentType || "stream" in contentType) {
                             val source: BufferedSource = body.source()
@@ -247,6 +248,9 @@ class OpenAiCompatibleAdapter(
                                 val choices = chunkJson.optJSONArray("choices") ?: continue
                                 if (choices.length() == 0) continue
                                 val firstChoice = choices.optJSONObject(0) ?: continue
+                                firstChoice.optString("finish_reason", "")
+                                    .takeIf { it.isNotBlank() && it != "null" }
+                                    ?.let { lastFinishReason = it }
                                 val deltaObj = firstChoice.optJSONObject("delta")
                                 val contentDelta = deltaObj?.optString("content", "").orEmpty()
                                 val reasoningDelta = deltaObj?.optString("reasoning_content", "").orEmpty()
@@ -273,6 +277,7 @@ class OpenAiCompatibleAdapter(
                             promptTokens = parsed.promptTokens
                             completionTokens = parsed.completionTokens
                             returnedModelId = parsed.modelId
+                            lastFinishReason = parsed.finishReason
                             if (parsed.reasoningText.isNotEmpty()) {
                                 if (receivedFirstToken.compareAndSet(false, true)) {
                                     watchdogJob.cancel()
@@ -291,7 +296,18 @@ class OpenAiCompatibleAdapter(
 
                         watchdogJob.cancel()
                         val finalText = textBuffer.toString()
+                        val filterCheck = com.example.fusion.reliability.ResponseSafetyHandler
+                            .inspectOpenAiChoiceFinishReason(lastFinishReason)
                         if (finalText.isBlank()) {
+                            if (filterCheck.isBlocked) {
+                                throw ProviderException(
+                                    httpCode = 200,
+                                    isTransient = false,
+                                    isSafetyBlock = true,
+                                    finishReason = lastFinishReason,
+                                    message = "${hostingProvider.displayName} stopped response due to content filter ($lastFinishReason)."
+                                )
+                            }
                             if (reasoningBuffer.isNotBlank()) {
                                 throw ProviderException(
                                     httpCode = 200,
@@ -316,7 +332,8 @@ class OpenAiCompatibleAdapter(
                                     latencyMs = System.currentTimeMillis() - start,
                                     appliedReasoningConfig = reasoningCfg.appliedModeLabel,
                                     serverReturnedModelId = returnedModelId ?: request.model.officialModelId,
-                                    rawServerModelId = returnedModelId
+                                    rawServerModelId = returnedModelId,
+                                    finishReason = lastFinishReason
                                 )
                             )
                         )
@@ -395,7 +412,18 @@ class OpenAiCompatibleAdapter(
                         throw mapHttpFailure(response.code, response.headers, bodyStr)
                     }
                     val parsed = parseUnaryJson(bodyStr)
+                    val filterCheck = com.example.fusion.reliability.ResponseSafetyHandler
+                        .inspectOpenAiChoiceFinishReason(parsed.finishReason)
                     if (parsed.text.isBlank()) {
+                        if (filterCheck.isBlocked) {
+                            throw ProviderException(
+                                httpCode = 200,
+                                isTransient = false,
+                                isSafetyBlock = true,
+                                finishReason = parsed.finishReason,
+                                message = "${hostingProvider.displayName} stopped response due to content filter (${parsed.finishReason})."
+                            )
+                        }
                         if (parsed.reasoningText.isNotBlank()) {
                             throw ProviderException(
                                 httpCode = 200,
@@ -417,7 +445,8 @@ class OpenAiCompatibleAdapter(
                         latencyMs = System.currentTimeMillis() - start,
                         appliedReasoningConfig = reasoningCfg.appliedModeLabel,
                         serverReturnedModelId = parsed.modelId ?: request.model.officialModelId,
-                        rawServerModelId = parsed.modelId
+                        rawServerModelId = parsed.modelId,
+                        finishReason = parsed.finishReason
                     )
                 }
             } catch (e: CancellationException) {
@@ -515,7 +544,8 @@ class OpenAiCompatibleAdapter(
         val reasoningText: String,
         val promptTokens: Int?,
         val completionTokens: Int?,
-        val modelId: String?
+        val modelId: String?,
+        val finishReason: String? = null
     )
 
     private fun buildChatPayload(
@@ -574,8 +604,12 @@ class OpenAiCompatibleAdapter(
         val choices = root.optJSONArray("choices") ?: JSONArray()
         var contentText = ""
         var reasoningText = ""
+        var finishReason: String? = null
         if (choices.length() > 0) {
-            val msgObj = choices.optJSONObject(0)?.optJSONObject("message")
+            val firstChoice = choices.optJSONObject(0)
+            finishReason = firstChoice?.optString("finish_reason", "")
+                ?.takeIf { it.isNotBlank() && it != "null" }
+            val msgObj = firstChoice?.optJSONObject("message")
             contentText = msgObj?.optString("content", "").orEmpty()
             reasoningText = msgObj?.optString("reasoning_content", "").orEmpty()
                 .ifBlank { msgObj?.optString("reasoning", "").orEmpty() }
@@ -583,7 +617,7 @@ class OpenAiCompatibleAdapter(
         val usage = root.optJSONObject("usage")
         val promptTokens = usage?.takeIf { it.has("prompt_tokens") }?.optInt("prompt_tokens")
         val completionTokens = usage?.takeIf { it.has("completion_tokens") }?.optInt("completion_tokens")
-        return ParsedUnaryResponse(contentText, reasoningText, promptTokens, completionTokens, modelId)
+        return ParsedUnaryResponse(contentText, reasoningText, promptTokens, completionTokens, modelId, finishReason)
     }
 
     private fun extractQuotaNote(headers: okhttp3.Headers): String {
@@ -618,6 +652,17 @@ class OpenAiCompatibleAdapter(
         val headerSummary = extractQuotaNote(headers)
 
         return when (code) {
+            400 -> {
+                val safetyCheck = com.example.fusion.reliability.ResponseSafetyHandler.inspectHttpError(400, rawBody)
+                ProviderException(
+                    httpCode = 400,
+                    isTransient = false,
+                    isSafetyBlock = safetyCheck.isBlocked,
+                    finishReason = if (safetyCheck.isBlocked) safetyCheck.rawReason else null,
+                    rateLimitHeadersSummary = headerSummary,
+                    message = "${hostingProvider.displayName} rejected request (400): $detail"
+                )
+            }
             401, 403 -> ProviderException(
                 httpCode = code,
                 isAuthFailure = true,

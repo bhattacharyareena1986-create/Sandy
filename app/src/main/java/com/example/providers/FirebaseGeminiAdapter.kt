@@ -9,8 +9,11 @@ import com.google.firebase.FirebaseApp
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.Content
+import com.google.firebase.ai.type.HarmBlockThreshold
+import com.google.firebase.ai.type.HarmCategory
 import com.google.firebase.ai.type.QuotaExceededException
 import com.google.firebase.ai.type.RequestTimeoutException
+import com.google.firebase.ai.type.SafetySetting
 import com.google.firebase.ai.type.ServerException
 import com.google.firebase.ai.type.ThinkingLevel
 import com.google.firebase.ai.type.content
@@ -58,10 +61,28 @@ class FirebaseGeminiAdapter(
         else -> level.toString()
     }
 
+    private fun buildSafetySettings(modelId: String, thresholdRaw: String): List<SafetySetting> {
+        if (!com.example.fusion.reliability.ApiSafetyConfig.shouldAttachSafetySettings(hostingProvider, modelId)) {
+            return emptyList()
+        }
+        val threshold = com.example.fusion.reliability.GeminiSafetyThreshold.fromRaw(thresholdRaw)
+        val sdkThreshold = when (threshold) {
+            com.example.fusion.reliability.GeminiSafetyThreshold.BLOCK_MEDIUM_AND_ABOVE -> HarmBlockThreshold.MEDIUM_AND_ABOVE
+            com.example.fusion.reliability.GeminiSafetyThreshold.BLOCK_ONLY_HIGH -> HarmBlockThreshold.ONLY_HIGH
+        }
+        return listOf(
+            SafetySetting(HarmCategory.HARASSMENT, sdkThreshold),
+            SafetySetting(HarmCategory.HATE_SPEECH, sdkThreshold),
+            SafetySetting(HarmCategory.SEXUALLY_EXPLICIT, sdkThreshold),
+            SafetySetting(HarmCategory.DANGEROUS_CONTENT, sdkThreshold)
+        )
+    }
+
     private fun getOrCreateModel(
         modelId: String,
         systemInstruction: String?,
-        thinkingLevel: ThinkingLevel? = defaultThinkingLevelFor(modelId)
+        thinkingLevel: ThinkingLevel? = defaultThinkingLevelFor(modelId),
+        safetyThresholdRaw: String = com.example.fusion.reliability.ApiSafetyConfig.DEFAULT_THRESHOLD.name
     ): GenerativeModel {
         val isGemma = modelId.contains("gemma", ignoreCase = true)
         val effectiveLevel = if (isGemma) {
@@ -70,7 +91,8 @@ class FirebaseGeminiAdapter(
             thinkingLevel
         }
         val levelLabel = effectiveLevel?.let { thinkingLevelLabel(it) } ?: "NONE"
-        val cacheKey = "$modelId::$levelLabel::${systemInstruction.orEmpty().hashCode()}"
+        val normalizedSafety = com.example.fusion.reliability.GeminiSafetyThreshold.fromRaw(safetyThresholdRaw).apiValue
+        val cacheKey = "$modelId::$levelLabel::$normalizedSafety::${systemInstruction.orEmpty().hashCode()}"
         return modelCache.getOrPut(cacheKey) {
             val genConfig = if (effectiveLevel != null) {
                 generationConfig {
@@ -84,6 +106,7 @@ class FirebaseGeminiAdapter(
             Firebase.ai.generativeModel(
                 modelName = modelId,
                 generationConfig = genConfig,
+                safetySettings = buildSafetySettings(modelId, normalizedSafety),
                 systemInstruction = systemInstruction?.takeIf { it.isNotBlank() }?.let { sys ->
                     content { text(sys) }
                 }
@@ -150,9 +173,12 @@ class FirebaseGeminiAdapter(
                 val model = getOrCreateModel(
                     modelId = request.model.officialModelId,
                     systemInstruction = request.systemInstruction,
-                    thinkingLevel = resolvedThinkingLevel
+                    thinkingLevel = resolvedThinkingLevel,
+                    safetyThresholdRaw = request.geminiSafetyThreshold
                 )
                 val fullBuffer = StringBuilder()
+                var lastFinishReason: String? = null
+                var lastPromptBlockReason: String? = null
 
                 val streamFlow = if (request.imageBitmap != null) {
                     val promptContent = content {
@@ -172,6 +198,12 @@ class FirebaseGeminiAdapter(
                 }
 
                 streamFlow.collect { chunk ->
+                    chunk.promptFeedback?.blockReason?.name?.takeIf { it.isNotBlank() }?.let {
+                        lastPromptBlockReason = it
+                    }
+                    chunk.candidates.firstOrNull()?.finishReason?.name?.takeIf { it.isNotBlank() }?.let {
+                        lastFinishReason = it
+                    }
                     val delta = chunk.text
                     if (!delta.isNullOrEmpty()) {
                         fullBuffer.append(delta)
@@ -181,6 +213,19 @@ class FirebaseGeminiAdapter(
 
                 val finalText = fullBuffer.toString()
                 if (finalText.isBlank()) {
+                    val isBlocked = com.example.fusion.reliability.ApiSafetyConfig.isSafetyFinishReason(lastFinishReason) ||
+                        (!lastPromptBlockReason.isNullOrBlank() && lastPromptBlockReason != "BLOCK_REASON_UNSPECIFIED")
+                    if (isBlocked) {
+                        val reason = lastPromptBlockReason ?: lastFinishReason ?: "SAFETY"
+                        throw ProviderException(
+                            httpCode = 200,
+                            isTransient = false,
+                            isSafetyBlock = true,
+                            finishReason = lastFinishReason,
+                            promptBlockReason = lastPromptBlockReason,
+                            message = "Firebase Gemini stopped response due to upstream safety filter ($reason)."
+                        )
+                    }
                     throw ProviderException(
                         httpCode = null,
                         isTransient = true,
@@ -195,7 +240,9 @@ class FirebaseGeminiAdapter(
                     latencyMs = System.currentTimeMillis() - start,
                     appliedReasoningConfig = reasoningCfg.appliedModeLabel,
                     serverReturnedModelId = request.model.officialModelId,
-                    rawServerModelId = null
+                    rawServerModelId = null,
+                    finishReason = lastFinishReason,
+                    promptBlockReason = lastPromptBlockReason
                 )
             }
             emit(ProviderStreamEvent.Completed(result))

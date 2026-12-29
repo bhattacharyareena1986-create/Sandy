@@ -59,7 +59,9 @@ data class AppPreferences(
     val studioTemperature: Double = DEFAULT_TEMPERATURE,
     val studioMaxOutputTokens: Int = DEFAULT_MAX_OUTPUT_TOKENS,
     val studioReasoningEnabled: Boolean = true,
-    val studioJsonOutputMode: Boolean = false
+    val studioJsonOutputMode: Boolean = false,
+    val voicePresetId: String = com.example.voice.LiveVoiceLibrary.DEFAULT_VOICE_ID,
+    val geminiSafetyThreshold: String = com.example.fusion.reliability.ApiSafetyConfig.DEFAULT_THRESHOLD.name
 ) {
     companion object {
         const val WEB_BUDGET_LOW = 2_500
@@ -135,6 +137,8 @@ class AppPreferencesRepository(private val context: Context) {
         val ONBOARDED_UID = stringPreferencesKey("onboarded_uid")
         val AUTH_MODE = stringPreferencesKey("auth_mode")
         val LOCAL_USER_ID = stringPreferencesKey("local_user_id")
+        val VOICE_PRESET_ID = stringPreferencesKey(com.example.voice.LiveVoiceSettingsKeys.VOICE_PRESET_ID)
+        val GEMINI_SAFETY_THRESHOLD = stringPreferencesKey("gemini_safety_threshold")
     }
 
     private val authPrefs by lazy {
@@ -258,7 +262,9 @@ class AppPreferencesRepository(private val context: Context) {
                 studioTemperature = temp,
                 studioMaxOutputTokens = maxTokens,
                 studioReasoningEnabled = prefs[Keys.STUDIO_REASONING_ENABLED] ?: true,
-                studioJsonOutputMode = prefs[Keys.STUDIO_JSON_OUTPUT_MODE] ?: false
+                studioJsonOutputMode = prefs[Keys.STUDIO_JSON_OUTPUT_MODE] ?: false,
+                voicePresetId = prefs[Keys.VOICE_PRESET_ID] ?: com.example.voice.LiveVoiceLibrary.DEFAULT_VOICE_ID,
+                geminiSafetyThreshold = com.example.fusion.reliability.GeminiSafetyThreshold.fromRaw(prefs[Keys.GEMINI_SAFETY_THRESHOLD]).name
             )
         }
 
@@ -497,5 +503,15 @@ class AppPreferencesRepository(private val context: Context) {
 
     suspend fun setStudioJsonOutputMode(enabled: Boolean) {
         runCatching { context.appSettingsDataStore.edit { it[Keys.STUDIO_JSON_OUTPUT_MODE] = enabled } }
+    }
+
+    suspend fun setVoicePresetId(voiceId: String) {
+        val canonical = com.example.voice.LiveVoiceLibrary.findById(voiceId).id
+        runCatching { context.appSettingsDataStore.edit { it[Keys.VOICE_PRESET_ID] = canonical } }
+    }
+
+    suspend fun setGeminiSafetyThreshold(thresholdRaw: String) {
+        val canonical = com.example.fusion.reliability.GeminiSafetyThreshold.fromRaw(thresholdRaw).name
+        runCatching { context.appSettingsDataStore.edit { it[Keys.GEMINI_SAFETY_THRESHOLD] = canonical } }
     }
 }

@@ -11,24 +11,37 @@
 import {
   handleChatCompletionsWithFailover,
   handleSuperMixedParallel,
+  sharedCooldownStore,
   type FailoverRuntimeOptions
 } from "./failover.js";
 import {
   handleImageGeneration,
   handleMultiModelImageGeneration,
-  handleSpeechSynthesis,
-  type ImageGenerationRequestBody,
-  type SpeechRequestBody
+  type ImageGenerationRequestBody
 } from "./images.js";
 import {
+  handleGetVoices,
+  handleMultiVoiceSpeech,
+  type MultiVoiceSpeechRequestBody
+} from "./audio/ttsRouter.js";
+import {
+  getProviderKeyPool,
   listConfiguredProviders,
   probeProviderKeyPool,
+  SERVER_BRAND_NAME,
+  SERVER_SERVICE_NAME,
+  SERVER_VERSION,
   type ChatCompletionRequestBody,
   type GatewayEnv
 } from "./providers.js";
 import { discoverLiveModels, sharedDeadModelStore } from "./discovery.js";
-import { DEFAULT_PRIORITY_ORDER, DEPRECATION_ALIASES } from "./registry.js";
-import { buildCorsHeaders, jsonResponse } from "./security.js";
+import { DEFAULT_PRIORITY_ORDER, DEPRECATION_ALIASES, normalizeProviderKey } from "./registry.js";
+import {
+  buildCorsHeaders,
+  checkEdgeRateLimit,
+  jsonResponse,
+  structuredErrorResponse
+} from "./security.js";
 import {
   buildVerificationHeaders,
   failureToResponse,
@@ -83,6 +96,15 @@ import {
 
 export interface WorkerHandleOptions extends FailoverRuntimeOptions {
   jwksCache?: JwksCache;
+  executionCtx?: { waitUntil(promise: Promise<unknown>): void };
+}
+
+const VERIFY_CACHE_TTL_MS = 60_000;
+const VERIFY_FAST_PROBE_TIMEOUT_MS = 2_500;
+const verifyProbeCache = new Map<string, { expiresAtMs: number; probes: Awaited<ReturnType<typeof probeProviderKeyPool>>[] }>();
+
+export function clearVerifyProbeCacheForTest(): void {
+  verifyProbeCache.clear();
 }
 
 function withExtraHeaders(response: Response, extraHeaders: Record<string, string>): Response {
@@ -114,6 +136,19 @@ export async function handleGatewayRequest(
     });
   }
 
+  // Ultra-light warm-up ping for Android OkHttp connection pool
+  if (method === "HEAD" && path === "/v1/health") {
+    return new Response(null, {
+      status: 200,
+      headers: {
+        ...buildCorsHeaders(),
+        "X-Server-Brand": SERVER_BRAND_NAME,
+        "X-Server-Version": SERVER_VERSION,
+        "Cache-Control": "no-store"
+      }
+    });
+  }
+
   // Public health endpoint (booleans only — NEVER exposes keys or prefixes)
   if (method === "GET" && path === "/v1/health") {
     const configured = listConfiguredProviders(env);
@@ -124,7 +159,9 @@ export async function handleGatewayRequest(
     }
     return jsonResponse({
       status: "ok",
-      service: "super-mixed-smart-gateway",
+      brand_name: SERVER_BRAND_NAME,
+      service: SERVER_SERVICE_NAME,
+      version: SERVER_VERSION,
       free_tier_only: true,
       unlimited_free_access: true,
       ai_gateway_enabled: Boolean(env.CF_ACCOUNT_ID?.trim() && env.CF_GATEWAY_ID?.trim()),
@@ -143,6 +180,8 @@ export async function handleGatewayRequest(
   const isProtectedRoute =
     path === "/v1/auth/verify" ||
     path === "/v1/verify" ||
+    path === "/v1/keys/pool" ||
+    path === "/v1/voices" ||
     path === "/v1/models" ||
     path === "/v1/chat/completions" ||
     path === "/v1/chat/super-mixed" ||
@@ -209,6 +248,67 @@ export async function handleGatewayRequest(
 
   const authHeaders = buildVerificationHeaders(authResult.authMode, authResult.serverNonceEcho);
 
+  // Optional edge rate limiter keyed by verified uidHash (fails open if unbound).
+  if (path !== "/v1/auth/verify" && path !== "/v1/verify") {
+    const allowed = await checkEdgeRateLimit(env.RATE_LIMITER, authResult.uidHash);
+    if (!allowed) {
+      return structuredErrorResponse(
+        "UPSTREAM_RATE_LIMITED",
+        "Rate limit exceeded on edge gateway. Please retry shortly.",
+        429,
+        { ...authHeaders, "Retry-After": "30" }
+      );
+    }
+  }
+
+  // Zero-secret key pool health & instant activation readout
+  if (method === "GET" && path === "/v1/keys/pool") {
+    const providerQuery = (url.searchParams.get("provider") ?? "all").trim().toLowerCase();
+    const nowMs = (options.nowFn ?? Date.now)();
+    const targetProviders =
+      providerQuery === "all" || !providerQuery
+        ? DEFAULT_PRIORITY_ORDER
+        : (() => {
+            const norm = normalizeProviderKey(providerQuery);
+            return norm ? [norm] : [];
+          })();
+    if (targetProviders.length === 0) {
+      return structuredErrorResponse(
+        "KEY_POOL_EXHAUSTED",
+        `Unknown provider '${providerQuery}'.`,
+        400,
+        authHeaders
+      );
+    }
+    const pools = targetProviders.map((provider) => {
+      const totalKeys = getProviderKeyPool(env, provider).length;
+      const summary = sharedCooldownStore.getKeyHealthSummary(provider, totalKeys, nowMs);
+      return {
+        ...summary,
+        configured: totalKeys > 0
+      };
+    });
+    const activeProviderCount = pools.filter((p) => p.configured).length;
+    const totalActiveKeys = pools.reduce((acc, p) => acc + p.healthy_keys, 0);
+    return jsonResponse(
+      {
+        brand_name: SERVER_BRAND_NAME,
+        service: SERVER_SERVICE_NAME,
+        version: SERVER_VERSION,
+        timestamp_utc: new Date(nowMs).toISOString(),
+        active_provider_count: activeProviderCount,
+        total_healthy_keys: totalActiveKeys,
+        providers: pools
+      },
+      200,
+      { ...authHeaders, "Cache-Control": "no-store" }
+    );
+  }
+
+  if (method === "GET" && path === "/v1/voices") {
+    return handleGetVoices(authHeaders);
+  }
+
   if ((method === "GET" || method === "POST") && (path === "/v1/auth/verify" || path === "/v1/verify")) {
     const activeProviders = listConfiguredProviders(env);
     const configuredMap: Record<string, boolean> = {};
@@ -216,35 +316,80 @@ export async function handleGatewayRequest(
       configuredMap[p] = activeProviders.includes(p);
     }
 
-    let wantsLiveProbe = url.searchParams.get("live_probe") === "true";
-    if (!wantsLiveProbe && method === "POST") {
+    const modeParam = (url.searchParams.get("mode") ?? "").trim().toLowerCase();
+    let wantsLiveProbe = url.searchParams.get("live_probe") === "true" || modeParam === "live";
+    const isFastMode = modeParam === "fast";
+    if (!wantsLiveProbe && !isFastMode && method === "POST") {
       try {
         const rawText = await request.text();
         if (rawText.trim().length > 0) {
-          const parsed = JSON.parse(rawText) as { live_probe?: unknown };
-          wantsLiveProbe = parsed.live_probe === true;
+          const parsed = JSON.parse(rawText) as { live_probe?: unknown; mode?: unknown };
+          wantsLiveProbe = parsed.live_probe === true || String(parsed.mode ?? "").toLowerCase() === "live";
         }
       } catch {
         // Optional body; ignore invalid JSON on verify probe.
       }
     }
 
-    const liveProbeResults = wantsLiveProbe
-      ? await Promise.all(
-          activeProviders.map((provider) =>
-            probeProviderKeyPool(
-              env,
-              provider,
-              options.fetchFn ?? fetch,
-              options.nowFn ?? Date.now,
-              8_000
-            )
-          )
+    const nowFn = options.nowFn ?? Date.now;
+    const nowMs = nowFn();
+    const cacheKey = activeProviders.slice().sort().join(",");
+    const runFastProbes = async () => {
+      const settled = await Promise.allSettled(
+        activeProviders.map((provider) =>
+          probeProviderKeyPool(env, provider, options.fetchFn ?? fetch, nowFn, VERIFY_FAST_PROBE_TIMEOUT_MS)
         )
-      : [];
+      );
+      return settled.map((res, idx) =>
+        res.status === "fulfilled"
+          ? res.value
+          : {
+              provider: activeProviders[idx],
+              ok: false,
+              keys_configured: getProviderKeyPool(env, activeProviders[idx]).length,
+              keys_healthy: 0,
+              latency_ms: VERIFY_FAST_PROBE_TIMEOUT_MS,
+              error: res.reason instanceof Error ? res.reason.message : "Probe failed"
+            }
+      );
+    };
+
+    let liveProbeResults: Awaited<ReturnType<typeof probeProviderKeyPool>>[] = [];
+    let verifyCacheStatus = "BYPASS";
+    if (wantsLiveProbe) {
+      const cached = verifyProbeCache.get(cacheKey);
+      if (cached && cached.expiresAtMs > nowMs && url.searchParams.get("refresh") !== "true") {
+        liveProbeResults = cached.probes;
+        verifyCacheStatus = "HIT";
+        if (cached.expiresAtMs - nowMs < VERIFY_CACHE_TTL_MS / 2 && options.executionCtx?.waitUntil) {
+          options.executionCtx.waitUntil(
+            runFastProbes().then((fresh) => {
+              verifyProbeCache.set(cacheKey, { expiresAtMs: nowFn() + VERIFY_CACHE_TTL_MS, probes: fresh });
+            })
+          );
+          verifyCacheStatus = "SWR";
+        }
+      } else {
+        liveProbeResults = await runFastProbes();
+        verifyProbeCache.set(cacheKey, { expiresAtMs: nowMs + VERIFY_CACHE_TTL_MS, probes: liveProbeResults });
+        verifyCacheStatus = "MISS";
+      }
+    } else if (isFastMode) {
+      const cached = verifyProbeCache.get(cacheKey);
+      if (cached) {
+        liveProbeResults = cached.probes;
+        verifyCacheStatus = cached.expiresAtMs > nowMs ? "HIT" : "STALE";
+        if (cached.expiresAtMs <= nowMs && options.executionCtx?.waitUntil) {
+          options.executionCtx.waitUntil(
+            runFastProbes().then((fresh) => {
+              verifyProbeCache.set(cacheKey, { expiresAtMs: nowFn() + VERIFY_CACHE_TTL_MS, probes: fresh });
+            })
+          );
+        }
+      }
+    }
 
     const workersAiBound = Boolean(env.AI && typeof env.AI.run === "function");
-    const nowMs = (options.nowFn ?? Date.now)();
     if (wantsLiveProbe && (activeProviders.length === 0 || liveProbeResults.every((p) => !p.ok))) {
       const failMessage =
         activeProviders.length === 0
@@ -260,6 +405,9 @@ export async function handleGatewayRequest(
       return jsonResponse(
         {
           verified: false,
+          brand_name: SERVER_BRAND_NAME,
+          service: SERVER_SERVICE_NAME,
+          version: SERVER_VERSION,
           stages_passed: 3,
           stages: failStages,
           auth_mode: authResult.authMode,
@@ -274,6 +422,7 @@ export async function handleGatewayRequest(
           active_provider_count: activeProviders.length,
           live_probe: liveProbeResults,
           error: {
+            code: "KEY_POOL_EXHAUSTED",
             message: failMessage,
             type: "upstream_canary_failed",
             failed_stage: 4,
@@ -284,7 +433,8 @@ export async function handleGatewayRequest(
         {
           ...authHeaders,
           "X-Gateway-Verified": "false",
-          "X-Gateway-Auth-Stage": "3/5-STAGE4-FAILED"
+          "X-Gateway-Auth-Stage": "3/5-STAGE4-FAILED",
+          "X-Gateway-Cache-Status": verifyCacheStatus
         }
       );
     }
@@ -292,6 +442,9 @@ export async function handleGatewayRequest(
     return jsonResponse(
       {
         verified: true,
+        brand_name: SERVER_BRAND_NAME,
+        service: SERVER_SERVICE_NAME,
+        version: SERVER_VERSION,
         stages_passed: 5,
         stages: authResult.stages,
         auth_mode: authResult.authMode,
@@ -307,7 +460,7 @@ export async function handleGatewayRequest(
         live_probe: liveProbeResults
       },
       200,
-      authHeaders
+      { ...authHeaders, "X-Gateway-Cache-Status": verifyCacheStatus }
     );
   }
 
@@ -321,12 +474,25 @@ export async function handleGatewayRequest(
       fetchFn: options.fetchFn,
       nowFn: options.nowFn
     });
+    const ifNoneMatch = request.headers.get("If-None-Match");
+    if (!forceRefresh && ifNoneMatch && ifNoneMatch.trim() === discovery.etag) {
+      return new Response(null, {
+        status: 304,
+        headers: {
+          ...buildCorsHeaders(),
+          ...authHeaders,
+          ETag: discovery.etag,
+          "Cache-Control": `private, max-age=${Math.min(3600, discovery.cacheTtlSeconds)}`
+        }
+      });
+    }
     const visibleModels = includeDead
       ? discovery.models
       : discovery.models.filter((entry) => !sharedDeadModelStore.isDead(entry.provider, entry.id, nowMs));
     return jsonResponse(
       {
         object: "list",
+        brand_name: SERVER_BRAND_NAME,
         free_tier_only: true,
         unlimited_free_access: true,
         updated_at: discovery.updatedAt,
@@ -355,7 +521,11 @@ export async function handleGatewayRequest(
         }))
       },
       200,
-      authHeaders
+      {
+        ...authHeaders,
+        ETag: discovery.etag,
+        "Cache-Control": `private, max-age=${Math.min(3600, discovery.cacheTtlSeconds)}`
+      }
     );
   }
 
@@ -420,9 +590,9 @@ export async function handleGatewayRequest(
   }
 
   if (method === "POST" && path === "/v1/audio/speech") {
-    let body: SpeechRequestBody;
+    let body: MultiVoiceSpeechRequestBody;
     try {
-      body = (await request.json()) as SpeechRequestBody;
+      body = (await request.json()) as MultiVoiceSpeechRequestBody;
     } catch {
       return jsonResponse(
         {
@@ -437,8 +607,7 @@ export async function handleGatewayRequest(
         authHeaders
       );
     }
-    const resp = await handleSpeechSynthesis(body, env);
-    return withExtraHeaders(resp, authHeaders);
+    return handleMultiVoiceSpeech(body, env, { fetchFn: options.fetchFn, authHeaders });
   }
 
   if (method === "GET" && path === "/v1/video/providers") {
@@ -697,7 +866,11 @@ export async function handleGatewayRequest(
 }
 
 export default {
-  async fetch(request: Request, env: GatewayEnv): Promise<Response> {
-    return handleGatewayRequest(request, env);
+  async fetch(
+    request: Request,
+    env: GatewayEnv,
+    ctx?: { waitUntil(promise: Promise<unknown>): void }
+  ): Promise<Response> {
+    return handleGatewayRequest(request, env, { executionCtx: ctx });
   }
 };

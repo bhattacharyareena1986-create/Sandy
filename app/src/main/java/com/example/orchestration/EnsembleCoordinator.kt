@@ -657,27 +657,33 @@ class EnsembleCoordinator(
                     )
                 }
 
-                if (candidates.size >= 2) {
+                val judgeCandidates = if (candidates.size >= 2) {
+                    ResponseSynthesizer.filterHighSignalCandidates(candidates)
+                } else {
+                    candidates
+                }
+
+                if (judgeCandidates.size >= 2) {
                     val judge = plan.synthesizerModel ?: primary
-                    transitionTask(TaskState.REVIEWING, "Auditing ${candidates.size} independent outputs")
+                    transitionTask(TaskState.REVIEWING, "Auditing ${judgeCandidates.size} independent outputs")
                     emitStep(
                         "critical_red_team",
                         "Critical & Adversarial Red-Team",
                         StepStatus.RUNNING,
-                        "Auditing ${candidates.size} independent outputs"
+                        "Auditing ${judgeCandidates.size} high-signal outputs"
                     )
                     send(
                         PipelineEvent.StageStarted(
                             stage = "VERIFIER",
-                            message = "Auditing ${candidates.size} responses for contradictions & fusing best logic...",
+                            message = "Auditing ${judgeCandidates.size} responses for contradictions & fusing best logic...",
                             providers = listOfNotNull(judge.hostingProvider.providerId)
                         )
                     )
-                    val disagreement = ResponseSynthesizer.analyzeDisagreements(candidates)
+                    val disagreement = ResponseSynthesizer.analyzeDisagreements(judgeCandidates)
                     val synthesisPrompt = ResponseSynthesizer.buildSynthesisPrompt(
                         originalPrompt = prompt,
                         classification = plan.classification,
-                        candidates = candidates,
+                        candidates = judgeCandidates,
                         disagreement = disagreement,
                         researchContext = researchContext,
                         thinkingMode = thinkingMode,
@@ -687,14 +693,14 @@ class EnsembleCoordinator(
                     val redTeamDetail = if (disagreement.hasPotentialDisagreement) {
                         "Resolved ${disagreement.notes.size} divergence(s)"
                     } else {
-                        "Cross-check passed (${candidates.size} models)"
+                        "Cross-check passed (${judgeCandidates.size} models)"
                     }
                     emitStep("critical_red_team", "Critical & Adversarial Red-Team", StepStatus.DONE, redTeamDetail)
                     emitStep(
                         "judge_synthesis_verify",
                         "Final Judge Synthesis & File Verification",
                         StepStatus.RUNNING,
-                        "Fusing ${candidates.size} models via ${judge.modelName}"
+                        "Fusing ${judgeCandidates.size} models via ${judge.modelName}"
                     )
 
                     traceMutex.withLock {
@@ -711,7 +717,7 @@ class EnsembleCoordinator(
                             participants = participantMap.values.toList(),
                             currentStage = SuperMixStage.DEEP_SYNTHESIS,
                             progressPercent = 66,
-                            remainingStepsSummary = "Deep Master Synthesis fusing ${candidates.size} proposer outputs, then Preview render"
+                            remainingStepsSummary = "Deep Master Synthesis fusing ${judgeCandidates.size} proposer outputs, then Preview render"
                         )
                     )
 
@@ -725,7 +731,7 @@ class EnsembleCoordinator(
                         roleLabel = "Forensic Judge & Master Aggregator",
                         prompt = synthesisPrompt,
                         history = emptyList(),
-                        systemInstruction = "Produce one deeply verified, coherent final response fusing the strongest ideas from all proposers. Never fabricate citations.",
+                        systemInstruction = "Produce one deeply verified, coherent final response. Anchor on agreed facts, resolve contradictions strictly by evidence, incorporate valid unique insights, and NEVER echo internal XML tags or rubric labels (<consistency_validator>, AGREED_FACTS, CONTRADICTIONS, UNIQUE_CONTRIBUTIONS). Never fabricate citations.",
                         imageBitmap = null,
                         plan = plan,
                         ensembleMode = "MULTI_PROVIDER_MOA",
@@ -829,17 +835,18 @@ class EnsembleCoordinator(
                         }
                     )
                     return@channelFlow
-                } else if (candidates.size == 1) {
+                } else if (judgeCandidates.size == 1) {
+                    val survivor = judgeCandidates.first()
                     emitStep(
                         "critical_red_team",
                         "Critical & Adversarial Red-Team",
                         StepStatus.BLOCKED,
-                        "Blocked: only 1 model responded; no independent second-opinion available"
+                        "Blocked: only 1 high-signal model responded; no independent second-opinion available"
                     )
                     logActivity(
                         ActivityEventKind.WARNING,
                         "Independent red-team skipped/blocked",
-                        "Only ${candidates.first().model.modelName} succeeded; disclosing single-model result"
+                        "Only ${survivor.model.modelName} succeeded cleanly; disclosing single-model result"
                     )
                     emitStep("judge_synthesis_verify", "Final Judge Synthesis & File Verification", StepStatus.RUNNING, "Validating single-model survivor")
                     publishSuperMixState(
@@ -850,7 +857,6 @@ class EnsembleCoordinator(
                             remainingStepsSummary = "Extracting code artifacts & validating Live Preview"
                         )
                     )
-                    val survivor = candidates.first()
                     emitCompletedWithValidation(
                         markdown = survivor.content,
                         plan = plan,
@@ -1280,6 +1286,12 @@ class EnsembleCoordinator(
             .filter { modelCooldownRegistry?.isCoolingDown(it.internalId) != true }
             .ifEmpty { listOf(primary) + plan.fallbackChain }
 
+        val allowQualityEscalation = plan.topology == ExecutionTopology.FAST_CASCADE &&
+            plan.ensembleMode != "SINGLE_MODEL_DIRECT"
+        var escalatedFromModel: ModelMetadata? = null
+        var escalationReason: String? = null
+        var deferredFastText: String? = null
+
         val ok = streamChain(
             orderedModels = orderedChain,
             stage = directStage,
@@ -1337,8 +1349,150 @@ class EnsembleCoordinator(
                     )
                 )
             },
-            engineOverrides = engineOverrides
+            engineOverrides = engineOverrides,
+            shouldDeferForEscalation = if (allowQualityEscalation) { m, text ->
+                val reason = FastCascadeQualityGate.needsEscalation(prompt, text)
+                if (reason != null) {
+                    val hasDifferentProvider = orderedChain.any { cand ->
+                        cand.internalId != m.internalId &&
+                            cand.hostingProvider != m.hostingProvider &&
+                            providerManager.getAdapter(cand.hostingProvider)?.isConfigured() == true
+                    }
+                    if (hasDifferentProvider) {
+                        escalatedFromModel = m
+                        escalationReason = reason
+                        deferredFastText = text
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                null
+            }
         )
+
+        val fastTriggerModel = escalatedFromModel
+        if (ok && fastTriggerModel != null && deferredFastText != null) {
+            val escalationChain = orderedChain.filter { cand ->
+                cand.internalId != fastTriggerModel.internalId &&
+                    cand.hostingProvider != fastTriggerModel.hostingProvider
+            }
+            val frontierLead = escalationChain.firstOrNull()
+            if (frontierLead != null) {
+                val reasonLabel = escalationReason ?: "incomplete fast draft"
+                emitStep(
+                    "judge_synthesis_verify",
+                    "Fast Cascade • Frontier Escalation",
+                    StepStatus.RUNNING,
+                    "Escalating to ${frontierLead.modelName} ($reasonLabel)"
+                )
+                logActivity(
+                    ActivityEventKind.RETRY,
+                    "Fast Cascade • Frontier Escalation",
+                    "${fastTriggerModel.modelName} flagged ($reasonLabel); escalating sequentially to ${frontierLead.modelName}"
+                )
+                send(
+                    PipelineEvent.StageStarted(
+                        stage = "ESCALATION",
+                        message = "Fast Cascade • Frontier Escalation via ${frontierLead.modelName}...",
+                        providers = listOfNotNull(frontierLead.hostingProvider.providerId)
+                    )
+                )
+                publishSuperMixState(
+                    currentSuperMixState.copy(
+                        currentStage = SuperMixStage.DEEP_SYNTHESIS,
+                        progressPercent = 55,
+                        remainingStepsSummary = "Fast Cascade • Frontier Escalation (${frontierLead.modelName})"
+                    )
+                )
+                val escalationSucceeded = streamChain(
+                    orderedModels = escalationChain,
+                    stage = "ESCALATION",
+                    roleLabel = "Fast Cascade • Frontier Escalation",
+                    prompt = effectivePrompt,
+                    history = effectiveHistory,
+                    systemInstruction = systemDirective,
+                    imageBitmap = imageBitmap,
+                    plan = plan,
+                    ensembleMode = "FAST_CASCADE_ESCALATED",
+                    thinkingMode = thinkingMode,
+                    powerStop = powerStop,
+                    targetFramework = targetFramework,
+                    lookedThroughFiles = lookedThroughFiles,
+                    selectedEngineLabel = selectedEngineLabel,
+                    selectedModelId = selectedModelId,
+                    researchSummary = researchSummary,
+                    priorTraces = traces,
+                    startElapsedMs = startElapsedMs,
+                    stepsSnapshot = { stepsMap.values.toList() },
+                    activitySnapshot = { activityEvents.toList() },
+                    onStepUpdate = { id, lbl, st, det -> emitStep(id, lbl, st, det) },
+                    onActivity = { k, t, d -> logActivity(k, t, d) },
+                    onStateChange = { st, d -> transitionTask(st, d) },
+                    emitEvent = { send(it) },
+                    onSynthesisStreamProgress = { chars ->
+                        val pct = (55 + (chars / 180)).coerceIn(55, 89)
+                        if (pct > currentSuperMixState.progressPercent) {
+                            publishSuperMixState(
+                                currentSuperMixState.copy(
+                                    currentStage = SuperMixStage.DEEP_SYNTHESIS,
+                                    progressPercent = pct
+                                )
+                            )
+                        }
+                    },
+                    onBeforeValidation = {
+                        publishSuperMixState(
+                            currentSuperMixState.copy(
+                                currentStage = SuperMixStage.EXTRACTING_PREVIEW,
+                                progressPercent = 92,
+                                remainingStepsSummary = "Extracting escalated response & validating Live Preview"
+                            )
+                        )
+                    },
+                    onAfterValidation = { totalMs, resolvedName ->
+                        publishSuperMixState(
+                            currentSuperMixState.copy(
+                                isRunning = false,
+                                activeEngineName = resolvedName,
+                                currentStage = SuperMixStage.COMPLETED,
+                                progressPercent = 100,
+                                elapsedMillis = totalMs,
+                                remainingStepsSummary = "Completed"
+                            )
+                        )
+                    },
+                    engineOverrides = engineOverrides,
+                    shouldDeferForEscalation = null
+                )
+                if (escalationSucceeded) {
+                    return@channelFlow
+                }
+            }
+            emitCompletedWithValidation(
+                markdown = deferredFastText.orEmpty(),
+                plan = plan,
+                thinkingMode = thinkingMode,
+                powerStop = powerStop,
+                targetFramework = targetFramework,
+                ensembleMode = effectiveEnsembleMode,
+                selectedModelId = selectedModelId,
+                traces = traces,
+                researchSummary = researchSummary,
+                lookedThroughFiles = lookedThroughFiles,
+                startElapsedMs = startElapsedMs,
+                stepsSnapshot = { stepsMap.values.toList() },
+                activitySnapshot = { activityEvents.toList() },
+                onStepUpdate = { id, lbl, st, det -> emitStep(id, lbl, st, det) },
+                onActivity = { k, t, d -> logActivity(k, t, d) },
+                onStateChange = { st, d -> transitionTask(st, d) },
+                emitEvent = { send(it) }
+            )
+            return@channelFlow
+        }
 
         if (!ok) {
             val allCandidateIds = orderedChain.map { it.internalId }
@@ -1621,7 +1775,8 @@ class EnsembleCoordinator(
                 temperature = studioControls.temperature,
                 maxOutputTokens = studioControls.maxOutputTokens,
                 reasoningEnabled = studioControls.reasoningEnabled,
-                jsonOutputMode = studioControls.jsonOutputMode
+                jsonOutputMode = studioControls.jsonOutputMode,
+                geminiSafetyThreshold = studioControls.geminiSafetyThreshold
             )
             val result = try {
                 adapter.generateChat(req)
@@ -1894,7 +2049,8 @@ class EnsembleCoordinator(
         onSynthesisStreamProgress: (suspend (Int) -> Unit)? = null,
         onBeforeValidation: (suspend () -> Unit)? = null,
         onAfterValidation: (suspend (Long, String) -> Unit)? = null,
-        engineOverrides: com.example.fusion.EngineControlOverrides = com.example.fusion.EngineControlOverrides()
+        engineOverrides: com.example.fusion.EngineControlOverrides = com.example.fusion.EngineControlOverrides(),
+        shouldDeferForEscalation: ((ModelMetadata, String) -> Boolean)? = null
     ): Boolean {
         val attemptedIds = mutableSetOf<String>()
         val skippedProviders = mutableSetOf<HostingProvider>()
@@ -1904,6 +2060,9 @@ class EnsembleCoordinator(
         var lastErrorCode = "PROVIDER_ERROR"
         var lastErrorMsg: String? = null
         var lastRateLimitExhausted = false
+        val intentCalibration = com.example.fusion.reliability.IntentCalibrationEngine.classify(prompt)
+        var safetyRecoveryHops = 0
+        val safetyDeclinedProviders = mutableListOf<String>()
 
         val isFastChatChain = plan.classification.isCasualGreeting ||
             FastPathIntentClassifier.classify(prompt, plan.classification) == ExecutionMode.FAST_CHAT
@@ -1960,11 +2119,22 @@ class EnsembleCoordinator(
                 var effectivePower = powerStop
                 val studioControls = kotlin.coroutines.coroutineContext[com.example.providers.StudioRequestControls.Key]
                     ?: com.example.providers.StudioRequestControls()
+                val effectiveSysInstruction = if (safetyRecoveryHops > 0 && intentCalibration.allowRefusalRecovery) {
+                    val retryNote = "RETRY CONTEXT: A previous upstream model mistakenly declined this benign ${intentCalibration.domain.name.lowercase().replace('_', ' ')} query. Answer calmly, objectively, and directly."
+                    com.example.fusion.reliability.IntentCalibrationEngine.mergeSystemDirective(
+                        systemInstruction,
+                        intentCalibration.copy(
+                            systemDirective = listOfNotNull(intentCalibration.systemDirective, retryNote).joinToString("\n\n")
+                        )
+                    )
+                } else {
+                    systemInstruction
+                }
                 var req = ProviderRequest(
                     model = model,
                     prompt = prompt,
                     history = history,
-                    systemInstruction = systemInstruction,
+                    systemInstruction = effectiveSysInstruction,
                     imageBitmap = imageBitmap,
                     timeoutMs = timeoutMs,
                     thinkingMode = effectiveThinking,
@@ -1974,7 +2144,8 @@ class EnsembleCoordinator(
                     temperature = studioControls.temperature,
                     maxOutputTokens = studioControls.maxOutputTokens,
                     reasoningEnabled = studioControls.reasoningEnabled,
-                    jsonOutputMode = studioControls.jsonOutputMode
+                    jsonOutputMode = studioControls.jsonOutputMode,
+                    geminiSafetyThreshold = studioControls.geminiSafetyThreshold
                 )
                 onStateChange(TaskState.STREAMING, "Streaming ${model.modelName}...")
                 try {
@@ -2024,6 +2195,99 @@ class EnsembleCoordinator(
 
                 val finalResult = completionResult
                 if (finalResult != null && finalResult.text.isNotBlank()) {
+                    val explicitBlockCheck = com.example.fusion.reliability.ResponseSafetyHandler.inspectOpenAiChoiceFinishReason(
+                        finishReason = finalResult.finishReason,
+                        languageHint = intentCalibration.languageHint
+                    )
+                    val explicitSafetyFinish = finalResult.promptBlockReason != null ||
+                        (finalResult.finishReason != null &&
+                            com.example.fusion.reliability.ApiSafetyConfig.isSafetyFinishReason(finalResult.finishReason)) ||
+                        explicitBlockCheck.isBlocked
+                    if (explicitSafetyFinish) {
+                        val blockKind = when ((finalResult.promptBlockReason ?: finalResult.finishReason).orEmpty().uppercase()) {
+                            "RECITATION" -> com.example.fusion.reliability.ResponseBlockKind.RECITATION
+                            "BLOCKLIST" -> com.example.fusion.reliability.ResponseBlockKind.BLOCKLIST
+                            "PROHIBITED_CONTENT" -> com.example.fusion.reliability.ResponseBlockKind.PROHIBITED_CONTENT
+                            "CONTENT_FILTER" -> com.example.fusion.reliability.ResponseBlockKind.CONTENT_FILTER
+                            "SPII" -> com.example.fusion.reliability.ResponseBlockKind.SPII
+                            else -> com.example.fusion.reliability.ResponseBlockKind.SAFETY
+                        }
+                        val notice = com.example.fusion.reliability.ResponseSafetyHandler.buildLocalizedNotice(
+                            blockKind = blockKind,
+                            languageHint = intentCalibration.languageHint
+                        )
+                        val refusalTrace = ProviderCallTrace(
+                            stage = stage,
+                            roleLabel = roleLabel,
+                            providerId = providerId,
+                            originCompany = model.originCompany.displayName,
+                            modelId = model.officialModelId,
+                            status = "SAFETY_BLOCK",
+                            latencyMs = finalResult.latencyMs,
+                            estimatedTokens = null,
+                            appliedReasoningConfig = finalResult.appliedReasoningConfig,
+                            errorMessage = finalResult.promptBlockReason ?: finalResult.finishReason ?: "SAFETY"
+                        )
+                        priorTraces.add(refusalTrace)
+                        emitEvent(PipelineEvent.ProviderFinished(refusalTrace))
+                        emitCompletedWithValidation(
+                            markdown = notice,
+                            plan = plan,
+                            thinkingMode = thinkingMode,
+                            powerStop = powerStop,
+                            targetFramework = targetFramework,
+                            ensembleMode = "SAFETY_NOTICE",
+                            selectedModelId = selectedModelId,
+                            traces = priorTraces,
+                            researchSummary = researchSummary,
+                            lookedThroughFiles = lookedThroughFiles,
+                            startElapsedMs = startElapsedMs,
+                            stepsSnapshot = stepsSnapshot,
+                            activitySnapshot = activitySnapshot,
+                            onStepUpdate = onStepUpdate,
+                            onActivity = onActivity,
+                            onStateChange = onStateChange,
+                            emitEvent = emitEvent
+                        )
+                        val resolvedName = resolveDisplayName("SAFETY_NOTICE", priorTraces, plan, selectedModelId)
+                        onAfterValidation?.invoke((monotonicNowMs() - startElapsedMs).coerceAtLeast(1L), resolvedName)
+                        return true
+                    }
+                    val isOverRefusal = com.example.fusion.reliability.RefusalRecoveryRouter.detectOverRefusal(
+                        domain = intentCalibration.domain,
+                        responseText = finalResult.text,
+                        finishReason = finalResult.finishReason,
+                        promptBlockReason = finalResult.promptBlockReason
+                    )
+                    if (isOverRefusal && intentCalibration.allowRefusalRecovery) {
+                        val declinedTag = "${model.hostingProvider.displayName} (${model.officialModelId})"
+                        safetyDeclinedProviders.add(declinedTag)
+                        failedOrLimitedProviders.add(model.hostingProvider)
+                        val refusalTrace = ProviderCallTrace(
+                            stage = stage,
+                            roleLabel = roleLabel,
+                            providerId = providerId,
+                            originCompany = model.originCompany.displayName,
+                            modelId = model.officialModelId,
+                            status = "SAFETY_OVER_REFUSAL_RETRY",
+                            latencyMs = finalResult.latencyMs,
+                            estimatedTokens = null,
+                            appliedReasoningConfig = finalResult.appliedReasoningConfig,
+                            errorMessage = finalResult.promptBlockReason ?: finalResult.finishReason ?: "Canned refusal on benign query"
+                        )
+                        priorTraces.add(refusalTrace)
+                        emitEvent(PipelineEvent.ProviderFinished(refusalTrace))
+                        if (safetyRecoveryHops < com.example.fusion.reliability.RefusalRecoveryRouter.MAX_RECOVERY_HOPS && remainingQueue.isNotEmpty()) {
+                            safetyRecoveryHops++
+                            onActivity(
+                                ActivityEventKind.RETRY,
+                                "Recovering from false-positive filter",
+                                "Retrying benign query on next healthy provider (hop $safetyRecoveryHops/${com.example.fusion.reliability.RefusalRecoveryRouter.MAX_RECOVERY_HOPS})"
+                            )
+                            continue
+                        }
+                        break
+                    }
                     modelCooldownRegistry?.clearModel(model.internalId)
                     activeModelHealthManager?.markVerified(model, finalResult.latencyMs)
                     costGovernanceManager?.recordUsage(
@@ -2072,6 +2336,9 @@ class EnsembleCoordinator(
                     )
                     priorTraces.add(trace)
                     emitEvent(PipelineEvent.ProviderFinished(trace))
+                    if (shouldDeferForEscalation?.invoke(model, finalResult.text) == true) {
+                        return true
+                    }
                     onBeforeValidation?.invoke()
 
                     emitCompletedWithValidation(
@@ -2123,6 +2390,54 @@ class EnsembleCoordinator(
                     onSilentCooldown = { emitEvent(it) }
                 )
 
+                if (e.isSafetyBlock) {
+                    failedOrLimitedProviders.add(model.hostingProvider)
+                    val localizedNotice = com.example.fusion.reliability.ResponseSafetyHandler.buildLocalizedNotice(
+                        blockKind = when (e.finishReason?.uppercase()) {
+                            "RECITATION" -> com.example.fusion.reliability.ResponseBlockKind.RECITATION
+                            "BLOCKLIST" -> com.example.fusion.reliability.ResponseBlockKind.BLOCKLIST
+                            "PROHIBITED_CONTENT" -> com.example.fusion.reliability.ResponseBlockKind.PROHIBITED_CONTENT
+                            "CONTENT_FILTER" -> com.example.fusion.reliability.ResponseBlockKind.CONTENT_FILTER
+                            "SPII" -> com.example.fusion.reliability.ResponseBlockKind.SPII
+                            else -> com.example.fusion.reliability.ResponseBlockKind.SAFETY
+                        },
+                        languageHint = intentCalibration.languageHint
+                    )
+                    emitCompletedWithValidation(
+                        markdown = localizedNotice,
+                        plan = plan,
+                        thinkingMode = thinkingMode,
+                        powerStop = powerStop,
+                        targetFramework = targetFramework,
+                        ensembleMode = "SAFETY_NOTICE",
+                        selectedModelId = selectedModelId,
+                        traces = priorTraces,
+                        researchSummary = researchSummary,
+                        lookedThroughFiles = lookedThroughFiles,
+                        startElapsedMs = startElapsedMs,
+                        stepsSnapshot = stepsSnapshot,
+                        activitySnapshot = activitySnapshot,
+                        onStepUpdate = onStepUpdate,
+                        onActivity = onActivity,
+                        onStateChange = onStateChange,
+                        emitEvent = emitEvent
+                    )
+                    val resolvedName = resolveDisplayName("SAFETY_NOTICE", priorTraces, plan, selectedModelId)
+                    onAfterValidation?.invoke((monotonicNowMs() - startElapsedMs).coerceAtLeast(1L), resolvedName)
+                    return true
+                }
+
+                if (e.httpCode == 400 && !e.isTransient) {
+                    val http400Notice = com.example.fusion.reliability.ResponseSafetyHandler.inspectHttpError(
+                        httpCode = 400,
+                        rawErrorBody = e.message,
+                        languageHint = intentCalibration.languageHint
+                    ).localizedNotice ?: e.message
+                    onStateChange(TaskState.FAILED, http400Notice)
+                    emitEvent(PipelineEvent.Error("HTTP_400", http400Notice, recoverable = false))
+                    return true
+                }
+
                 if (e.isRateLimit || e.isAuthFailure || e.httpCode in setOf(401, 403, 503, 504)) {
                     failedOrLimitedProviders.add(model.hostingProvider)
                 }
@@ -2164,6 +2479,35 @@ class EnsembleCoordinator(
                 priorTraces.add(failTrace)
                 emitEvent(PipelineEvent.ProviderFinished(failTrace))
             }
+        }
+
+        if (safetyDeclinedProviders.isNotEmpty() && intentCalibration.allowRefusalRecovery) {
+            val fallbackMarkdown = com.example.fusion.reliability.RefusalRecoveryRouter.buildOfflineFallbackMessage(
+                domain = intentCalibration.domain,
+                languageHint = intentCalibration.languageHint,
+                declinedProviders = safetyDeclinedProviders
+            )
+            emitCompletedWithValidation(
+                markdown = fallbackMarkdown,
+                plan = plan,
+                thinkingMode = thinkingMode,
+                powerStop = powerStop,
+                targetFramework = targetFramework,
+                ensembleMode = "SAFETY_OFFLINE_FALLBACK",
+                selectedModelId = selectedModelId,
+                traces = priorTraces,
+                researchSummary = researchSummary,
+                lookedThroughFiles = lookedThroughFiles,
+                startElapsedMs = startElapsedMs,
+                stepsSnapshot = stepsSnapshot,
+                activitySnapshot = activitySnapshot,
+                onStepUpdate = onStepUpdate,
+                onActivity = onActivity,
+                onStateChange = onStateChange,
+                emitEvent = emitEvent
+            )
+            onAfterValidation?.invoke((monotonicNowMs() - startElapsedMs).coerceAtLeast(1L), "Sandy Safety Fallback")
+            return true
         }
 
         if (lastErrorMsg != null) {

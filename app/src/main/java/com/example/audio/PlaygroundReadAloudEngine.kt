@@ -258,11 +258,20 @@ class PlaygroundReadAloudEngine(
         val gatewayUrl = gatewayBaseUrlProvider?.invoke()?.trim()?.trimEnd('/').orEmpty()
         val hasMasterToken = gatewayTokenProvider?.invoke()?.trim()?.isNotEmpty() == true
         val hasDualAuthSession = gatewayAuthProvider != null && (hasGatewayAuthSessionProvider?.invoke() ?: true)
-        val canTryCloudMelo = currentLocale.language.equals("en", ignoreCase = true) &&
+        val selectedPersona = com.example.voice.CloudVoiceLibrary.findById(
+            com.example.voice.CloudVoiceLibrary.loadSelectedVoiceId(appContext)
+        )
+        val langTag = com.example.voice.CloudVoiceLibrary.detectLanguageCode(cleaned)
+        val shortLang = when {
+            langTag.startsWith("bn", ignoreCase = true) -> "BN"
+            langTag.startsWith("hi", ignoreCase = true) -> "HI"
+            else -> "EN"
+        }
+        val canTryCloudSpeech =
             gatewayUrl.startsWith("https://", ignoreCase = true) &&
             (hasMasterToken || hasDualAuthSession)
 
-        if (canTryCloudMelo) {
+        if (canTryCloudSpeech) {
             val speechChunks = buildSpeechChunks(sentences, maxChars = 580)
             if (speechChunks.isNotEmpty()) {
                 requestFocus()
@@ -272,8 +281,8 @@ class PlaygroundReadAloudEngine(
                         isPlaying = true,
                         isPaused = false,
                         messageId = messageId,
-                        voiceQualityLabel = "Cloud MeloTTS",
-                        languageLabel = "EN",
+                        voiceQualityLabel = "Cloud ${selectedPersona.displayName}",
+                        languageLabel = shortLang,
                         currentSentenceIndex = 0,
                         totalSentences = sentences.size,
                         progressFraction = 0.02f,
@@ -283,7 +292,7 @@ class PlaygroundReadAloudEngine(
                 }
                 startWaveformAnimation()
                 cloudPlaybackJob = scope.launch {
-                    val firstFile = withTimeoutOrNull(2900L) {
+                    val firstFile = withTimeoutOrNull(3500L) {
                         withContext(Dispatchers.IO) {
                             fetchMeloChunkFile(
                                 gatewayUrl = gatewayUrl,
@@ -428,9 +437,14 @@ class PlaygroundReadAloudEngine(
         textChunk: String,
         file: File
     ): MeloAttemptResult = runCatching {
+        val voiceId = com.example.voice.CloudVoiceLibrary.loadSelectedVoiceId(appContext)
+        val languageCode = com.example.voice.CloudVoiceLibrary.detectLanguageCode(textChunk)
         val payload = JSONObject()
             .put("input", textChunk.take(600))
-            .put("lang", "EN")
+            .put("voice_id", voiceId)
+            .put("language", languageCode)
+            .put("format", "mp3")
+            .put("speed", _state.value.speedMultiplier.toDouble())
         val req = Request.Builder()
             .url("$gatewayUrl/v1/audio/speech")
             .header("Authorization", "Bearer $bearerToken")
@@ -443,7 +457,8 @@ class PlaygroundReadAloudEngine(
                 return@runCatching MeloAttemptResult(file = null, httpCode = code)
             }
             val bodyStr = resp.body?.string().orEmpty()
-            val b64 = JSONObject(bodyStr).optString("audio_b64")
+            val json = JSONObject(bodyStr)
+            val b64 = json.optString("audio_b64").ifBlank { json.optString("audio_base64") }
             if (b64.isBlank()) return@runCatching MeloAttemptResult(file = null, httpCode = code)
             val bytes = Base64.decode(b64, Base64.DEFAULT)
             if (bytes.isEmpty()) return@runCatching MeloAttemptResult(file = null, httpCode = code)

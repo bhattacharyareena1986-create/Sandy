@@ -5,6 +5,7 @@ import com.example.models.HostingProvider
 import org.json.JSONObject
 import java.security.SecureRandom
 import java.util.Arrays
+import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.SecretKeyFactory
@@ -37,6 +38,64 @@ object EncryptedKeyVaultManager {
     private const val WRONG_PIN_OR_CORRUPTED = "Wrong PIN or corrupted vault"
 
     private val secureRandom = SecureRandom()
+    private val activeKeyCache = ConcurrentHashMap<HostingProvider, String>()
+
+    @Volatile
+    private var cacheWarmed = false
+
+    /**
+     * Thread-safe sub-5ms in-memory lookup backed by [store].
+     */
+    fun getKey(provider: HostingProvider, store: SecureCredentialStore? = null): String? {
+        activeKeyCache[provider]?.let { return it }
+        if (store != null) {
+            val resolved = store.getApiKey(provider)?.trim().orEmpty()
+            if (resolved.isNotEmpty()) {
+                activeKeyCache[provider] = resolved
+                return resolved
+            }
+        }
+        return null
+    }
+
+    /**
+     * Returns a snapshot of all active cached API keys with zero main-thread disk I/O once warmed.
+     */
+    fun getAllActiveKeys(store: SecureCredentialStore? = null): Map<HostingProvider, String> {
+        if (!cacheWarmed && store != null) {
+            synchronized(activeKeyCache) {
+                if (!cacheWarmed) {
+                    val fresh = store.getAllActiveKeys()
+                    activeKeyCache.clear()
+                    activeKeyCache.putAll(fresh)
+                    cacheWarmed = true
+                }
+            }
+        }
+        return LinkedHashMap(activeKeyCache)
+    }
+
+    fun warmCache(store: SecureCredentialStore) {
+        synchronized(activeKeyCache) {
+            activeKeyCache.clear()
+            activeKeyCache.putAll(store.getAllActiveKeys())
+            cacheWarmed = true
+        }
+    }
+
+    fun putCachedKey(provider: HostingProvider, value: String) {
+        val trimmed = value.trim()
+        if (trimmed.isEmpty()) {
+            activeKeyCache.remove(provider)
+        } else {
+            activeKeyCache[provider] = trimmed
+        }
+    }
+
+    fun invalidateCache() {
+        activeKeyCache.clear()
+        cacheWarmed = false
+    }
 
     /**
      * Validates a user-chosen Vault PIN (4–16 non-blank characters).
@@ -174,6 +233,8 @@ object EncryptedKeyVaultManager {
                 restoredCount++
             }
         }
+        invalidateCache()
+        warmCache(store)
         return Result.success(restoredCount)
     }
 

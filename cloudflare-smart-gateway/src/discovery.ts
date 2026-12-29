@@ -48,12 +48,23 @@ export interface ProviderDiscoveryStatus {
 export interface LiveDiscoveryResult {
   models: RegistryModelEntry[];
   updatedAt: string;
+  etag: string;
   cacheHit: boolean;
   cacheTtlSeconds: number;
   addedModels: string[];
   prunedModels: string[];
   deadCooldownModels: string[];
   providerStatuses: ProviderDiscoveryStatus[];
+}
+
+function computeCatalogEtag(updatedAt: string, models: RegistryModelEntry[]): string {
+  const seed = `${updatedAt}|${models.map((m) => `${m.provider}:${m.id}`).join(",")}`;
+  let hash = 2166136261;
+  for (let i = 0; i < seed.length; i++) {
+    hash ^= seed.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `"apex-m-${(hash >>> 0).toString(16)}"`;
 }
 
 export interface DeadModelEntry {
@@ -655,9 +666,11 @@ export async function discoverLiveModels(
     return a.priority - b.priority;
   });
 
+  const updatedAtIso = new Date(nowMs).toISOString();
   const payloadWithoutMeta: Omit<LiveDiscoveryResult, "cacheHit" | "deadCooldownModels"> = {
     models: mergedModels,
-    updatedAt: new Date(nowMs).toISOString(),
+    updatedAt: updatedAtIso,
+    etag: computeCatalogEtag(updatedAtIso, mergedModels),
     cacheTtlSeconds,
     addedModels: addedModels.sort(),
     prunedModels: prunedModels.sort(),

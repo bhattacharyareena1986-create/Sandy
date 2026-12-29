@@ -74,7 +74,7 @@ object ModelCapabilityRegistry {
     )
 
     private val gemini4CarbonSpec = ModelCapabilitySpec(
-        canonicalIdPattern = "gemini-4-carbon",
+        canonicalIdPattern = "gemini-4-carbon|gemini-4-argon",
         provider = null,
         paramStyle = ReasoningParamStyle.GEMINI_THINKING_LEVEL,
         allowedEffortValues = setOf("low", "medium", "high"),
@@ -187,7 +187,7 @@ object ModelCapabilityRegistry {
         if (cleanId.contains("gemma-3") || (cleanId.contains("gemma-4") && provider != HostingProvider.OPENROUTER_FREE)) {
             return gemma3Spec
         }
-        if (cleanId == "gemini-4-carbon") {
+        if (cleanId == "gemini-4-carbon" || cleanId == "gemini-4-argon") {
             return gemini4CarbonSpec
         }
         if (cleanId == "gemini-4-neon") {

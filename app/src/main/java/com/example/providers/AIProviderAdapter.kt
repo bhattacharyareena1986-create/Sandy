@@ -21,7 +21,8 @@ data class StudioRequestControls(
     val reasoningEnabled: Boolean? = null,
     val jsonOutputMode: Boolean = false,
     val customSystemInstructions: String = "",
-    val presetSystemDirective: String = ""
+    val presetSystemDirective: String = "",
+    val geminiSafetyThreshold: String = com.example.fusion.reliability.ApiSafetyConfig.DEFAULT_THRESHOLD.name
 ) : kotlin.coroutines.AbstractCoroutineContextElement(Key) {
     companion object Key : kotlin.coroutines.CoroutineContext.Key<StudioRequestControls>
 }
@@ -43,7 +44,8 @@ data class ProviderRequest(
     val maxOutputTokens: Int? = null,
     val reasoningEnabled: Boolean? = null,
     val jsonOutputMode: Boolean = false,
-    val strictProvider: Boolean = false
+    val strictProvider: Boolean = false,
+    val geminiSafetyThreshold: String = com.example.fusion.reliability.ApiSafetyConfig.DEFAULT_THRESHOLD.name
 )
 
 sealed interface ProviderStreamEvent {
@@ -69,7 +71,9 @@ data class ProviderCompletionResult(
     val gatewayAuthStage: String? = null,
     val gatewayAuthMode: String? = null,
     val gatewayReasoningApplied: String? = null,
-    val gatewayMaxTokens: Int? = null
+    val gatewayMaxTokens: Int? = null,
+    val finishReason: String? = null,
+    val promptBlockReason: String? = null
 )
 
 data class ConnectionTestResult(
@@ -108,6 +112,9 @@ class ProviderException(
     val retryAfterSeconds: Long? = null,
     val rateLimitHeadersSummary: String? = null,
     val isGatewayFallbackEligible: Boolean = false,
+    val isSafetyBlock: Boolean = false,
+    val finishReason: String? = null,
+    val promptBlockReason: String? = null,
     override val message: String,
     override val cause: Throwable? = null
 ) : Exception(message, cause)

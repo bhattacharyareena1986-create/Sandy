@@ -1,12 +1,15 @@
 package com.example.ui.screens
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,26 +28,45 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
-import androidx.compose.material.icons.outlined.Add
-import androidx.compose.material.icons.outlined.Close
-import androidx.compose.material.icons.outlined.ContentCopy
-import androidx.compose.material.icons.outlined.Refresh
-import androidx.compose.material.icons.outlined.GraphicEq
-import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.automirrored.outlined.VolumeUp
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.CloudDownload
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.GraphicEq
+import androidx.compose.material.icons.outlined.Mic
+import androidx.compose.material.icons.outlined.PhotoCamera
+import androidx.compose.material.icons.outlined.PhotoLibrary
+import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.TravelExplore
+import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.core.content.ContextCompat
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -75,6 +97,9 @@ import com.example.repositories.ConversationRepository
 import com.example.repositories.ThinkingLevelMode
 import com.example.repositories.ThinkingLevelPreferences
 import com.example.ui.components.CopyErrorLogButton
+import com.example.ui.components.DeepResearchArmedChip
+import com.example.ui.components.DeepResearchProcessDrawer
+import com.example.ui.components.DeepResearchProgressCard
 import com.example.ui.components.EnhancerMode
 import com.example.ui.components.InlineMediaAttachmentList
 import com.example.ui.components.LiveVoiceModeDialog
@@ -105,11 +130,15 @@ fun PlaygroundScreen(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val messages by viewModel.messages.collectAsStateWithLifecycle()
+    val preferences by viewModel.preferences.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val haptics = LocalHapticFeedback.current
     val listState = rememberLazyListState()
     var showLiveVoiceDialog by remember { mutableStateOf(false) }
+    var showAttachMenu by remember { mutableStateOf(false) }
+    var showDriveDialog by remember { mutableStateOf(false) }
+    var driveTokenInput by remember { mutableStateOf("") }
 
     val appContainer = remember(context) { com.example.di.AppContainer.getInstance(context) }
     val readAloudEngine = remember(context) {
@@ -144,6 +173,29 @@ fun PlaygroundScreen(
             viewModel.attachImageFromUri(context, uri)
             Toast.makeText(context, "Image attached for multimodal question", Toast.LENGTH_SHORT).show()
         }
+    }
+
+    val openDocumentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.attachLocalFile(context, uri)
+        }
+    }
+
+    val cameraLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicturePreview()
+    ) { bitmap ->
+        if (bitmap != null) {
+            viewModel.attachCapturedBitmap(bitmap)
+        }
+    }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) cameraLauncher.launch(null)
+        else Toast.makeText(context, "Camera permission is required to capture a photo.", Toast.LENGTH_SHORT).show()
     }
 
     val visibleMessages = remember(messages, uiState.isGenerating, uiState.activeAssistantMessageId) {
@@ -397,6 +449,13 @@ fun PlaygroundScreen(
                                     }
                                 )
                             }
+                            val deepReport = uiState.deepResearchByMessageId[msg.id]
+                            if (deepReport != null) {
+                                DeepResearchProcessDrawer(
+                                    report = deepReport,
+                                    modifier = Modifier.padding(top = 6.dp)
+                                )
+                            }
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(0.dp)
@@ -469,6 +528,12 @@ fun PlaygroundScreen(
                     }
                 }
 
+                uiState.deepResearchProgress?.let { progress ->
+                    item(key = "playground_deep_research_progress") {
+                        DeepResearchProgressCard(progress = progress)
+                    }
+                }
+
                 if (uiState.isGenerating) {
                     item(key = "playground_streaming") {
                         Column(
@@ -524,6 +589,18 @@ fun PlaygroundScreen(
                         }
                     }
                 }
+            }
+        }
+
+        // Deep Research armed chip (if toggled ON)
+        if (uiState.isDeepResearchEnabled) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                DeepResearchArmedChip(onRemove = { viewModel.setDeepResearchEnabled(false) })
             }
         }
 
@@ -622,19 +699,101 @@ fun PlaygroundScreen(
                         .padding(horizontal = 6.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.Bottom
                 ) {
-                    IconButton(
-                        onClick = {
-                            mediaPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                        },
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .testTag("playground_attach_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Add,
-                            contentDescription = "Attach image or file",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                    Box {
+                        IconButton(
+                            onClick = { showAttachMenu = true },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("playground_attach_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Add,
+                                contentDescription = "Attach image, file, or toggle Deep Research",
+                                tint = if (uiState.isDeepResearchEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+
+                        DropdownMenu(
+                            expanded = showAttachMenu,
+                            onDismissRequest = { showAttachMenu = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Camera") },
+                                leadingIcon = { Icon(Icons.Outlined.PhotoCamera, contentDescription = null) },
+                                onClick = {
+                                    showAttachMenu = false
+                                    val granted = ContextCompat.checkSelfPermission(
+                                        context,
+                                        Manifest.permission.CAMERA
+                                    ) == PackageManager.PERMISSION_GRANTED
+                                    if (granted) cameraLauncher.launch(null)
+                                    else cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                                },
+                                modifier = Modifier.testTag("playground_attach_camera")
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Gallery / Photos") },
+                                leadingIcon = { Icon(Icons.Outlined.PhotoLibrary, contentDescription = null) },
+                                onClick = {
+                                    showAttachMenu = false
+                                    mediaPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                                },
+                                modifier = Modifier.testTag("playground_attach_gallery")
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Files") },
+                                leadingIcon = { Icon(Icons.Outlined.UploadFile, contentDescription = null) },
+                                onClick = {
+                                    showAttachMenu = false
+                                    openDocumentLauncher.launch(arrayOf("*/*"))
+                                },
+                                modifier = Modifier.testTag("playground_attach_files")
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Google Drive") },
+                                leadingIcon = { Icon(Icons.Outlined.CloudDownload, contentDescription = null) },
+                                onClick = {
+                                    showAttachMenu = false
+                                    showDriveDialog = true
+                                    if (uiState.isDriveConnected && uiState.driveFiles.isEmpty()) {
+                                        viewModel.connectAndListDriveFiles()
+                                    }
+                                },
+                                modifier = Modifier.testTag("playground_attach_drive")
+                            )
+                            HorizontalDivider()
+                            DropdownMenuItem(
+                                text = {
+                                    Column {
+                                        Text(
+                                            text = "Deep Research",
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (uiState.isDeepResearchEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                        )
+                                        Text(
+                                            text = "Multi-wave web + multi-model deep report",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Outlined.TravelExplore,
+                                        contentDescription = null,
+                                        tint = if (uiState.isDeepResearchEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                },
+                                trailingIcon = if (uiState.isDeepResearchEnabled) {
+                                    { Icon(Icons.Outlined.Check, contentDescription = "Active", tint = MaterialTheme.colorScheme.primary) }
+                                } else null,
+                                onClick = {
+                                    showAttachMenu = false
+                                    viewModel.toggleDeepResearch()
+                                },
+                                modifier = Modifier.testTag("playground_attach_deep_research")
+                            )
+                        }
                     }
 
                     Box(
@@ -673,14 +832,18 @@ fun PlaygroundScreen(
                         testTag = "playground_magic_enhance"
                     )
 
-                    VoiceInputButton(
-                        onTranscript = { spoken ->
-                            val current = uiState.promptInput
-                            val next = if (current.isBlank()) spoken else "$current $spoken"
-                            viewModel.updatePromptInput(next)
-                        },
-                        testTag = "playground_mic_button"
-                    )
+                    IconButton(
+                        onClick = { showLiveVoiceDialog = true },
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("playground_mic_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Mic,
+                            contentDescription = "Open Live Voice, Camera & Screen Share",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
 
                     val canSend = uiState.promptInput.isNotBlank() ||
                         uiState.attachedBitmap != null ||
@@ -723,15 +886,92 @@ fun PlaygroundScreen(
         Spacer(modifier = Modifier.height(2.dp))
     }
 
+    if (showDriveDialog) {
+        AlertDialog(
+            onDismissRequest = { showDriveDialog = false },
+            title = { Text("Google Drive Import") },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 320.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = if (uiState.isDriveConnected) {
+                            "Connected to Google Drive v3 API. Tap a file to attach."
+                        } else {
+                            "Paste a Google Drive OAuth 2.0 Bearer access token (drive.readonly)."
+                        },
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    OutlinedTextField(
+                        value = driveTokenInput,
+                        onValueChange = { driveTokenInput = it },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        label = { Text("Google Drive OAuth Token") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                viewModel.connectAndListDriveFiles(driveTokenInput.takeIf { it.isNotBlank() })
+                                driveTokenInput = ""
+                            },
+                            enabled = !uiState.isLoadingDrive && (driveTokenInput.isNotBlank() || uiState.isDriveConnected)
+                        ) {
+                            Text(if (uiState.isDriveConnected) "Refresh" else "Connect")
+                        }
+                        if (uiState.isDriveConnected) {
+                            OutlinedButton(onClick = { viewModel.disconnectGoogleDrive() }) {
+                                Text("Disconnect")
+                            }
+                        }
+                    }
+                    uiState.driveFiles.forEach { file ->
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    viewModel.importDriveFile(file)
+                                    showDriveDialog = false
+                                }
+                        ) {
+                            Text(
+                                text = file.name,
+                                style = MaterialTheme.typography.bodySmall,
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showDriveDialog = false }) { Text("Close") }
+            }
+        )
+    }
+
     if (showLiveVoiceDialog) {
         val latestReply = visibleMessages.lastOrNull { it.role != "user" }?.content
         LiveVoiceModeDialog(
             latestAssistantReply = latestReply,
             isGenerating = uiState.isGenerating,
+            selectedVoiceId = preferences.voicePresetId,
+            onSelectVoiceId = viewModel::setVoicePresetId,
             onSendSpokenPrompt = { spoken ->
                 viewModel.updatePromptInput(spoken)
-                viewModel.sendPrompt(spoken)
+                viewModel.sendPrompt(overridePrompt = spoken)
             },
+            onSendMultimodalTurn = { prompt, frameB64 ->
+                viewModel.sendLiveVoiceMultimodalTurn(prompt, frameB64)
+            },
+            geminiSafetyThreshold = preferences.geminiSafetyThreshold,
+            selectedEngineId = uiState.selectedModelId,
             onDismiss = { showLiveVoiceDialog = false }
         )
     }

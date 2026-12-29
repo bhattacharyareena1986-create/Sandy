@@ -88,9 +88,11 @@ class GitHubApkBuilderService(
             return@withContext Result.failure(IllegalArgumentException(err))
         }
         val cleanRepo = normalizeAndValidateRepoSlug(repoSlug)
-            ?: return@withContext Result.failure(
-                IllegalArgumentException("Enter a valid repository slug like owner/my-app.")
-            )
+            ?: run {
+                val err = "Enter a valid repository slug like owner/my-app."
+                _state.value = ApkBuildState(phase = ApkBuildPhase.FAILED, errorMessage = err, statusMessage = err)
+                return@withContext Result.failure(IllegalArgumentException(err))
+            }
         val htmlContent = previewHtml?.takeIf { it.isNotBlank() }
             ?: files.firstOrNull { it.path.endsWith(".html", ignoreCase = true) }?.content
         if (htmlContent.isNullOrBlank()) {
@@ -147,10 +149,24 @@ class GitHubApkBuilderService(
             var runId: Long? = null
             var runUrl: String? = null
             var completedSuccess = false
+            var transientPollFailures = 0
 
             for (attempt in 1..maxPollAttempts) {
                 delay(pollIntervalMs)
-                val latest = fetchLatestWorkflowRun(cleanToken, cleanRepo, dispatchStartedAtMs)
+                val latest = try {
+                    fetchLatestWorkflowRun(cleanToken, cleanRepo, dispatchStartedAtMs).also {
+                        transientPollFailures = 0
+                    }
+                } catch (io: java.io.IOException) {
+                    transientPollFailures++
+                    if (transientPollFailures > 3) throw io
+                    _state.value = ApkBuildState(
+                        phase = ApkBuildPhase.QUEUED,
+                        statusMessage = "Transient network blip while polling CI ($transientPollFailures/3); retrying...",
+                        workflowRunUrl = runUrl
+                    )
+                    null
+                }
                 if (latest != null) {
                     runId = latest.id
                     runUrl = latest.htmlUrl
@@ -234,20 +250,21 @@ class GitHubApkBuilderService(
         branch: String
     ) {
         val base = apiBaseUrl.trimEnd('/')
-        val existingSha = runCatching {
-            val getReq = Request.Builder()
-                .url("$base/repos/$repo/contents/$path?ref=$branch")
-                .header("Accept", "application/vnd.github+json")
-                .header("Authorization", "Bearer $token")
-                .header("X-GitHub-Api-Version", "2022-11-28")
-                .get()
-                .build()
-            client.newCall(getReq).execute().use { resp ->
-                if (resp.isSuccessful) {
+        val getReq = Request.Builder()
+            .url("$base/repos/$repo/contents/$path?ref=$branch")
+            .header("Accept", "application/vnd.github+json")
+            .header("Authorization", "Bearer $token")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .get()
+            .build()
+        val existingSha = client.newCall(getReq).execute().use { resp ->
+            when {
+                resp.isSuccessful ->
                     JSONObject(resp.body?.string().orEmpty()).optString("sha").takeIf { it.isNotBlank() }
-                } else null
+                resp.code == 404 -> null
+                else -> error("Failed checking existing file '$path' on GitHub (HTTP ${resp.code}).")
             }
-        }.getOrNull()
+        }
 
         val encoded = Base64.encodeToString(contentBytes, Base64.NO_WRAP)
         val payload = JSONObject().apply {
@@ -377,7 +394,7 @@ class GitHubApkBuilderService(
             for (i in 0 until artifacts.length()) {
                 val obj = artifacts.getJSONObject(i)
                 val url = obj.optString("archive_download_url")
-                if (url.startsWith("https://") || url.startsWith("http://")) {
+                if (url.startsWith("https://")) {
                     return url
                 }
             }
@@ -405,25 +422,43 @@ class GitHubApkBuilderService(
                 error("Failed downloading APK artifact (HTTP ${resp.code}).")
             }
             val bodyStream = resp.body?.byteStream() ?: error("Artifact response body was empty.")
-            ZipInputStream(bodyStream).use { zis ->
-                var found = false
-                var entry = zis.nextEntry
-                while (entry != null) {
-                    val safeName = entry.name.substringAfterLast('/')
-                    if (!entry.isDirectory && safeName.endsWith(".apk", ignoreCase = true) && !entry.name.contains("..")) {
-                        val canonicalOut = destApk.canonicalPath
-                        if (!canonicalOut.startsWith(outDir.canonicalPath + File.separator)) {
-                            error("Blocked unsafe archive entry.")
+            val maxApkBytes = 250L * 1024L * 1024L
+            try {
+                ZipInputStream(bodyStream).use { zis ->
+                    var found = false
+                    var entry = zis.nextEntry
+                    while (entry != null) {
+                        val safeName = entry.name.substringAfterLast('/')
+                        if (!entry.isDirectory && safeName.endsWith(".apk", ignoreCase = true) && !entry.name.contains("..")) {
+                            val canonicalOut = destApk.canonicalPath
+                            if (!canonicalOut.startsWith(outDir.canonicalPath + File.separator)) {
+                                error("Blocked unsafe archive entry.")
+                            }
+                            var totalWritten = 0L
+                            FileOutputStream(destApk).use { out ->
+                                val buf = ByteArray(16 * 1024)
+                                while (true) {
+                                    val read = zis.read(buf)
+                                    if (read < 0) break
+                                    totalWritten += read
+                                    if (totalWritten > maxApkBytes) {
+                                        error("Extracted APK exceeded safety limit of 250 MB.")
+                                    }
+                                    out.write(buf, 0, read)
+                                }
+                            }
+                            found = true
+                            break
                         }
-                        FileOutputStream(destApk).use { out -> zis.copyTo(out) }
-                        found = true
-                        break
+                        entry = zis.nextEntry
                     }
-                    entry = zis.nextEntry
+                    if (!found) {
+                        error("Artifact archive did not contain a .apk file.")
+                    }
                 }
-                if (!found) {
-                    error("Artifact archive did not contain a .apk file.")
-                }
+            } catch (t: Throwable) {
+                runCatching { destApk.delete() }
+                throw t
             }
         }
         return destApk
@@ -439,14 +474,18 @@ class GitHubApkBuilderService(
             }
             val resolver = context.contentResolver
             val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return false
-            runCatching {
-                resolver.openOutputStream(uri)?.use { out ->
+            return runCatching {
+                val outStream = resolver.openOutputStream(uri)
+                    ?: error("Unable to open MediaStore output stream.")
+                outStream.use { out ->
                     FileInputStream(sourceApk).use { input -> input.copyTo(out) }
                 }
                 values.clear()
                 values.put(MediaStore.Downloads.IS_PENDING, 0)
                 resolver.update(uri, values, null, null)
                 true
+            }.onFailure {
+                runCatching { resolver.delete(uri, null, null) }
             }.getOrDefault(false)
         } else {
             runCatching {
@@ -573,16 +612,32 @@ class GitHubApkBuilderService(
                           import android.webkit.WebViewClient
 
                           class MainActivity : Activity() {
+                              private var webView: WebView? = null
                               @SuppressLint("SetJavaScriptEnabled")
                               override fun onCreate(savedInstanceState: Bundle?) {
                                   super.onCreate(savedInstanceState)
-                                  val webView = WebView(this)
-                                  webView.settings.javaScriptEnabled = true
-                                  webView.settings.domStorageEnabled = true
-                                  webView.webChromeClient = WebChromeClient()
-                                  webView.webViewClient = WebViewClient()
-                                  webView.loadUrl("file:///android_asset/www/index.html")
-                                  setContentView(webView)
+                                  val wv = WebView(this)
+                                  wv.settings.javaScriptEnabled = true
+                                  wv.settings.domStorageEnabled = true
+                                  wv.webChromeClient = WebChromeClient()
+                                  wv.webViewClient = WebViewClient()
+                                  wv.loadUrl("file:///android_asset/www/index.html")
+                                  webView = wv
+                                  setContentView(wv)
+                              }
+                              @Deprecated("Deprecated in Java")
+                              override fun onBackPressed() {
+                                  val wv = webView
+                                  if (wv != null && wv.canGoBack()) wv.goBack() else super.onBackPressed()
+                              }
+                              override fun onDestroy() {
+                                  webView?.apply {
+                                      stopLoading()
+                                      loadUrl("about:blank")
+                                      destroy()
+                                  }
+                                  webView = null
+                                  super.onDestroy()
                               }
                           }
                           EOF

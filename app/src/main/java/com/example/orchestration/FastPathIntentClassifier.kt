@@ -244,6 +244,31 @@ object FastPathIntentClassifier {
         val conciseAnchor = priorContext.replace(Regex("\\s+"), " ").take(280)
         return "$conciseAnchor. Refinement: $clean"
     }
+
+    private val MEDIA_FOLLOWUP_PHRASE_REGEX = Regex(
+        "\\b(?:change|edit|modify|update|adjust|replace|remove|remix|re-?render|regenerate|animate|turn|convert|make)\\s+(?:the\\s+(?:background|lighting|sky|color|outfit|style|image|photo|picture|scene|video)|that|this|it)\\b|\\b(?:based\\s+on|from|using|with)\\s+(?:this|that|above|the\\s+previous|the\\s+last)\\s*(?:image|photo|picture|frame|render)?\\b|\\b(?:from\\s+above|previous\\s+(?:image|photo|picture|frame|render)|same\\s+(?:image|picture|photo|scene|character|person|face)|in\\s+(?:this|that)\\s+(?:image|photo|picture)|animate\\s+(?:this|that|it)|turn\\s+(?:this|that|it)\\s+into|remix\\s+(?:this|that|it)|edit\\s+(?:this|that|it)|modify\\s+(?:this|that|it))\\b|\\b(?:etar|otar|etake|otake|ager|badle|ekoi|isk[oa]|usk[oa]|badal)\\b",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val UNICODE_MEDIA_FOLLOWUP_REGEX = Regex(
+        "(?:এটার|এটাকে|ওটার|ওটাকে|একই|বদলে|এডিট|এই\\s*ছবি|ওই\\s*ছবি|আগের|এই\\s*ফটো|इसका|उसका|इस\\s*फोटो|इस\\s*तस्वीर|उस\\s*तस्वीर|पिछली\\s*तस्वीर|बदल)"
+    )
+
+    /**
+     * Returns true ONLY when the user prompt explicitly refers to a prior image/media result
+     * in English, Bengali, Banglish, Hindi, or Hinglish (e.g., "change the background of this image",
+     * "animate this", "এটার একটা ভিডিও বানাও"). Fresh standalone generation prompts return false so
+     * prior images never leak across turns.
+     */
+    fun isMediaFollowUpReference(prompt: String): Boolean {
+        val clean = prompt.trim()
+        if (clean.isEmpty()) return false
+        val lower = clean.lowercase()
+        if (FOLLOWUP_MEDIA_EDIT_REGEX.containsMatchIn(lower)) return true
+        if (MEDIA_FOLLOWUP_PHRASE_REGEX.containsMatchIn(lower)) return true
+        if (UNICODE_MEDIA_FOLLOWUP_REGEX.containsMatchIn(clean)) return true
+        return false
+    }
 }
 
 

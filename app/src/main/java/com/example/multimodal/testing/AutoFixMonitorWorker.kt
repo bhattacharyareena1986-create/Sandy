@@ -46,7 +46,7 @@ class AutoFixMonitorWorker(
             return Result.success()
         }
 
-        for (tick in 0 until 60) {
+        for (tick in 0 until MAX_TICKS_PER_RUN) {
             if (isStopped) return Result.success()
             current = repo.loadPersistedAutoFixState()
             if (current.phase == AutoFixPhase.STOPPED_BY_USER) {
@@ -61,7 +61,6 @@ class AutoFixMonitorWorker(
                         message = "Cycle ${current.cycle}/${AutoFixState.MAX_CYCLES}: ${err.message?.take(80) ?: "retrying"}",
                         highPriority = false
                     )
-                    delay(POLL_INTERVAL_MS)
                     return@doWork Result.retry()
                 }
 
@@ -103,7 +102,11 @@ class AutoFixMonitorWorker(
             delay(POLL_INTERVAL_MS)
         }
 
-        return Result.success()
+        return if (current.phase == AutoFixPhase.WAITING_CI || current.phase == AutoFixPhase.RUNNING) {
+            Result.retry()
+        } else {
+            Result.success()
+        }
     }
 
     private fun ensureNotificationChannel() {
@@ -157,6 +160,7 @@ class AutoFixMonitorWorker(
         private const val CHANNEL_ID = "qa_autofix_channel_v2"
         private const val NOTIFICATION_ID = 4409
         private const val POLL_INTERVAL_MS = 30_000L
+        private const val MAX_TICKS_PER_RUN = 15
 
         fun enqueue(context: Context) {
             val constraints = Constraints.Builder()

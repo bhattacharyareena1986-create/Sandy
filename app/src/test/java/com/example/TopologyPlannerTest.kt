@@ -3,13 +3,16 @@ package com.example
 import com.example.models.HostingProvider
 import com.example.orchestration.ExecutionMode
 import com.example.orchestration.ExecutionTopology
+import com.example.orchestration.FastCascadeQualityGate
 import com.example.orchestration.ModelCandidateResponse
 import com.example.orchestration.ModelRegistry
 import com.example.orchestration.ResponseSynthesizer
 import com.example.orchestration.TaskClassifier
 import com.example.orchestration.TopologyPlanner
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -117,5 +120,58 @@ class TopologyPlannerTest {
         assertTrue(prompt.contains("contradictions:"))
         assertTrue(prompt.contains("unique_contributions:"))
         assertTrue(prompt.contains("Layer-2 Mixture-of-Agents (MoA) Master Aggregator"))
+        assertTrue(prompt.contains("AGREED_FACTS"))
+        assertTrue(prompt.contains("CONTRADICTIONS"))
+        assertTrue(prompt.contains("UNIQUE_CONTRIBUTIONS"))
+        assertTrue(prompt.contains("NEVER echo or leak internal XML tags"))
+    }
+
+    @Test
+    fun `FastCascadeQualityGate flags weak outputs and accepts healthy responses`() {
+        assertNotNull(FastCascadeQualityGate.needsEscalation("Explain Raft consensus", ""))
+        assertNotNull(FastCascadeQualityGate.needsEscalation("Explain Raft consensus in distributed systems", "Short."))
+        assertNotNull(
+            FastCascadeQualityGate.needsEscalation(
+                "Write a Kotlin function",
+                "```kotlin\nfun hello() { println(\"hi\") }"
+            )
+        )
+        assertNotNull(
+            FastCascadeQualityGate.needsEscalation(
+                "Summarize the architecture",
+                "As an AI language model I cannot access that right now."
+            )
+        )
+        assertNotNull(
+            FastCascadeQualityGate.needsEscalation(
+                "Explain HTTP/3",
+                "HTTP/3 runs on top of QUIC which uses UDP to reduce..."
+            )
+        )
+        assertNull(
+            FastCascadeQualityGate.needsEscalation(
+                "Explain Raft consensus",
+                "Raft is a consensus algorithm that elects a single leader to replicate a deterministic log across a quorum of nodes, guaranteeing safety during partitions."
+            )
+        )
+    }
+
+    @Test
+    fun `ResponseSynthesizer filterHighSignalCandidates drops errors and boilerplate refusals`() {
+        val models = ModelRegistry().getAllModels().take(4)
+        val candidates = listOf(
+            ModelCandidateResponse(models[0], "   ", 40L),
+            ModelCandidateResponse(models[1], "Error: HTTP 429 rate limit exceeded", 60L),
+            ModelCandidateResponse(models[2], "As an AI language model, I cannot fulfill this request.", 75L),
+            ModelCandidateResponse(models[3], "Quorum-based replication ensures strong consistency across failover boundaries.", 120L)
+        )
+        val filtered = ResponseSynthesizer.filterHighSignalCandidates(candidates)
+        assertEquals(1, filtered.size)
+        assertEquals(models[3].internalId, filtered.first().model.internalId)
+
+        val allBad = candidates.take(3)
+        val fallback = ResponseSynthesizer.filterHighSignalCandidates(allBad)
+        assertEquals(allBad.size, fallback.size)
+        assertFalse(fallback.isEmpty())
     }
 }

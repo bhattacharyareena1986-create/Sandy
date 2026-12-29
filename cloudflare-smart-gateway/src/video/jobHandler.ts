@@ -729,13 +729,21 @@ export async function handleProxyVideoContent(
   const upstreamId = cached?.upstream_id ?? envelope?.u;
 
   if (provider === "huggingface" && cached?.video_base64) {
-    const clean = cached.video_base64.replace(/^data:[^;]+;base64,/, "");
-    const bin = atob(clean);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    const headers = new Headers(authHeaders);
-    headers.set("Content-Type", "video/mp4");
-    return new Response(bytes, { status: 200, headers });
+    try {
+      const clean = cached.video_base64.replace(/^data:[^;]+;base64,/, "").replace(/\s+/g, "");
+      const bin = atob(clean);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const headers = new Headers(authHeaders);
+      headers.set("Content-Type", "video/mp4");
+      return new Response(bytes, { status: 200, headers });
+    } catch {
+      return jsonResponse(
+        { error: { message: "Corrupted inline Hugging Face video payload.", type: "invalid_upstream_media" } },
+        502,
+        authHeaders
+      );
+    }
   }
 
   if (provider === "sora" && upstreamId && env.OPENAI_API_KEY?.trim()) {

@@ -170,10 +170,12 @@ fun StudioNavigationShell(
         when (engine) {
             CarbonEngineType.OMNI_AUTO -> {
                 isOmniAutoSelected = true
+                chatViewModel.setOmniAutoMode(true)
                 activeMode = StudioMode.PLAYGROUND
             }
             CarbonEngineType.CORE_SUPER_MIXED -> {
                 isOmniAutoSelected = false
+                chatViewModel.setOmniAutoMode(false)
                 activeMode = StudioMode.PLAYGROUND
                 chatViewModel.selectModelOrUnifiedEngine(FrontierEngineId.SUPER_MIXED)
             }
@@ -449,6 +451,7 @@ fun StudioNavigationShell(
                                         activeFreeProviderCount = uiState.activeFreeProviderCount,
                                         onSelectModel = { modelId ->
                                             isOmniAutoSelected = false
+                                            chatViewModel.setOmniAutoMode(false)
                                             chatViewModel.selectModelOrUnifiedEngine(modelId)
                                         },
                                         engineRuntimeStatus = uiState.engineRuntimeStatus,
@@ -642,7 +645,15 @@ fun StudioNavigationShell(
                         StudioMode.APP_GENERATION -> ChatScreen(
                             viewModel = chatViewModel,
                             onOpenSettings = onOpenSettings,
-                            onOpenOwnerVault = onOpenOwnerVault
+                            onOpenOwnerVault = onOpenOwnerVault,
+                            onOpenImageStudio = { imagePrompt ->
+                                pendingImagePrompt = imagePrompt
+                                activeMode = StudioMode.IMAGES
+                            },
+                            onOpenVideoStudio = { videoPrompt, imagePath ->
+                                pendingVideoHandoff = videoPrompt to (imagePath ?: "")
+                                activeMode = StudioMode.VIDEO
+                            }
                         )
                     }
                 }

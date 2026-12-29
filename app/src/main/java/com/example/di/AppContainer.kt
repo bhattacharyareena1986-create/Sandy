@@ -253,11 +253,13 @@ class AppContainer(context: Context) {
     suspend fun activateSmartGatewayAfterSignIn(
         forceLiveProbe: Boolean = true
     ): com.example.providers.GatewayVerificationResult? = gatewayActivationMutex.withLock {
+        runCatching { com.example.security.EncryptedKeyVaultManager.warmCache(credentialStore) }
         val effectiveUrl = currentEffectiveGatewayUrl()
         if (effectiveUrl.isBlank()) {
             smartGatewayAdapter.clearVerificationStatus()
             return@withLock null
         }
+        runCatching { smartGatewayAdapter.warmUpConnection() }
         if (latestPreferences.connectionMode != com.example.repositories.ConnectionMode.SMART_GATEWAY) {
             applyPreferencesSynchronously {
                 it.copy(connectionMode = com.example.repositories.ConnectionMode.SMART_GATEWAY)
@@ -290,7 +292,7 @@ class AppContainer(context: Context) {
             },
             clientTokenProvider = { credentialStore.getGatewayClientToken() },
             client = sharedOkHttpClient.newBuilder()
-                .connectTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
+                .connectTimeout(6, java.util.concurrent.TimeUnit.SECONDS)
                 .readTimeout(180, java.util.concurrent.TimeUnit.SECONDS)
                 .writeTimeout(60, java.util.concurrent.TimeUnit.SECONDS)
                 .callTimeout(210, java.util.concurrent.TimeUnit.SECONDS)

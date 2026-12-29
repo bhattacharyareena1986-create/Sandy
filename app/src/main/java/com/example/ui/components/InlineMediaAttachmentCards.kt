@@ -113,7 +113,7 @@ fun InlineImageArtifactCard(
 
     val decodedBitmap by produceState<Bitmap?>(initialValue = null, artifact.filePath) {
         value = withContext(Dispatchers.IO) {
-            BoundedBitmapDecoder.decodeBoundedFile(file, maxEdgePx = 1080)
+            BoundedBitmapDecoder.decodeBoundedFileCached(file, maxEdgePx = 1080)
         }
     }
 

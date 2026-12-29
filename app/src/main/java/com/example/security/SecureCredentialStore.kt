@@ -9,6 +9,7 @@ import com.example.BuildConfig
 import com.example.models.HostingProvider
 import java.nio.ByteBuffer
 import java.security.KeyStore
+import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -129,6 +130,25 @@ class SecureCredentialStore(
         cipher = AndroidKeystoreCipher()
     )
 
+    private val secretCache = ConcurrentHashMap<String, String>()
+
+    fun invalidateMemoryCache() {
+        secretCache.clear()
+    }
+
+    fun getKey(provider: HostingProvider): String? = getApiKey(provider)
+
+    fun getAllActiveKeys(): Map<HostingProvider, String> {
+        val active = linkedMapOf<HostingProvider, String>()
+        for (provider in HostingProvider.entries) {
+            val value = getApiKey(provider)
+            if (!value.isNullOrBlank()) {
+                active[provider] = value
+            }
+        }
+        return active
+    }
+
     fun saveApiKey(provider: HostingProvider, rawKey: String) {
         val trimmed = rawKey.trim()
         if (trimmed.isEmpty()) {
@@ -137,10 +157,14 @@ class SecureCredentialStore(
         }
         val encrypted = cipher.encrypt(trimmed)
         val editor = prefs.edit().putString(keyPref(provider), encrypted)
+        cacheIfHardwareBacked(keyPref(provider), trimmed, encrypted)
         if (provider == HostingProvider.FIREBASE_AI_LOGIC || provider == HostingProvider.GEMINI_PLATFORM_DIRECT) {
             editor.putString(keyPref(HostingProvider.FIREBASE_AI_LOGIC), encrypted)
             editor.putString(keyPref(HostingProvider.GEMINI_PLATFORM_DIRECT), encrypted)
             editor.putString(PAID_GEMINI_KEY, encrypted)
+            cacheIfHardwareBacked(keyPref(HostingProvider.FIREBASE_AI_LOGIC), trimmed, encrypted)
+            cacheIfHardwareBacked(keyPref(HostingProvider.GEMINI_PLATFORM_DIRECT), trimmed, encrypted)
+            cacheIfHardwareBacked(PAID_GEMINI_KEY, trimmed, encrypted)
         }
         editor.apply()
     }
@@ -176,17 +200,47 @@ class SecureCredentialStore(
     fun isUsingFallbackCipher(): Boolean = hasDegradedSecrets()
 
     private fun readAndMigrateSecret(prefKey: String, trim: Boolean = true): String? {
-        val stored = prefs.getString(prefKey, null) ?: return null
-        val decrypted = cipher.decrypt(stored) ?: return null
+        val cacheKey = if (trim) prefKey else "$prefKey#raw"
+        secretCache[cacheKey]?.let { cached ->
+            return if (cached === ABSENT_SENTINEL) null else cached
+        }
+        val stored = prefs.getString(prefKey, null)
+        if (stored == null) {
+            secretCache[cacheKey] = ABSENT_SENTINEL
+            return null
+        }
+        val decrypted = cipher.decrypt(stored)
+        if (decrypted == null) {
+            secretCache[cacheKey] = ABSENT_SENTINEL
+            return null
+        }
         val value = if (trim) decrypted.trim() else decrypted
-        if (value.isBlank()) return null
+        if (value.isBlank()) {
+            secretCache[cacheKey] = ABSENT_SENTINEL
+            return null
+        }
+        var canCache = !stored.startsWith(AndroidKeystoreCipher.FALLBACK_PREFIX)
         if (stored.startsWith(AndroidKeystoreCipher.FALLBACK_PREFIX)) {
             val reencrypted = cipher.encrypt(value)
             if (reencrypted.startsWith(AndroidKeystoreCipher.KEYSTORE_PREFIX)) {
                 prefs.edit().putString(prefKey, reencrypted).apply()
+                canCache = true
             }
         }
+        if (canCache) {
+            secretCache[cacheKey] = value
+        } else {
+            secretCache.remove(cacheKey)
+        }
         return value
+    }
+
+    private fun cacheIfHardwareBacked(cacheKey: String, plaintext: String, ciphertext: String) {
+        if (!ciphertext.startsWith(AndroidKeystoreCipher.FALLBACK_PREFIX)) {
+            secretCache[cacheKey] = plaintext
+        } else {
+            secretCache.remove(cacheKey)
+        }
     }
 
     fun saveGeminiApiKey(rawKey: String) {
@@ -283,10 +337,14 @@ class SecureCredentialStore(
 
     fun clearApiKey(provider: HostingProvider) {
         val editor = prefs.edit().remove(keyPref(provider))
+        secretCache.remove(keyPref(provider))
         if (provider == HostingProvider.FIREBASE_AI_LOGIC || provider == HostingProvider.GEMINI_PLATFORM_DIRECT) {
             editor.remove(keyPref(HostingProvider.FIREBASE_AI_LOGIC))
             editor.remove(keyPref(HostingProvider.GEMINI_PLATFORM_DIRECT))
             editor.remove(PAID_GEMINI_KEY)
+            secretCache.remove(keyPref(HostingProvider.FIREBASE_AI_LOGIC))
+            secretCache.remove(keyPref(HostingProvider.GEMINI_PLATFORM_DIRECT))
+            secretCache.remove(PAID_GEMINI_KEY)
         }
         editor.apply()
     }
@@ -299,6 +357,7 @@ class SecureCredentialStore(
         editor.remove(GOOGLE_DRIVE_TOKEN_KEY)
         editor.remove(GATEWAY_CLIENT_TOKEN_KEY)
         editor.apply()
+        secretCache.clear()
     }
 
     /**
@@ -340,7 +399,9 @@ class SecureCredentialStore(
             clearGatewayClientToken()
             return
         }
-        prefs.edit().putString(GATEWAY_CLIENT_TOKEN_KEY, cipher.encrypt(trimmed)).apply()
+        val encrypted = cipher.encrypt(trimmed)
+        prefs.edit().putString(GATEWAY_CLIENT_TOKEN_KEY, encrypted).apply()
+        cacheIfHardwareBacked(GATEWAY_CLIENT_TOKEN_KEY, trimmed, encrypted)
     }
 
     fun getGatewayClientToken(): String? = readAndMigrateSecret(GATEWAY_CLIENT_TOKEN_KEY)
@@ -349,36 +410,61 @@ class SecureCredentialStore(
 
     fun clearGatewayClientToken() {
         prefs.edit().remove(GATEWAY_CLIENT_TOKEN_KEY).apply()
+        secretCache.remove(GATEWAY_CLIENT_TOKEN_KEY)
     }
 
     fun saveCloudflareAccountId(accountId: String) {
         val trimmed = accountId.trim()
-        if (trimmed.isEmpty()) prefs.edit().remove(CF_ACCOUNT_ID_KEY).apply()
-        else prefs.edit().putString(CF_ACCOUNT_ID_KEY, cipher.encrypt(trimmed)).apply()
+        if (trimmed.isEmpty()) {
+            prefs.edit().remove(CF_ACCOUNT_ID_KEY).apply()
+            secretCache.remove(CF_ACCOUNT_ID_KEY)
+        } else {
+            val encrypted = cipher.encrypt(trimmed)
+            prefs.edit().putString(CF_ACCOUNT_ID_KEY, encrypted).apply()
+            cacheIfHardwareBacked(CF_ACCOUNT_ID_KEY, trimmed, encrypted)
+        }
     }
 
     fun getCloudflareAccountId(): String? = readAndMigrateSecret(CF_ACCOUNT_ID_KEY)
 
     fun saveCloudflareAiToken(token: String) {
         val trimmed = token.trim()
-        if (trimmed.isEmpty()) prefs.edit().remove(CF_AI_TOKEN_KEY).apply()
-        else prefs.edit().putString(CF_AI_TOKEN_KEY, cipher.encrypt(trimmed)).apply()
+        if (trimmed.isEmpty()) {
+            prefs.edit().remove(CF_AI_TOKEN_KEY).apply()
+            secretCache.remove(CF_AI_TOKEN_KEY)
+        } else {
+            val encrypted = cipher.encrypt(trimmed)
+            prefs.edit().putString(CF_AI_TOKEN_KEY, encrypted).apply()
+            cacheIfHardwareBacked(CF_AI_TOKEN_KEY, trimmed, encrypted)
+        }
     }
 
     fun getCloudflareAiToken(): String? = readAndMigrateSecret(CF_AI_TOKEN_KEY)
 
     fun saveByokVideoEndpoint(endpoint: String) {
         val trimmed = endpoint.trim().trimEnd('/')
-        if (trimmed.isEmpty()) prefs.edit().remove(BYOK_VIDEO_ENDPOINT_KEY).apply()
-        else prefs.edit().putString(BYOK_VIDEO_ENDPOINT_KEY, cipher.encrypt(trimmed)).apply()
+        if (trimmed.isEmpty()) {
+            prefs.edit().remove(BYOK_VIDEO_ENDPOINT_KEY).apply()
+            secretCache.remove(BYOK_VIDEO_ENDPOINT_KEY)
+        } else {
+            val encrypted = cipher.encrypt(trimmed)
+            prefs.edit().putString(BYOK_VIDEO_ENDPOINT_KEY, encrypted).apply()
+            cacheIfHardwareBacked(BYOK_VIDEO_ENDPOINT_KEY, trimmed, encrypted)
+        }
     }
 
     fun getByokVideoEndpoint(): String? = readAndMigrateSecret(BYOK_VIDEO_ENDPOINT_KEY)
 
     fun saveByokVideoKey(rawKey: String) {
         val trimmed = rawKey.trim()
-        if (trimmed.isEmpty()) prefs.edit().remove(BYOK_VIDEO_API_KEY).apply()
-        else prefs.edit().putString(BYOK_VIDEO_API_KEY, cipher.encrypt(trimmed)).apply()
+        if (trimmed.isEmpty()) {
+            prefs.edit().remove(BYOK_VIDEO_API_KEY).apply()
+            secretCache.remove(BYOK_VIDEO_API_KEY)
+        } else {
+            val encrypted = cipher.encrypt(trimmed)
+            prefs.edit().putString(BYOK_VIDEO_API_KEY, encrypted).apply()
+            cacheIfHardwareBacked(BYOK_VIDEO_API_KEY, trimmed, encrypted)
+        }
     }
 
     fun getByokVideoKey(): String? = readAndMigrateSecret(BYOK_VIDEO_API_KEY)
@@ -388,8 +474,14 @@ class SecureCredentialStore(
 
     fun savePollinationsApiKey(rawKey: String) {
         val trimmed = rawKey.trim()
-        if (trimmed.isEmpty()) prefs.edit().remove(POLLINATIONS_API_KEY).apply()
-        else prefs.edit().putString(POLLINATIONS_API_KEY, cipher.encrypt(trimmed)).apply()
+        if (trimmed.isEmpty()) {
+            prefs.edit().remove(POLLINATIONS_API_KEY).apply()
+            secretCache.remove(POLLINATIONS_API_KEY)
+        } else {
+            val encrypted = cipher.encrypt(trimmed)
+            prefs.edit().putString(POLLINATIONS_API_KEY, encrypted).apply()
+            cacheIfHardwareBacked(POLLINATIONS_API_KEY, trimmed, encrypted)
+        }
     }
 
     fun getPollinationsApiKey(): String? = readAndMigrateSecret(POLLINATIONS_API_KEY)
@@ -406,6 +498,9 @@ class SecureCredentialStore(
             .putString(keyPref(HostingProvider.GEMINI_PLATFORM_DIRECT), encrypted)
             .putString(keyPref(HostingProvider.FIREBASE_AI_LOGIC), encrypted)
             .apply()
+        cacheIfHardwareBacked(PAID_GEMINI_KEY, trimmed, encrypted)
+        cacheIfHardwareBacked(keyPref(HostingProvider.GEMINI_PLATFORM_DIRECT), trimmed, encrypted)
+        cacheIfHardwareBacked(keyPref(HostingProvider.FIREBASE_AI_LOGIC), trimmed, encrypted)
     }
 
     fun getPaidGeminiKey(): String? {
@@ -426,6 +521,9 @@ class SecureCredentialStore(
             .remove(keyPref(HostingProvider.GEMINI_PLATFORM_DIRECT))
             .remove(keyPref(HostingProvider.FIREBASE_AI_LOGIC))
             .apply()
+        secretCache.remove(PAID_GEMINI_KEY)
+        secretCache.remove(keyPref(HostingProvider.GEMINI_PLATFORM_DIRECT))
+        secretCache.remove(keyPref(HostingProvider.FIREBASE_AI_LOGIC))
     }
 
     fun saveGitHubToken(rawToken: String) {
@@ -434,13 +532,16 @@ class SecureCredentialStore(
             clearGitHubToken()
             return
         }
-        prefs.edit().putString(GITHUB_TOKEN_KEY, cipher.encrypt(trimmed)).apply()
+        val encrypted = cipher.encrypt(trimmed)
+        prefs.edit().putString(GITHUB_TOKEN_KEY, encrypted).apply()
+        cacheIfHardwareBacked(GITHUB_TOKEN_KEY, trimmed, encrypted)
     }
 
     fun getGitHubToken(): String? = readAndMigrateSecret(GITHUB_TOKEN_KEY)
 
     fun clearGitHubToken() {
         prefs.edit().remove(GITHUB_TOKEN_KEY).apply()
+        secretCache.remove(GITHUB_TOKEN_KEY)
     }
 
     fun saveGoogleDriveToken(rawToken: String) {
@@ -449,29 +550,35 @@ class SecureCredentialStore(
             clearGoogleDriveToken()
             return
         }
-        prefs.edit().putString(GOOGLE_DRIVE_TOKEN_KEY, cipher.encrypt(trimmed)).apply()
+        val encrypted = cipher.encrypt(trimmed)
+        prefs.edit().putString(GOOGLE_DRIVE_TOKEN_KEY, encrypted).apply()
+        cacheIfHardwareBacked(GOOGLE_DRIVE_TOKEN_KEY, trimmed, encrypted)
     }
 
     fun getGoogleDriveToken(): String? = readAndMigrateSecret(GOOGLE_DRIVE_TOKEN_KEY)
 
     fun clearGoogleDriveToken() {
         prefs.edit().remove(GOOGLE_DRIVE_TOKEN_KEY).apply()
+        secretCache.remove(GOOGLE_DRIVE_TOKEN_KEY)
     }
 
     fun saveOwnerVerifier(encodedVerifier: String) {
         val encrypted = cipher.encrypt(encodedVerifier)
         prefs.edit().putString(OWNER_VERIFIER_KEY, encrypted).apply()
+        cacheIfHardwareBacked("$OWNER_VERIFIER_KEY#raw", encodedVerifier, encrypted)
     }
 
     fun getOwnerVerifier(): String? = readAndMigrateSecret(OWNER_VERIFIER_KEY, trim = false)
 
     fun clearOwnerVerifier() {
         prefs.edit().remove(OWNER_VERIFIER_KEY).apply()
+        secretCache.remove("$OWNER_VERIFIER_KEY#raw")
     }
 
     private fun keyPref(provider: HostingProvider): String = "enc_api_key_${provider.id}"
 
     companion object {
+        private val ABSENT_SENTINEL = String(charArrayOf())
         private const val PREFS_NAME = "super_mixed_keystore_secrets"
         private const val OWNER_VERIFIER_KEY = "enc_owner_auth_verifier"
         private const val PAID_GEMINI_KEY = "enc_paid_gemini_billing_key"

@@ -293,7 +293,7 @@ class ParallelMoASuperMixTest {
                 override suspend fun testConnection() = ConnectionTestResult(true, "OK", 5L)
                 override suspend fun fetchModelCatalog() = Result.success(emptyList<RemoteModelDescriptor>())
                 override suspend fun generateChat(request: ProviderRequest): ProviderCompletionResult {
-                    if (request.model.internalId == "firebase_gemini_2_5_pro") {
+                    if (request.model.internalId == "firebase_gemini_3_8_flash") {
                         return ProviderCompletionResult("Survivor Gemini answer", 20, 20, latencyMs = 20L)
                     }
                     throw ProviderException(429, isRateLimit = true, isTransient = true, message = "429")

@@ -133,3 +133,47 @@ export function jsonResponse(
     }
   });
 }
+
+export type GatewayErrorCode =
+  | "KEY_POOL_EXHAUSTED"
+  | "UPSTREAM_RATE_LIMITED"
+  | "TTS_FALLBACK_ACTIVE"
+  | "AUTH_EXPIRED";
+
+export function structuredErrorResponse(
+  code: GatewayErrorCode,
+  message: string,
+  status: number,
+  extraHeaders: Record<string, string> = {}
+): Response {
+  return jsonResponse(
+    {
+      error: {
+        code,
+        type: code.toLowerCase(),
+        message
+      }
+    },
+    status,
+    extraHeaders
+  );
+}
+
+/**
+ * Checks optional Cloudflare Workers Rate Limiting binding keyed by verified uidHash.
+ * Fails open gracefully when the binding is not attached.
+ */
+export async function checkEdgeRateLimit(
+  rateLimiter: { limit(input: { key: string }): Promise<{ success: boolean }> } | undefined,
+  uidHash: string
+): Promise<boolean> {
+  if (!rateLimiter || typeof rateLimiter.limit !== "function") return true;
+  try {
+    const key = (uidHash || "anon").slice(0, 64);
+    const result = await rateLimiter.limit({ key });
+    return result?.success !== false;
+  } catch {
+    return true;
+  }
+}
+

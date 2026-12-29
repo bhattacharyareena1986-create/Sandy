@@ -65,7 +65,10 @@ import com.example.repositories.FirestoreSyncRepository
 import com.example.security.FirebaseReadiness
 import com.example.security.GoogleAuthManager
 import com.example.security.GoogleSignInOutcome
+import com.example.branding.ServerBranding
 import com.example.ui.components.CopyErrorLogButton
+import com.example.ui.components.RainbowServerBrandBadge
+import com.example.ui.components.RainbowServerBrandText
 import com.example.ui.theme.SuperMixedDesign
 import com.example.ui.theme.tactilePressScale
 import com.google.firebase.auth.FirebaseUser
@@ -130,7 +133,7 @@ fun AuthOnboardingGate(
             when (val outcome = googleAuthManager.signInInteractive(context)) {
                 is GoogleSignInOutcome.Success -> {
                     isLoading = false
-                    statusNotice = "Signed in — activating Smart Gateway..."
+                    statusNotice = ServerBranding.CONNECTED_NOTICE
                     onGoogleSignInActivated?.let { activate ->
                         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
                             runCatching { activate() }
@@ -202,7 +205,7 @@ fun AuthOnboardingGate(
             .statusBarsPadding()
             .navigationBarsPadding()
             .imePadding()
-            .padding(24.dp),
+            .padding(16.dp),
         contentAlignment = Alignment.Center
     ) {
         Card(
@@ -218,33 +221,55 @@ fun AuthOnboardingGate(
                 modifier = Modifier
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState())
-                    .padding(28.dp),
+                    .padding(horizontal = 20.dp, vertical = 16.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(76.dp)
-                        .clip(CircleShape)
-                        .border(2.dp, tokens.colors.surfaceAccentBorderGradient, CircleShape)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Image(
-                        painter = painterResource(id = R.drawable.img_super_mixed_logo),
-                        contentDescription = "Super Mixed Multi Model emblem",
-                        contentScale = ContentScale.Crop,
+                    Box(
+                        contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .fillMaxSize()
+                            .size(48.dp)
                             .clip(CircleShape)
-                    )
+                            .border(2.dp, tokens.colors.surfaceAccentBorderGradient, CircleShape)
+                    ) {
+                        Image(
+                            painter = painterResource(id = R.drawable.img_super_mixed_logo),
+                            contentDescription = "Super Mixed Multi Model emblem",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clip(CircleShape)
+                        )
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            RainbowServerBrandText(
+                                text = ServerBranding.SERVER_BRAND_NAME,
+                                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.ExtraBold)
+                            )
+                            RainbowServerBrandBadge(compact = true)
+                        }
+                        Text(
+                            text = "SUPER MIXED MULTI MODEL",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = tokens.colors.primaryText
+                        )
+                    }
                 }
 
-                Spacer(modifier = Modifier.height(18.dp))
+                Spacer(modifier = Modifier.height(6.dp))
 
                 Text(
-                    text = "SUPER MIXED MULTI MODEL",
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold,
-                    color = tokens.colors.primaryText,
+                    text = ServerBranding.SERVER_TAGLINE,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center
                 )
 
@@ -262,11 +287,11 @@ fun AuthOnboardingGate(
                     textAlign = TextAlign.Center
                 )
 
-                Spacer(modifier = Modifier.height(6.dp))
+                Spacer(modifier = Modifier.height(4.dp))
 
                 Text(
                     text = if (isStepOne) {
-                        "Sign in with Google for optional Cloud Sync, or start immediately in Local Mode ($0.00 Free, Room DB persisted with JSON Backup/Restore)."
+                        "Sign in with Google for Cloud Sync, or start immediately in Local Mode ($0.00 Free, Room DB persisted)."
                     } else {
                         "Confirm or customize your workspace name. Press Enter to launch immediately."
                     },
@@ -275,7 +300,7 @@ fun AuthOnboardingGate(
                     textAlign = TextAlign.Center
                 )
 
-                Spacer(modifier = Modifier.height(18.dp))
+                Spacer(modifier = Modifier.height(10.dp))
 
                 // Calm informative pill when Cloud Sign-In is not configured in this build (never a blocking red banner)
                 if (isStepOne && !isFirebaseReady) {
@@ -288,7 +313,7 @@ fun AuthOnboardingGate(
                             .testTag("firebase_not_configured_pill")
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
@@ -296,16 +321,16 @@ fun AuthOnboardingGate(
                                 imageVector = Icons.Outlined.CloudOff,
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.secondary,
-                                modifier = Modifier.size(18.dp)
+                                modifier = Modifier.size(16.dp)
                             )
                             Text(
-                                text = "Optional cloud sync requires app/google-services.json + SHA-1 in Firebase Console. Local Mode works immediately.",
-                                style = MaterialTheme.typography.bodySmall,
+                                text = "Optional cloud sync requires google-services.json + SHA-1. Local Mode works immediately.",
+                                style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSecondaryContainer
                             )
                         }
                     }
-                    Spacer(modifier = Modifier.height(14.dp))
+                    Spacer(modifier = Modifier.height(10.dp))
                 }
 
                 errorMessage?.let { errText ->

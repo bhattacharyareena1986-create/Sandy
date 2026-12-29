@@ -667,9 +667,13 @@ class StoryboardMp4Renderer(
                         meloDecodedWav = withTimeoutOrNull(14_000L) {
                             runCatching {
                                 fun executeMeloCall(bearerToken: String): Pair<Int, File?> {
+                                    val selectedVoiceId = com.example.voice.CloudVoiceLibrary.loadSelectedVoiceId(context)
+                                    val langCode = com.example.voice.CloudVoiceLibrary.detectLanguageCode(cleanLine, languageTag)
                                     val payload = JSONObject()
                                         .put("input", cleanLine)
-                                        .put("lang", "EN")
+                                        .put("voice_id", selectedVoiceId)
+                                        .put("language", langCode)
+                                        .put("format", "wav_pcm16")
                                     val req = Request.Builder()
                                         .url("$gatewayUrl/v1/audio/speech")
                                         .header("Authorization", "Bearer $bearerToken")
@@ -678,14 +682,27 @@ class StoryboardMp4Renderer(
                                         .build()
                                     return httpClient.newCall(req).execute().use { resp ->
                                         if (resp.isSuccessful) {
-                                            val b64 = JSONObject(resp.body?.string().orEmpty()).optString("audio_b64")
+                                            val json = JSONObject(resp.body?.string().orEmpty())
+                                            val b64 = json.optString("audio_b64")
+                                                .ifBlank { json.optString("audio_base64") }
                                             if (b64.isNotBlank()) {
-                                                val mp3File = File(tempDir, "melo_${idx + 1}.mp3")
-                                                FileOutputStream(mp3File).use {
-                                                    it.write(Base64.decode(b64, Base64.DEFAULT))
-                                                }
+                                                val audioBytes = Base64.decode(b64, Base64.DEFAULT)
+                                                val returnedFormat = json.optString("format").lowercase()
+                                                val isRiffWav = returnedFormat.contains("wav") ||
+                                                    (audioBytes.size > 12 &&
+                                                        audioBytes[0] == 'R'.code.toByte() &&
+                                                        audioBytes[1] == 'I'.code.toByte() &&
+                                                        audioBytes[2] == 'F'.code.toByte() &&
+                                                        audioBytes[3] == 'F'.code.toByte())
                                                 val decodedOut = File(tempDir, "melo_${idx + 1}.wav")
-                                                resp.code to decodeCompressedAudioToWav(mp3File, decodedOut)
+                                                if (isRiffWav) {
+                                                    FileOutputStream(decodedOut).use { it.write(audioBytes) }
+                                                    resp.code to decodedOut
+                                                } else {
+                                                    val mp3File = File(tempDir, "melo_${idx + 1}.mp3")
+                                                    FileOutputStream(mp3File).use { it.write(audioBytes) }
+                                                    resp.code to decodeCompressedAudioToWav(mp3File, decodedOut)
+                                                }
                                             } else resp.code to null
                                         } else {
                                             resp.code to null

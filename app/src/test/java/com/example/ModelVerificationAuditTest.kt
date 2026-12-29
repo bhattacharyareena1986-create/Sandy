@@ -47,15 +47,15 @@ class ModelVerificationAuditTest {
     }
 
     @Test
-    fun `model registry contains exact 27 zero-cost models and zero github models`() {
+    fun `model registry contains exact 28 zero-cost models and zero github models`() {
         val registry = ModelRegistry()
         val all = registry.getAllModels()
-        assertEquals(27, all.size)
+        assertEquals(28, all.size)
         assertTrue(all.all { it.isStrictlyZeroCost })
         assertFalse(all.any { it.hostingProvider == HostingProvider.GITHUB_MODELS })
 
         val firebaseModels = registry.getModelsByProvider(HostingProvider.FIREBASE_AI_LOGIC)
-        assertEquals(5, firebaseModels.size)
+        assertEquals(6, firebaseModels.size)
         assertTrue(firebaseModels.all { it.apiEndpoint == "firebase-ai-logic://app-check-sdk" })
     }
 

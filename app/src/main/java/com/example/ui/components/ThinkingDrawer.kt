@@ -491,7 +491,9 @@ fun StudioControlPanel(
     onReasoningEnabledChanged: (Boolean) -> Unit,
     onJsonOutputModeChanged: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
-    externalExpanded: Boolean? = null
+    externalExpanded: Boolean? = null,
+    geminiSafetyThreshold: String = com.example.fusion.reliability.ApiSafetyConfig.DEFAULT_THRESHOLD.name,
+    onGeminiSafetyThresholdChanged: ((String) -> Unit)? = null
 ) {
     val tokens = SuperMixedDesign.tokens
     var internalExpanded by rememberSaveable { mutableStateOf(false) }
@@ -632,6 +634,44 @@ fun StudioControlPanel(
                             onCheckedChange = onJsonOutputModeChanged,
                             modifier = Modifier.testTag("studio_json_mode_switch")
                         )
+                    }
+                    if (onGeminiSafetyThresholdChanged != null) {
+                        val isStrict = com.example.fusion.reliability.GeminiSafetyThreshold.fromRaw(geminiSafetyThreshold) ==
+                            com.example.fusion.reliability.GeminiSafetyThreshold.BLOCK_MEDIUM_AND_ABOVE
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (isStrict) "Gemini Safety: Strict" else "Gemini Safety: Balanced",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Text(
+                                    text = if (isStrict) {
+                                        "Blocks medium and higher risk content. Core protections stay active."
+                                    } else {
+                                        "Default (BLOCK_ONLY_HIGH) reduces benign false refusals while keeping core protections active."
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = tokens.colors.secondaryText
+                                )
+                            }
+                            androidx.compose.material3.Switch(
+                                checked = isStrict,
+                                onCheckedChange = { checked ->
+                                    val next = if (checked) {
+                                        com.example.fusion.reliability.GeminiSafetyThreshold.BLOCK_MEDIUM_AND_ABOVE.name
+                                    } else {
+                                        com.example.fusion.reliability.GeminiSafetyThreshold.BLOCK_ONLY_HIGH.name
+                                    }
+                                    onGeminiSafetyThresholdChanged(next)
+                                },
+                                modifier = Modifier.testTag("studio_gemini_safety_threshold_switch")
+                            )
+                        }
                     }
                 }
             }

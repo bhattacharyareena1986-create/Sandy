@@ -65,12 +65,12 @@ object FormulaFusionRegistry {
                 "cerebras_gpt_oss_120b"
             ),
             failoverModelIds = listOf(
-                "firebase_gemini_2_5_pro",
+                "firebase_gemini_2_5_flash",
+                "firebase_gemma_4_31b_it",
                 "openrouter_llama_3_3_70b_free",
                 "nvidia_nim_llama_3_3_70b_instruct",
                 "groq_qwen_3_8_27b",
                 "groq_llama_3_3_70b_versatile",
-                "firebase_gemini_2_5_flash",
                 "openrouter_free_auto",
                 "firebase_gemini_2_5_flash_lite"
             )
@@ -97,7 +97,7 @@ object FormulaFusionRegistry {
                 "groq_llama_3_1_8b_instant",
                 "groq_openai_gpt_oss_20b",
                 "firebase_gemini_2_5_flash",
-                "firebase_gemini_2_5_pro"
+                "firebase_gemma_4_31b_it"
             )
         ),
         FormulaFusionProfile(
@@ -116,11 +116,11 @@ object FormulaFusionRegistry {
                 "cerebras_gpt_oss_120b"
             ),
             failoverModelIds = listOf(
-                "firebase_gemini_2_5_pro",
+                "firebase_gemini_2_5_flash",
+                "firebase_gemma_4_31b_it",
                 "openrouter_llama_3_3_70b_free",
                 "groq_llama_3_3_70b_versatile",
                 "nvidia_nim_llama_3_3_70b_instruct",
-                "firebase_gemini_2_5_flash",
                 "openrouter_free_auto"
             )
         ),
@@ -144,8 +144,8 @@ object FormulaFusionRegistry {
                 "openrouter_llama_3_3_70b_free",
                 "nvidia_nim_llama_3_3_70b_instruct",
                 "groq_openai_gpt_oss_120b",
-                "firebase_gemini_2_5_pro",
                 "firebase_gemini_2_5_flash",
+                "firebase_gemma_4_31b_it",
                 "openrouter_free_auto"
             )
         ),
@@ -168,7 +168,8 @@ object FormulaFusionRegistry {
                 "openrouter_llama_3_3_70b_free",
                 "nvidia_nim_llama_3_3_70b_instruct",
                 "groq_llama_3_3_70b_versatile",
-                "firebase_gemini_2_5_pro",
+                "firebase_gemini_2_5_flash",
+                "firebase_gemma_4_31b_it",
                 "openrouter_free_auto",
                 "firebase_gemini_2_5_flash_lite"
             )
@@ -196,8 +197,8 @@ object FormulaFusionRegistry {
                 "openrouter_llama_3_3_70b_free",
                 "nvidia_nim_llama_3_3_70b_instruct",
                 "mistral_codestral_latest",
-                "firebase_gemini_2_5_pro",
                 "firebase_gemini_2_5_flash",
+                "firebase_gemma_4_31b_it",
                 "openrouter_free_auto",
                 "firebase_gemini_2_5_flash_lite"
             )
@@ -217,7 +218,7 @@ object FormulaFusionRegistry {
                     "nvidia_nim_llama_3_1_nemotron_70b",
                     "openrouter_deepseek_r1_free",
                     "groq_openai_gpt_oss_120b",
-                    "firebase_gemini_2_5_pro"
+                    "firebase_gemini_3_8_flash"
                 ),
                 failoverModelIds = listOf(
                     "openrouter_llama_3_3_70b_free",
@@ -280,7 +281,8 @@ object FormulaFusionRegistry {
 
     fun formatPrimaryStrength(model: ModelMetadata): String = when (model.internalId) {
         "firebase_gemini_3_8_flash" -> "Dec 2026 Flagship 1M Context & Native Thinking"
-        "firebase_gemini_2_5_pro" -> "1M Multimodal Reasoning & Code Failover"
+        "firebase_gemma_4_31b_it" -> "Dec 2026 Open-Weights Gemma 4 31B Multimodal"
+        "firebase_gemini_2_5_pro" -> "Legacy 2.5 Pro Fallback (prefer Gemini 3.8 Flash)"
         "firebase_gemini_2_5_flash" -> "Fast 1M Context & Multimodal Tools"
         "firebase_gemini_2_5_flash_lite" -> "Ultra-Fast Failover & Low Latency"
         "firebase_gemma_3_27b_it" -> "Open-Weights General & Code"
@@ -303,9 +305,9 @@ object FormulaFusionRegistry {
         "cerebras_gpt_oss_120b" -> "Wafer-Scale Ultra-Fast 120B Reasoning"
         "cerebras_qwen_3_8_27b" -> "Wafer-Scale Dec 2026 Qwen 3.8 Reasoning"
         "cerebras_inkling_2_small" -> "Wafer-Scale Ultra-Fast Compact Inference"
-        "cerebras_llama_3_3_70b" -> "Wafer-Scale Ultra-Fast 70B"
+        "cerebras_llama_3_3_70b" -> "Legacy Fallback Alias (prefer GPT-OSS 120B / Qwen 3.8 27B)"
         "cerebras_llama_3_1_8b" -> "Wafer-Scale Instant 8B"
-        "cerebras_qwen_3_32b" -> "Wafer-Scale Reasoning & Code"
+        "cerebras_qwen_3_32b" -> "Legacy Fallback Alias (prefer Qwen 3.8 27B)"
         else -> "General Free-Tier Text & Code"
     }
 }

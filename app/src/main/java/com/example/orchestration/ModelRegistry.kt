@@ -315,6 +315,37 @@ class ModelRegistry {
                 showInPrimaryDropdown = true
             ),
             ModelMetadata(
+                internalId = "firebase_gemma_4_31b_it",
+                modelName = "Gemma 4 31B IT",
+                originCompany = OriginCompany.GOOGLE,
+                hostingProvider = HostingProvider.FIREBASE_AI_LOGIC,
+                officialModelId = "gemma-4-31b-it",
+                apiEndpoint = "firebase-ai-logic://app-check-sdk",
+                inputPricePer1M = 0.0,
+                outputPricePer1M = 0.0,
+                freeTierEligibility = FreeTierEligibility.PERMANENT_FREE,
+                rateLimits = "Google AI Open Weights Dec 2026 Free Tier",
+                contextWindow = 262_144,
+                supportedModalities = setOf(ModelModality.TEXT, ModelModality.CODE, ModelModality.VISION, ModelModality.JSON_MODE),
+                availabilityStatus = ModelAvailabilityStatus.FREE_API_AVAILABLE,
+                lastVerifiedTimestamp = VERIFIED_TS,
+                officialDocsUrl = "https://ai.google.dev/gemini-api/docs/models",
+                version = "gemma-4-31b-it",
+                capabilityProfile = ModelCapabilityProfile(
+                    reasoningScore = 91,
+                    codingScore = 91,
+                    mathScore = 90,
+                    multilingualScore = 92,
+                    speedScore = 93,
+                    synthesisScore = 91,
+                    accuracyScore = 91,
+                    instructionScore = 92,
+                    reliabilityScore = 95,
+                    researchToolsScore = 88
+                ),
+                supportsNativeThinking = true
+            ),
+            ModelMetadata(
                 internalId = "firebase_gemini_2_5_pro",
                 modelName = "Gemini 2.5 Pro",
                 originCompany = OriginCompany.GOOGLE,
@@ -324,7 +355,7 @@ class ModelRegistry {
                 inputPricePer1M = 0.0,
                 outputPricePer1M = 0.0,
                 freeTierEligibility = FreeTierEligibility.PERMANENT_FREE,
-                rateLimits = "Google AI / Firebase AI Logic Free Tier",
+                rateLimits = "Legacy 2.5 Pro fallback (prefer Gemini 3.8 Flash)",
                 contextWindow = 1_048_576,
                 supportedModalities = setOf(
                     ModelModality.TEXT, ModelModality.CODE, ModelModality.VISION, ModelModality.JSON_MODE
@@ -334,16 +365,16 @@ class ModelRegistry {
                 officialDocsUrl = "https://ai.google.dev/gemini-api/docs/models",
                 version = "2.5-pro",
                 capabilityProfile = ModelCapabilityProfile(
-                    reasoningScore = 96,
-                    codingScore = 94,
-                    mathScore = 94,
-                    multilingualScore = 96,
-                    speedScore = 85,
-                    synthesisScore = 96,
-                    accuracyScore = 96,
-                    instructionScore = 96,
-                    reliabilityScore = 96,
-                    researchToolsScore = 94
+                    reasoningScore = 90,
+                    codingScore = 90,
+                    mathScore = 89,
+                    multilingualScore = 90,
+                    speedScore = 80,
+                    synthesisScore = 90,
+                    accuracyScore = 90,
+                    instructionScore = 90,
+                    reliabilityScore = 91,
+                    researchToolsScore = 88
                 ),
                 supportsNativeThinking = true,
                 reasoningEffortParamSupported = true,
@@ -850,14 +881,15 @@ class ModelRegistry {
                 inputPricePer1M = 0.0,
                 outputPricePer1M = 0.0,
                 freeTierEligibility = FreeTierEligibility.PERMANENT_FREE,
-                rateLimits = "Cerebras Wafer-Scale Free Tier",
+                rateLimits = "Cerebras Deprecated Fallback Alias (prefer GPT-OSS 120B / Qwen 3.8)",
                 contextWindow = 128_000,
                 supportedModalities = setOf(ModelModality.TEXT, ModelModality.CODE, ModelModality.JSON_MODE),
                 availabilityStatus = ModelAvailabilityStatus.NOT_CONFIGURED,
                 lastVerifiedTimestamp = VERIFIED_TS,
                 officialDocsUrl = "https://inference-docs.cerebras.ai/",
                 version = "llama-3.3-70b",
-                capabilityProfile = ModelCapabilityProfile(89, 89, 87, 85, 98, 89, accuracyScore = 89, instructionScore = 89, reliabilityScore = 90, researchToolsScore = 85)
+                capabilityProfile = ModelCapabilityProfile(85, 85, 84, 83, 94, 85, accuracyScore = 85, instructionScore = 85, reliabilityScore = 86, researchToolsScore = 82),
+                isPromotedStable = false
             ),
             ModelMetadata(
                 internalId = "cerebras_llama_3_1_8b",
@@ -888,15 +920,16 @@ class ModelRegistry {
                 inputPricePer1M = 0.0,
                 outputPricePer1M = 0.0,
                 freeTierEligibility = FreeTierEligibility.PERMANENT_FREE,
-                rateLimits = "Cerebras Wafer-Scale Free Tier",
+                rateLimits = "Cerebras Deprecated Fallback Alias (prefer Qwen 3.8 27B)",
                 contextWindow = 65_536,
                 supportedModalities = setOf(ModelModality.TEXT, ModelModality.CODE, ModelModality.JSON_MODE),
                 availabilityStatus = ModelAvailabilityStatus.NOT_CONFIGURED,
                 lastVerifiedTimestamp = VERIFIED_TS,
                 officialDocsUrl = "https://inference-docs.cerebras.ai/",
                 version = "qwen-3-32b",
-                capabilityProfile = ModelCapabilityProfile(90, 91, 90, 87, 97, 89, accuracyScore = 90, instructionScore = 90, reliabilityScore = 89, researchToolsScore = 86),
-                supportsNativeThinking = true
+                capabilityProfile = ModelCapabilityProfile(85, 86, 85, 84, 94, 85, accuracyScore = 85, instructionScore = 85, reliabilityScore = 86, researchToolsScore = 82),
+                supportsNativeThinking = true,
+                isPromotedStable = false
             )
         )
     }

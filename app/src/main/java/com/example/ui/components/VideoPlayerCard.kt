@@ -140,8 +140,18 @@ fun VideoPlayerCard(
         com.example.multimodal.video.VideoRenderPipeline.registerPlayerReleaseHook(preEncodeHook)
         exoPlayer.addListener(listener)
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
-                exoPlayer.pause()
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> exoPlayer.pause()
+                Lifecycle.Event.ON_STOP -> {
+                    runCatching {
+                        currentPosMs = exoPlayer.currentPosition.coerceAtLeast(currentPosMs)
+                        exoPlayer.stop()
+                        exoPlayer.clearMediaItems()
+                        releasedForRender = true
+                        isPlaying = false
+                    }
+                }
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
