@@ -343,7 +343,7 @@ fun VideoPlayerCard(
                     IconButton(
                         onClick = {
                             val res = MediaExportHelper.saveVideoFileToGallery(context, videoFile)
-                            val msg = if (res.isSuccess) "Saved to Movies/SuperMixedAI" else (res.exceptionOrNull()?.localizedMessage ?: "Save failed")
+                            val msg = if (res.isSuccess) "Saved to Movies/Sandy" else (res.exceptionOrNull()?.localizedMessage ?: "Save failed")
                             Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                         },
                         modifier = Modifier.minimumInteractiveComponentSize()

@@ -25,6 +25,7 @@ FIREBASE_PROJECT_ID = "sandeep-8cde3"
 #   NVIDIA_NIM_API_KEYS
 # Optional Paid Image & Video Render Secrets (Tier 0 Image & Free 4D Video Director need none):
 #   OPENAI_API_KEY
+#   GEMINI_IMAGE_MODEL     (optional explicit Gemini image model ID, e.g. gemini-2.5-flash-image)
 #   GEMINI_NANO_BANANA_KEY
 #   GEMINI_VEO_API_KEY
 #   GEMINI_OMNI_API_KEY
@@ -36,9 +37,17 @@ FIREBASE_PROJECT_ID = "sandeep-8cde3"
 #   RUNWAY_API_KEY
 #   SEEDANCE_API_KEY
 #   DASHSCOPE_API_KEY
+# Free-Credits Neural Video Secret ($0.00 Free Tier via Hugging Face Router):
+#   HF_TOKEN               (Hugging Face User Access Token; works at $0.00 without paid billing)
+#   HF_INFERENCE_PROVIDER  (optional: auto | fal-ai | replicate | wavespeed | hf-inference)
+#   HF_VIDEO_MODEL_ID      (optional: Lightricks/LTX-2.5 | Wan-AI/Wan2.2-I2V-A14B | Wan-AI/Wan2.2-TI2V-5B)
 # Optional Multi-Voice Neural TTS Secrets (Workers AI MeloTTS works free with none):
 #   GOOGLE_TTS_API_KEY     (Google Cloud TTS Chirp 3: HD)
 #   ELEVENLABS_API_KEY     (ElevenLabs multilingual_v2 optional secondary)
+# Optional Cloudflare KV Namespace for persistent cross-isolate video jobs (TTL 3600s):
+# [[kv_namespaces]]
+# binding = "VIDEO_JOBS_KV"
+# id = "replace_with_kv_namespace_id"
 # Optional Cloudflare Workers Rate Limiting binding (uncomment when enabled in dashboard):
 # [[unsafe.bindings]]
 # name = "RATE_LIMITER"

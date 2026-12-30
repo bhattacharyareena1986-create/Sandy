@@ -4,6 +4,8 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.util.Base64
+import com.example.multimodal.image.BoundedBitmapDecoder
+import com.example.multimodal.video.CarbonProvidersSnapshot
 import com.example.providers.GatewayAuthCredential
 import com.example.providers.SmartGatewayAdapter
 import kotlinx.coroutines.Dispatchers
@@ -15,6 +17,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.net.URLEncoder
@@ -38,6 +41,12 @@ data class GatewayVideoClipResult(
     val interactionId: String? = null
 )
 
+class GatewayFallbackRecommendedException(
+    message: String,
+    val fallbackMode: String,
+    val httpCode: Int = 0
+) : IllegalStateException(message)
+
 /**
  * Neural AI Video Clip client supporting:
  *  - Smart Gateway `/v1/video/jobs` multi-provider routing (Hugging Face `Lightricks/LTX-2.5` /
@@ -54,9 +63,15 @@ class NeuralVideoClient(
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
-        .build()
+        .build(),
+    private val allowInsecureLoopbackForTest: Boolean = false
 ) {
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
+
+    private fun isAllowedGatewayUrl(base: String): Boolean =
+        base.startsWith("https://", ignoreCase = true) ||
+            (allowInsecureLoopbackForTest &&
+                (base.startsWith("http://127.0.0.1") || base.startsWith("http://localhost")))
 
     suspend fun generateClip(
         prompt: String,
@@ -83,11 +98,17 @@ class NeuralVideoClient(
 
             if (!referenceImagePath.isNullOrBlank()) {
                 val refFile = File(referenceImagePath)
-                if (refFile.exists() && refFile.length() in 1..(6 * 1024 * 1024)) {
-                    val b64 = Base64.encodeToString(refFile.readBytes(), Base64.NO_WRAP)
-                    val (mime, _) = MediaExportHelper.detectImageMimeAndExtension(refFile)
-                    payloadJson.put("image", "data:$mime;base64,$b64")
-                    payloadJson.put("first_frame_base64", b64)
+                if (refFile.exists() && refFile.length() > 0L) {
+                    val b64 = BoundedBitmapDecoder.encodeBoundedReferenceJpegBase64(
+                        file = refFile,
+                        maxEdgePx = BoundedBitmapDecoder.DEFAULT_REF_MAX_EDGE_PX,
+                        quality = BoundedBitmapDecoder.DEFAULT_REF_JPEG_QUALITY,
+                        maxBytes = 4 * 1024 * 1024
+                    )
+                    if (!b64.isNullOrBlank()) {
+                        payloadJson.put("image", "data:image/jpeg;base64,$b64")
+                        payloadJson.put("first_frame_base64", b64)
+                    }
                 }
             }
             val body = payloadJson.toString().toRequestBody(jsonMedia)
@@ -109,7 +130,7 @@ class NeuralVideoClient(
                 if (ctype.startsWith("video/") || ctype.contains("octet-stream")) {
                     val outFile = File(MediaExportHelper.videosDir(context), "vid_byok_${UUID.randomUUID()}.mp4")
                     resp.body?.byteStream()?.use { input ->
-                        FileOutputStream(outFile).use { output -> input.copyTo(output) }
+                        BufferedOutputStream(FileOutputStream(outFile), 65_536).use { output -> input.copyTo(output) }
                     } ?: error("Empty MP4 stream.")
                     if (!outFile.exists() || outFile.length() < 1024L) {
                         outFile.delete()
@@ -169,7 +190,7 @@ class NeuralVideoClient(
                 httpClient.newCall(dlReq).execute().use { resp ->
                     if (!resp.isSuccessful) error("MP4 download failed (HTTP ${resp.code}).")
                     resp.body?.byteStream()?.use { input ->
-                        FileOutputStream(outFile).use { output -> input.copyTo(output) }
+                        BufferedOutputStream(FileOutputStream(outFile), 65_536).use { output -> input.copyTo(output) }
                     } ?: error("Empty MP4 response.")
                 }
                 if (!outFile.exists() || outFile.length() < 1024L) {
@@ -191,6 +212,49 @@ class NeuralVideoClient(
      * Refuses silent fallback if the gateway returns `FREE_DIRECTOR_STORYBOARD_MODE` or
      * HTTP 402 billing guard so [VideoProviderRouter] can decide between fallback providers or Storyboard.
      */
+    suspend fun fetchGatewayVideoProviders(
+        gatewayBaseUrl: String,
+        credentialProvider: suspend (forceRefresh: Boolean) -> GatewayAuthCredential?
+    ): Result<CarbonProvidersSnapshot> = withContext(Dispatchers.IO) {
+        runCatching {
+            val base = gatewayBaseUrl.trim().trimEnd('/')
+            require(isAllowedGatewayUrl(base)) {
+                "Smart Gateway URL must start with https://"
+            }
+            var cred = credentialProvider(false)
+                ?: error("Smart Gateway authentication is required for gateway video discovery.")
+            var retried = false
+            while (true) {
+                val req = Request.Builder()
+                    .url("$base/v1/video/providers")
+                    .header("Authorization", "Bearer ${cred.token}")
+                    .header("Accept", "application/json")
+                    .header("X-App-Package", context.packageName)
+                    .get()
+                    .build()
+                httpClient.newCall(req).execute().use { resp ->
+                    val raw = resp.body?.string().orEmpty()
+                    if (resp.code == 401 && !retried &&
+                        cred.authMode == SmartGatewayAdapter.AUTH_MODE_FIREBASE_JWT
+                    ) {
+                        val refreshed = credentialProvider(true)
+                        if (refreshed != null && refreshed.token != cred.token) {
+                            cred = refreshed
+                            retried = true
+                            return@use
+                        }
+                    }
+                    if (!resp.isSuccessful) {
+                        error("Gateway video providers HTTP ${resp.code}: ${raw.take(200)}")
+                    }
+                    return@runCatching CarbonProvidersSnapshot.fromJson(JSONObject(raw))
+                }
+                if (!retried) break
+            }
+            error("Gateway video providers authentication failed.")
+        }
+    }
+
     suspend fun generateGatewayVideoClip(
         gatewayBaseUrl: String,
         credentialProvider: suspend (forceRefresh: Boolean) -> GatewayAuthCredential?,
@@ -200,7 +264,7 @@ class NeuralVideoClient(
         preferredProvider: String? = null,
         resolution: String = "720p",
         includeAudio: Boolean = false,
-        freePlanMode: Boolean = true,
+        freePlanMode: Boolean = false,
         confirmPaidRender: Boolean = false,
         maxApprovedCostUsd: Double? = null,
         referenceImagePaths: List<String> = emptyList(),
@@ -209,7 +273,7 @@ class NeuralVideoClient(
     ): Result<GatewayVideoClipResult> = withContext(Dispatchers.IO) {
         runCatching {
             val base = gatewayBaseUrl.trim().trimEnd('/')
-            require(base.startsWith("https://", ignoreCase = true)) {
+            require(isAllowedGatewayUrl(base)) {
                 "Smart Gateway URL must start with https://"
             }
             var cred = credentialProvider(false)
@@ -229,7 +293,12 @@ class NeuralVideoClient(
                 previousInteractionId = previousInteractionId
             )
 
-            suspend fun callWithAuth(method: String, url: String, jsonBody: String?): Pair<Int, String> {
+            suspend fun callWithAuth(
+                method: String,
+                url: String,
+                jsonBody: String?,
+                jobToken: String? = null
+            ): Pair<Int, String> {
                 var retried = false
                 while (true) {
                     val builder = Request.Builder()
@@ -237,6 +306,9 @@ class NeuralVideoClient(
                         .header("Authorization", "Bearer ${cred.token}")
                         .header("Accept", "application/json")
                         .header("X-App-Package", context.packageName)
+                    if (!jobToken.isNullOrBlank()) {
+                        builder.header("X-Video-Job-Token", jobToken)
+                    }
                     val req = if (method == "POST") {
                         builder.header("Content-Type", "application/json")
                             .post((jsonBody ?: "{}").toRequestBody(jsonMedia))
@@ -266,17 +338,37 @@ class NeuralVideoClient(
             onProgress(16, "Submitting neural video job to Smart Gateway...")
             val (submitCode, submitRaw) = callWithAuth("POST", "$base/v1/video/jobs", payload.toString())
             if (submitCode !in 200..299) {
-                val errMsg = runCatching { JSONObject(submitRaw).optJSONObject("error")?.optString("message") }
-                    .getOrNull()?.ifBlank { null } ?: "Smart Gateway video HTTP $submitCode"
+                val parsedErrJson = runCatching { JSONObject(submitRaw) }.getOrNull()
+                val errObj = parsedErrJson?.optJSONObject("error")
+                val errMsg = errObj?.optString("message")?.ifBlank { null }
+                    ?: "Smart Gateway video HTTP $submitCode"
+                val fallbackMode = parsedErrJson?.optString("fallback_recommended")?.trim().orEmpty()
+                    .ifBlank { errObj?.optString("fallback_recommended")?.trim().orEmpty() }
+                if (fallbackMode.equals("free_storyboard", ignoreCase = true)) {
+                    throw GatewayFallbackRecommendedException(errMsg, fallbackMode, submitCode)
+                }
                 error(errMsg)
             }
 
             var jobJson = JSONObject(submitRaw)
+            val submitFallback = jobJson.optString("fallback_recommended").trim()
             val mode = jobJson.optString("mode").uppercase()
+            if (submitFallback.equals("free_storyboard", ignoreCase = true)) {
+                throw GatewayFallbackRecommendedException(
+                    "Smart Gateway recommended free_storyboard fallback.",
+                    submitFallback,
+                    submitCode
+                )
+            }
             if (mode == "FREE_DIRECTOR_STORYBOARD_MODE") {
-                error("Smart Gateway returned blueprint-only mode without an active live neural video provider.")
+                throw GatewayFallbackRecommendedException(
+                    "Smart Gateway returned blueprint-only mode without an active live neural video provider.",
+                    "free_storyboard",
+                    submitCode
+                )
             }
             val jobId = jobJson.optString("job_id").trim()
+            var jobToken = jobJson.optString("job_token").trim().ifBlank { null }
             var status = jobJson.optString("status").uppercase()
             var providerUsed = jobJson.optString("provider").ifBlank { preferredProvider ?: "gateway" }
             var modelUsed = jobJson.optString("model_id").ifBlank { HF_DEFAULT_MODEL }
@@ -291,9 +383,26 @@ class NeuralVideoClient(
                 onProgress(pct, "Rendering neural segment via $providerUsed (${pollAttempts * 3}s)...")
                 delay(3_000L)
                 val encodedId = URLEncoder.encode(jobId, "UTF-8")
-                val (pCode, pRaw) = callWithAuth("GET", "$base/v1/video/jobs/$encodedId", null)
+                val (pCode, pRaw) = callWithAuth("GET", "$base/v1/video/jobs/$encodedId", null, jobToken)
+                if (pCode == 410) {
+                    val errMsg = runCatching { JSONObject(pRaw).optJSONObject("error")?.optString("message") }
+                        .getOrNull()?.ifBlank { null }
+                        ?: "Gateway video job state unavailable (HTTP 410)."
+                    error(errMsg)
+                }
+                if (pCode !in 200..299 && pRaw.isNotBlank()) {
+                    val pErrJson = runCatching { JSONObject(pRaw) }.getOrNull()
+                    val fallbackMode = pErrJson?.optString("fallback_recommended")?.trim().orEmpty()
+                        .ifBlank { pErrJson?.optJSONObject("error")?.optString("fallback_recommended")?.trim().orEmpty() }
+                    if (fallbackMode.equals("free_storyboard", ignoreCase = true)) {
+                        val msg = pErrJson?.optJSONObject("error")?.optString("message")?.ifBlank { null }
+                            ?: "Gateway video HTTP $pCode"
+                        throw GatewayFallbackRecommendedException(msg, fallbackMode, pCode)
+                    }
+                }
                 if (pCode in 200..299 && pRaw.isNotBlank()) {
                     jobJson = JSONObject(pRaw)
+                    jobToken = jobJson.optString("job_token").trim().ifBlank { jobToken }
                     status = jobJson.optString("status").uppercase()
                     providerUsed = jobJson.optString("provider").ifBlank { providerUsed }
                     modelUsed = jobJson.optString("model_id").ifBlank { modelUsed }
@@ -304,6 +413,10 @@ class NeuralVideoClient(
             if (status != "COMPLETED") {
                 val errMsg = jobJson.optString("error_message").ifBlank {
                     "Gateway neural video job ended with status '$status'."
+                }
+                val fallbackMode = jobJson.optString("fallback_recommended").trim()
+                if (fallbackMode.equals("free_storyboard", ignoreCase = true)) {
+                    throw GatewayFallbackRecommendedException(errMsg, fallbackMode)
                 }
                 error(errMsg)
             }
@@ -324,11 +437,14 @@ class NeuralVideoClient(
                 if (dlUrl.startsWith(base)) {
                     reqBuilder.header("Authorization", "Bearer ${cred.token}")
                         .header("X-App-Package", context.packageName)
+                    if (!jobToken.isNullOrBlank()) {
+                        reqBuilder.header("X-Video-Job-Token", jobToken)
+                    }
                 }
                 httpClient.newCall(reqBuilder.build()).execute().use { resp ->
                     if (!resp.isSuccessful) error("Gateway MP4 download failed (HTTP ${resp.code}).")
                     resp.body?.byteStream()?.use { input ->
-                        FileOutputStream(outFile).use { output -> input.copyTo(output) }
+                        BufferedOutputStream(FileOutputStream(outFile), 65_536).use { output -> input.copyTo(output) }
                     } ?: error("Empty Gateway MP4 stream.")
                 }
                 val valid = com.example.multimodal.video.StoryboardMp4Renderer.validateMp4Integrity(outFile)
@@ -465,7 +581,7 @@ class NeuralVideoClient(
                         httpClient.newCall(dlReq).execute().use { resp ->
                             if (!resp.isSuccessful) error("Gemini Omni MP4 download HTTP ${resp.code}")
                             resp.body?.byteStream()?.use { input ->
-                                FileOutputStream(outFile).use { output -> input.copyTo(output) }
+                                BufferedOutputStream(FileOutputStream(outFile), 65_536).use { output -> input.copyTo(output) }
                             } ?: error("Empty Gemini Omni MP4 stream.")
                         }
                     }
@@ -503,7 +619,10 @@ class NeuralVideoClient(
                 m.contains("quota") ||
                 m.contains("free tier") ||
                 m.contains("permission") ||
-                m.contains("resource_exhausted")
+                m.contains("resource_exhausted") ||
+                m.contains("fallback_recommended") ||
+                m.contains("free_storyboard") ||
+                m.contains("hf_token")
         }
 
         /**
@@ -573,17 +692,23 @@ class NeuralVideoClient(
                 if (validRefs.isNotEmpty()) {
                     val refsArray = JSONArray()
                     validRefs.forEachIndexed { idx, file ->
-                        val (mime, _) = MediaExportHelper.detectImageMimeAndExtension(file)
-                        val b64 = Base64.encodeToString(file.readBytes(), Base64.NO_WRAP)
+                        val b64 = BoundedBitmapDecoder.encodeBoundedReferenceJpegBase64(
+                            file = file,
+                            maxEdgePx = BoundedBitmapDecoder.DEFAULT_REF_MAX_EDGE_PX,
+                            quality = BoundedBitmapDecoder.DEFAULT_REF_JPEG_QUALITY,
+                            maxBytes = 4 * 1024 * 1024
+                        ) ?: return@forEachIndexed
                         refsArray.put(
                             JSONObject()
                                 .put("type", "image")
                                 .put("role", if (idx == 0) "FIRST_FRAME" else "CHARACTER")
-                                .put("mime_type", mime)
+                                .put("mime_type", "image/jpeg")
                                 .put("data_base64", b64)
                         )
                     }
-                    put("references", refsArray)
+                    if (refsArray.length() > 0) {
+                        put("references", refsArray)
+                    }
                 }
             }
         }
@@ -602,24 +727,29 @@ class NeuralVideoClient(
             val cleanPrompt = prompt.take(MAX_NEURAL_PROMPT_CHARS)
             val validRefs = referenceImagePaths
                 .map { File(it) }
-                .filter { it.exists() && it.length() in 1..(6 * 1024 * 1024) }
+                .filter { it.exists() && it.length() > 0L }
                 .take(6)
 
-            val inputValue: Any = if (validRefs.isEmpty()) {
+            val encodedRefParts = validRefs.mapNotNull { file ->
+                BoundedBitmapDecoder.encodeBoundedReferenceJpegBase64(
+                    file = file,
+                    maxEdgePx = BoundedBitmapDecoder.DEFAULT_REF_MAX_EDGE_PX,
+                    quality = BoundedBitmapDecoder.DEFAULT_REF_JPEG_QUALITY,
+                    maxBytes = 4 * 1024 * 1024
+                )?.let { b64 ->
+                    JSONObject()
+                        .put("type", "image")
+                        .put("mime_type", "image/jpeg")
+                        .put("data", b64)
+                }
+            }
+
+            val inputValue: Any = if (encodedRefParts.isEmpty()) {
                 cleanPrompt
             } else {
                 JSONArray().apply {
                     put(JSONObject().put("type", "text").put("text", cleanPrompt))
-                    validRefs.forEach { file ->
-                        val (mime, _) = MediaExportHelper.detectImageMimeAndExtension(file)
-                        val b64 = Base64.encodeToString(file.readBytes(), Base64.NO_WRAP)
-                        put(
-                            JSONObject()
-                                .put("type", "image")
-                                .put("mime_type", mime)
-                                .put("data", b64)
-                        )
-                    }
+                    encodedRefParts.forEach { put(it) }
                 }
             }
 

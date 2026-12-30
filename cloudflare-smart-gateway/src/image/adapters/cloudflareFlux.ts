@@ -9,39 +9,55 @@
  * Neurons/429/upstream error/empty bytes and surface `fallback_model_used` in metadata.
  */
 
-import { buildFlux2MultipartInput, detectImageMimeFromBytes, readImageDimensionsFromBytes, sanitizePromptForModel } from "../../images.js";
+import { buildFlux2MultipartInput, detectImageMimeFromBytes, readImageDimensionsFromBytes, sanitizePromptForModel, toBase64AndBytes } from "../../images.js";
 import type { GatewayEnv } from "../../providers.js";
 import type { GeneratedImageArtifact } from "../types.js";
-import { bytesToB64, resolveDimensionsForAspect, stripDataUri, type ImageAdapterGenerateParams, type ImageAdapterResult } from "./adapterTypes.js";
+import { resolveDimensionsForAspect, stripDataUri, type ImageAdapterGenerateParams, type ImageAdapterResult } from "./adapterTypes.js";
+import { estimateCloudflareImageNeurons } from "../costEstimator.js";
 
 const SCHNELL_FALLBACK_MODEL = "@cf/black-forest-labs/flux-1-schnell";
+export const CLOUDFLARE_NEURONS_EXHAUSTED_CODE = "CLOUDFLARE_NEURONS_EXHAUSTED";
 
-function extractBytesAndB64(result: unknown): { b64: string; mime: string; width?: number; height?: number } | null {
-  if (typeof result === "string" && result.trim().length > 0) {
-    const clean = stripDataUri(result);
-    try {
-      const bin = atob(clean);
-      const bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-      const dims = readImageDimensionsFromBytes(bytes);
-      return { b64: clean, mime: detectImageMimeFromBytes(bytes), width: dims?.width, height: dims?.height };
-    } catch {
-      return null;
-    }
+export class CloudflareNeuronsExhaustedError extends Error {
+  readonly code = CLOUDFLARE_NEURONS_EXHAUSTED_CODE;
+  readonly httpStatus = 429;
+  readonly modelId: string;
+  readonly resetUtc = "00:00 UTC";
+  readonly retryableFallback = "pollinations_or_byok";
+
+  constructor(modelId: string, message: string) {
+    super(message);
+    this.name = "CloudflareNeuronsExhaustedError";
+    this.modelId = modelId;
   }
-  if (result && typeof result === "object") {
-    const obj = result as { image?: unknown };
-    if (typeof obj.image === "string") {
-      return extractBytesAndB64(obj.image);
-    }
+}
+
+export function isCloudflareNeuronExhaustionError(err: unknown): boolean {
+  if (err instanceof CloudflareNeuronsExhaustedError) return true;
+  const raw = err instanceof Error ? err.message : typeof err === "string" ? err : JSON.stringify(err ?? "");
+  const lower = raw.toLowerCase();
+  if (/\b3036\b/.test(lower)) return true;
+  if (lower.includes("neuron") && (lower.includes("429") || lower.includes("exceed") || lower.includes("exhaust") || lower.includes("limit") || lower.includes("allocation") || lower.includes("quota"))) {
+    return true;
   }
-  if (result instanceof Uint8Array || result instanceof ArrayBuffer) {
-    const bytes = result instanceof Uint8Array ? result : new Uint8Array(result);
-    if (bytes.byteLength === 0) return null;
-    const dims = readImageDimensionsFromBytes(bytes);
-    return { b64: bytesToB64(bytes), mime: detectImageMimeFromBytes(bytes), width: dims?.width, height: dims?.height };
+  if (lower.includes("429") && (lower.includes("quota") || lower.includes("daily allocation") || lower.includes("free allocation"))) {
+    return true;
   }
-  return null;
+  return false;
+}
+
+async function extractBytesAndB64(
+  result: unknown
+): Promise<{ b64: string; mime: string; width?: number; height?: number } | null> {
+  const parsed = await toBase64AndBytes(result);
+  if (!parsed || parsed.bytes.byteLength === 0) return null;
+  const dims = readImageDimensionsFromBytes(parsed.bytes);
+  return {
+    b64: parsed.b64,
+    mime: detectImageMimeFromBytes(parsed.bytes),
+    width: dims?.width,
+    height: dims?.height
+  };
 }
 
 function buildPayloadForModel(
@@ -56,7 +72,7 @@ function buildPayloadForModel(
 
   if (modelId.includes("flux-2")) {
     const isKlein = modelId.includes("klein");
-    const steps = Math.max(4, Math.min(28, params.steps ?? (isKlein ? 4 : 26)));
+    const steps = Math.max(4, Math.min(28, params.steps ?? (isKlein ? 4 : 20)));
     return buildFlux2MultipartInput({
       prompt: sanitizedPrompt,
       width,
@@ -114,20 +130,39 @@ export async function generateWithCloudflareFlux(
     try {
       const payload = buildPayloadForModel(activeModel, params, width, height, iterSeed, refs);
       const raw = await env.AI.run(activeModel, payload);
-      decoded = extractBytesAndB64(raw);
+      decoded = await extractBytesAndB64(raw);
       if (!decoded) {
         throw new Error(`Workers AI (${activeModel}) returned empty image bytes.`);
       }
     } catch (primaryErr) {
-      if (activeModel.includes("flux-1-schnell")) {
+      if (isCloudflareNeuronExhaustionError(primaryErr)) {
+        const msg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+        throw new CloudflareNeuronsExhaustedError(
+          activeModel,
+          `Cloudflare Workers AI daily 10,000 Neurons quota exhausted (${msg.slice(0, 180)}). Resets at 00:00 UTC.`
+        );
+      }
+      if (params.disableInternalFallback || activeModel.includes("flux-1-schnell")) {
         throw primaryErr;
       }
       fallbackReason = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
       activeModel = SCHNELL_FALLBACK_MODEL;
       fallbackModelUsed = SCHNELL_FALLBACK_MODEL;
       const fallbackPayload = buildPayloadForModel(activeModel, params, width, height, iterSeed, refs);
-      const fallbackRaw = await env.AI.run(activeModel, fallbackPayload);
-      decoded = extractBytesAndB64(fallbackRaw);
+      let fallbackRaw: unknown;
+      try {
+        fallbackRaw = await env.AI.run(activeModel, fallbackPayload);
+      } catch (fallbackErr) {
+        if (isCloudflareNeuronExhaustionError(fallbackErr)) {
+          const msg = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
+          throw new CloudflareNeuronsExhaustedError(
+            activeModel,
+            `Cloudflare Workers AI daily 10,000 Neurons quota exhausted (${msg.slice(0, 180)}). Resets at 00:00 UTC.`
+          );
+        }
+        throw fallbackErr;
+      }
+      decoded = await extractBytesAndB64(fallbackRaw);
       if (!decoded) {
         throw new Error(`Workers AI fallback (${activeModel}) returned empty image bytes after ${requestedModel} failed: ${fallbackReason}`);
       }
@@ -142,6 +177,15 @@ export async function generateWithCloudflareFlux(
     });
   }
 
+  const neuronEst = estimateCloudflareImageNeurons({
+    modelId: activeModel,
+    width,
+    height,
+    steps: params.steps,
+    imageCount: artifacts.length,
+    inputImageCount: refs.length
+  });
+
   return {
     provider: "cloudflare_flux",
     model_id: activeModel,
@@ -149,6 +193,8 @@ export async function generateWithCloudflareFlux(
     request_metadata: {
       tier: "tier_0_free",
       cost_usd: 0,
+      estimated_neurons: neuronEst.estimated_neurons,
+      daily_neuron_quota_pct: neuronEst.estimated_daily_quota_pct,
       width,
       height,
       divisible_by_8: width % 8 === 0 && height % 8 === 0,

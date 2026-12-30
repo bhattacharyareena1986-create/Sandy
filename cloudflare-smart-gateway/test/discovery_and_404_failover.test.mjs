@@ -42,6 +42,7 @@ describe("P0 HTTP 404/410 failover, dead-model cooldown, live discovery & honest
     const resp = await handleChatCompletionsWithFailover(
       {
         model: "auto",
+        preferred_provider: "openrouter",
         messages: [{ role: "user", content: "Hello" }]
       },
       env,
@@ -165,7 +166,7 @@ describe("P0 HTTP 404/410 failover, dead-model cooldown, live discovery & honest
     };
 
     const result = await discoverLiveModels(env, { forceRefresh: true, fetchFn, nowFn: () => 1_000_000 });
-    assert.ok(result.providers.length === 6);
+    assert.ok(result.providerStatuses.length === 6);
     assert.ok(result.models.some((m) => m.id === "newcorp/ultra-coder-2026:free"), "Must include newly discovered free OpenRouter model");
     assert.ok(!result.models.some((m) => m.id === "paid/expensive-model"), "Must exclude paid OpenRouter model");
     assert.ok(!result.models.some((m) => m.id === "whisper-large-v3"), "Must exclude non-chat Whisper model from Groq");

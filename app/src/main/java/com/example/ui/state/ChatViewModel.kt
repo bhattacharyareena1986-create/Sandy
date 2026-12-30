@@ -2940,28 +2940,19 @@ class ChatViewModel(
                 updateSuperMixState(stageState)
             }
 
-            val genRes = imgRepo.generateFreeSuperMixParallel(
+            val genRes = imgRepo.generateImage(
                 prompt = expandedPrompt,
-                blueprint = planResult?.mergedPlan?.blueprint,
+                thinkingMode = com.example.multimodal.image.VisualThinkingMode.HIGH_VISUAL,
+                routingMode = com.example.multimodal.image.CarbonImageRoutingMode.AUTO,
                 aspectRatio = aspectRatio,
                 resolution = "1K",
                 outputFormat = "png",
                 background = "opaque",
-                references = refs
-            ).recoverCatching {
-                imgRepo.generateImage(
-                    prompt = expandedPrompt,
-                    thinkingMode = com.example.multimodal.image.VisualThinkingMode.HIGH_VISUAL,
-                    routingMode = com.example.multimodal.image.CarbonImageRoutingMode.AUTO,
-                    aspectRatio = aspectRatio,
-                    resolution = "1K",
-                    outputFormat = "png",
-                    background = "opaque",
-                    numberOfImages = 1,
-                    references = refs,
-                    confirmPaidRender = false
-                ).getOrThrow()
-            }
+                numberOfImages = 1,
+                references = refs,
+                blueprintRawJson = planResult?.mergedPlan?.blueprint?.rawJson,
+                confirmPaidRender = false
+            )
 
             val ok = genRes.getOrElse { err ->
                 return null to (err.localizedMessage ?: "Inline image generation failed.")

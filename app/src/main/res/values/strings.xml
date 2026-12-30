@@ -9,4 +9,20 @@
     <string name="zero_cost_badge">$0.00 Free-Only Engine</string>
     <string name="quota_unavailable">Quota information unavailable from provider.</string>
     <string name="qa_accessibility_service_description">Opt-in QA test event tracker for Super Mixed Multi Model. Records UI click coordinates, window transitions, and crash/ANR dialogs only during an active Game Testing session.</string>
+    <string name="image_compare_two_engines_label">Compare 2 Engines (Uses 2x Quota)</string>
+    <string name="image_studio_polish_title">Studio Polish</string>
+    <string name="image_studio_polish_subtitle">Auto ON for FLUX.1-Schnell fallback, OFF for FLUX.2-Dev unless toggled.</string>
+    <string name="image_neurons_exhausted_dismiss">Dismiss</string>
+    <string name="video_free_cinema_toggle">Free Cinema Engine (Unlimited)</string>
+    <string name="video_free_cinema_subtitle">Skip paid/HF cloud video and render unlimited scenes on-device at $0.00.</string>
+    <string name="video_tier_neural_cloud">Neural Motion Video (Cloud)</string>
+    <string name="video_tier_on_device_cinema">On-Device Cinema Engine ($0.00)</string>
+    <string name="video_cancel_generation">Cancel</string>
+    <string name="studio_mode_hybrid_neural">Hybrid Neural 2.5D</string>
+    <string name="studio_mode_offline_shadow">Offline Shadow Puppet ($0)</string>
+    <string name="studio_mode_cloud_climax">Cloud GPU Climax Clip</string>
+    <string name="studio_animate_in_video">Animate in Video Studio (2.5D Cinema)</string>
+    <string name="studio_capture_master_still">Capture Scene as Master Still</string>
+    <string name="studio_cloud_climax_guide_title">Cloud GPU Climax Workflow ($0.00)</string>
+    <string name="studio_render_fg_channel_name">Sandy Studio Cinema Renderer</string>
 </resources>

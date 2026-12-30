@@ -30,6 +30,7 @@ export interface ImageAdapterGenerateParams {
   useSearchGrounding?: boolean;
   thinkingLevel?: "minimal" | "medium" | "high";
   safetyIdentifier?: string;
+  disableInternalFallback?: boolean;
 }
 
 export interface ImageAdapterEditParams {

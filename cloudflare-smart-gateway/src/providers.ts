@@ -52,6 +52,7 @@ export interface GatewayEnv {
   RUNWAY_BASE_URL?: string;
   HF_TOKEN?: string;
   HF_VIDEO_BASE_URL?: string;
+  HF_INFERENCE_PROVIDER?: string;
   // Optional Video Model-ID Overrides (prevent hard-404 breakages when upstream IDs rotate)
   VEO_MODEL_ID?: string;
   HF_VIDEO_MODEL_ID?: string;
@@ -65,6 +66,7 @@ export interface GatewayEnv {
   // Optional Carbon Fusion Image Provider Secrets (Tier 1+ Paid APIs — Tier 0 Workers AI needs none)
   OPENAI_API_KEY?: string;
   OPENAI_BASE_URL?: string;
+  GEMINI_IMAGE_MODEL?: string;
   GEMINI_NANO_BANANA_KEY?: string;
   GEMINI_NANO_BANANA_BASE_URL?: string;
   IDEOGRAM_API_KEY?: string;
@@ -75,6 +77,7 @@ export interface GatewayEnv {
   RECRAFT_BASE_URL?: string;
   GOOGLE_TTS_API_KEY?: string;
   ELEVENLABS_API_KEY?: string;
+  VIDEO_JOBS_KV?: KVNamespace;
   RATE_LIMITER?: RateLimiterBinding;
   AI?: {
     run(model: string, input: Record<string, unknown>): Promise<unknown>;
@@ -300,6 +303,7 @@ export interface LiveProviderProbeResult {
   latency_ms: number;
   working_keys: number;
   total_keys: number;
+  error?: string;
 }
 
 function extractRequestedEffort(body: ChatCompletionRequestBody): {

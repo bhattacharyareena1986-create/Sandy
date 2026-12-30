@@ -78,6 +78,8 @@ class ChronosApexVEngine(
         genre: ChronosGenre = ChronosGenre.AUTO,
         voiceoverMuted: Boolean = false,
         autoAdaptiveThinking: Boolean = true,
+        jobId: String? = null,
+        preferFreeCinemaEngine: Boolean = false,
         onStage: suspend (status: String, progress: Int, message: String) -> Unit
     ): Result<ChronosGenerationResult> {
         val safeDuration = durationSeconds.coerceIn(
@@ -147,7 +149,7 @@ class ChronosApexVEngine(
             "${fused.genre.displayLabel}: \"${plan.title}\" (${plan.scenes.size} scenes, ${safeDuration}s$chapterNote)"
         )
 
-        // Stage 2: Route to BYOK Neural Video (<=15s with key) or $0.00 Storyboard-to-Cinema MP4
+        // Stage 2: Route to BYOK/Gateway Neural Video or $0.00 Storyboard-to-Cinema MP4
         val routed = videoRouter.routeAndRender(
             plan = plan,
             aspectRatio = aspectRatio,
@@ -157,6 +159,9 @@ class ChronosApexVEngine(
             chapters = fused.chapters,
             genre = fused.genre,
             voiceoverMuted = voiceoverMuted,
+            jobId = jobId,
+            preferFreeCinemaEngine = preferFreeCinemaEngine,
+            thinkingLevel = effectiveLevel,
             onStage = onStage
         )
 

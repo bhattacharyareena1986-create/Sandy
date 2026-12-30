@@ -1,9 +1,11 @@
 package com.example.multimodal.video
 
 import android.content.Context
+import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import android.os.Build
 import com.example.BuildConfig
 import com.example.fusion.CarbonThinkingTier
 import com.example.fusion.CarbonThinkingTrace
@@ -351,7 +353,15 @@ class CarbonVideoRepository(
             }
             val serverId = existing?.jobId ?: jobId
             val encoded = java.net.URLEncoder.encode(serverId, "UTF-8")
-            val raw = executeGatewayJson(method = "GET", url = "$base/v1/video/jobs/$encoded", body = null)
+            val tokenHeaders = existing?.jobToken?.takeIf { it.isNotBlank() }
+                ?.let { mapOf("X-Video-Job-Token" to it) }
+                ?: emptyMap()
+            val raw = executeGatewayJson(
+                method = "GET",
+                url = "$base/v1/video/jobs/$encoded",
+                body = null,
+                extraHeaders = tokenHeaders
+            )
             // Re-check local cancellation in case cancelVideoJob ran while poll GET was in flight.
             if (jobStore.isCancelled(jobId) || jobStore.isCancelled(serverId)) {
                 return@runCatching jobStore.findByAnyId(serverId) ?: jobStore.findByAnyId(jobId) ?: CarbonVideoJob(
@@ -364,11 +374,16 @@ class CarbonVideoRepository(
                     errorMessage = "Cancelled by user."
                 )
             }
-            val updated = CarbonVideoJob.fromJson(
+            val parsed = CarbonVideoJob.fromJson(
                 JSONObject(raw),
                 promptFallback = existing?.prompt.orEmpty(),
                 localJobIdFallback = existing?.localJobId ?: serverId
             )
+            val updated = if (parsed.jobToken.isNullOrBlank() && !existing?.jobToken.isNullOrBlank()) {
+                parsed.copy(jobToken = existing?.jobToken)
+            } else {
+                parsed
+            }
             jobStore.upsert(updated)
             jobStore.findByAnyId(updated.jobId) ?: updated
         }.onFailure { if (it is CancellationException) throw it }
@@ -389,7 +404,7 @@ class CarbonVideoRepository(
             )).copy(
                 status = CarbonJobStatus.CANCELLED,
                 errorMessage = "Cancelled by user.",
-                updatedAt = java.time.Instant.now().toString()
+                updatedAt = nowIsoUtc()
             )
             jobStore.markCancelled(jobId)
             jobStore.upsert(localCancelled)
@@ -397,8 +412,16 @@ class CarbonVideoRepository(
             val base = normalizedGatewayBase()
             if (AppPreferences.isValidGatewayUrl(base) && authCredentialProvider(false) != null && !serverId.startsWith("offline_")) {
                 val encoded = java.net.URLEncoder.encode(serverId, "UTF-8")
+                val tokenHeaders = existing?.jobToken?.takeIf { it.isNotBlank() }
+                    ?.let { mapOf("X-Video-Job-Token" to it) }
+                    ?: emptyMap()
                 val remote = try {
-                    val raw = executeGatewayJson(method = "POST", url = "$base/v1/video/jobs/$encoded/cancel", body = "{}")
+                    val raw = executeGatewayJson(
+                        method = "POST",
+                        url = "$base/v1/video/jobs/$encoded/cancel",
+                        body = "{}",
+                        extraHeaders = tokenHeaders
+                    )
                     CarbonVideoJob.fromJson(
                         JSONObject(raw),
                         promptFallback = existing?.prompt.orEmpty(),
@@ -442,16 +465,25 @@ class CarbonVideoRepository(
                 put("confirmPaidRender", true)
                 put("maxApprovedCostUsd", maxApprovedCostUsd)
             }
+            val tokenHeaders = existing?.jobToken?.takeIf { it.isNotBlank() }
+                ?.let { mapOf("X-Video-Job-Token" to it) }
+                ?: emptyMap()
             val raw = executeGatewayJson(
                 method = "POST",
                 url = "$base/v1/video/jobs/$encoded/promote-draft",
-                body = payload.toString()
+                body = payload.toString(),
+                extraHeaders = tokenHeaders
             )
-            val promoted = CarbonVideoJob.fromJson(
+            val parsedPromoted = CarbonVideoJob.fromJson(
                 JSONObject(raw),
                 promptFallback = existing?.prompt.orEmpty(),
                 localJobIdFallback = existing?.localJobId ?: serverId
             )
+            val promoted = if (parsedPromoted.jobToken.isNullOrBlank() && !existing?.jobToken.isNullOrBlank()) {
+                parsedPromoted.copy(jobToken = existing?.jobToken)
+            } else {
+                parsedPromoted
+            }
             jobStore.upsert(promoted)
             promoted
         }.onFailure { if (it is CancellationException) throw it }
@@ -486,10 +518,14 @@ class CarbonVideoRepository(
                     put("references", JSONArray().apply { references.forEach { put(it.toRequestJson()) } })
                 }
             }
+            val tokenHeaders = existing?.jobToken?.takeIf { it.isNotBlank() }
+                ?.let { mapOf("X-Video-Job-Token" to it) }
+                ?: emptyMap()
             val raw = executeGatewayJson(
                 method = "POST",
                 url = "$base/v1/video/jobs/$encoded/edit",
-                body = payload.toString()
+                body = payload.toString(),
+                extraHeaders = tokenHeaders
             )
             val edited = CarbonVideoJob.fromJson(
                 JSONObject(raw),
@@ -520,10 +556,14 @@ class CarbonVideoRepository(
                     put("sampled_frames_base64", JSONArray(sampledFramesBase64))
                 }
             }
+            val tokenHeaders = existing?.jobToken?.takeIf { it.isNotBlank() }
+                ?.let { mapOf("X-Video-Job-Token" to it) }
+                ?: emptyMap()
             val raw = executeGatewayJson(
                 method = "POST",
                 url = "$base/v1/video/jobs/$encoded/audit",
-                body = payload.toString()
+                body = payload.toString(),
+                extraHeaders = tokenHeaders
             )
             val report = CarbonVideoQaReport.fromJson(JSONObject(raw))
             if (existing != null) {
@@ -557,6 +597,9 @@ class CarbonVideoRepository(
                         .header("Authorization", "Bearer ${cred.token}")
                         .header("X-App-Package", context.packageName)
                         .header("X-App-Version", BuildConfig.VERSION_NAME.ifBlank { "1.0" })
+                    job.jobToken?.takeIf { it.isNotBlank() }?.let { jt ->
+                        reqBuilder.header("X-Video-Job-Token", jt)
+                    }
                 }
                 client.newCall(reqBuilder.build()).execute().use { resp ->
                     if (resp.code == 401 && usesGatewayProxy && !retried &&
@@ -655,7 +698,7 @@ class CarbonVideoRepository(
                             info.offset = 0
                             info.size = size
                             info.presentationTimeUs = ptsOffsetUs + sampleTime
-                            info.flags = ext.sampleFlags
+                            info.flags = mapExtractorFlags(ext.sampleFlags)
                             muxer.writeSampleData(targetTrack, buffer, info)
                         }
                         ext.advance()
@@ -673,7 +716,12 @@ class CarbonVideoRepository(
         }
     }
 
-    private suspend fun executeGatewayJson(method: String, url: String, body: String?): String {
+    private suspend fun executeGatewayJson(
+        method: String,
+        url: String,
+        body: String?,
+        extraHeaders: Map<String, String> = emptyMap()
+    ): String {
         var cred = authCredentialProvider(false)
             ?: error("Sign in with Google or configure Gateway Client Token in Settings.")
         var retried = false
@@ -684,6 +732,9 @@ class CarbonVideoRepository(
                 .header("Accept", "application/json")
                 .header("X-App-Package", context.packageName)
                 .header("X-App-Version", BuildConfig.VERSION_NAME.ifBlank { "1.0" })
+            extraHeaders.forEach { (k, v) ->
+                if (k.isNotBlank() && v.isNotBlank()) builder.header(k, v)
+            }
 
             val req = when (method.uppercase()) {
                 "POST" -> builder
@@ -715,6 +766,12 @@ class CarbonVideoRepository(
                     val errMsg = runCatching { JSONObject(raw).optJSONObject("error")?.optString("message") }
                         .getOrNull()?.ifBlank { null } ?: "Video request validation failed."
                     throw CarbonValidationException(errMsg)
+                }
+                if (resp.code == 410) {
+                    val errMsg = runCatching { JSONObject(raw).optJSONObject("error")?.optString("message") }
+                        .getOrNull()?.ifBlank { null }
+                        ?: "Video job state expired or unavailable on gateway (HTTP 410)."
+                    error(errMsg)
                 }
                 if (!resp.isSuccessful) {
                     val errMsg = runCatching { JSONObject(raw).optJSONObject("error")?.optString("message") }
@@ -798,5 +855,23 @@ class CarbonVideoRepository(
             costMatrix = emptyList(),
             zeroSpendNotice = "Offline / Free Director & Storyboard Mode ($0.00 • ${thinkingTier.code}). No paid video API calls will be made."
         )
+    }
+
+    private fun nowIsoUtc(): String =
+        java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", java.util.Locale.US).apply {
+            timeZone = java.util.TimeZone.getTimeZone("UTC")
+        }.format(java.util.Date())
+
+    private fun mapExtractorFlags(sampleFlags: Int): Int {
+        var flags = 0
+        if ((sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+            flags = flags or MediaCodec.BUFFER_FLAG_KEY_FRAME
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            (sampleFlags and MediaExtractor.SAMPLE_FLAG_PARTIAL_FRAME) != 0
+        ) {
+            flags = flags or MediaCodec.BUFFER_FLAG_PARTIAL_FRAME
+        }
+        return flags
     }
 }

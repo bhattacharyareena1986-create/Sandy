@@ -325,14 +325,17 @@ class MasterForensicRepairTest {
             ThinkingLevelOption.EXTREME_SUPER_POWERFUL
         )
         for (level in allLevels) {
-            assertEquals(
-                "Expected gemini-nano-banana-3 first for $level",
-                ImageProviderRouter.GEMINI_NANO_BANANA_3_MODEL,
-                ImageProviderRouter.geminiModelChainFor(level).first()
-            )
+            val chain = ImageProviderRouter.geminiModelChainFor(level)
+            assertFalse("Must exclude unverified gemini-nano-banana-3 for $level", chain.contains(ImageProviderRouter.GEMINI_NANO_BANANA_3_MODEL))
+            val expectedFirst = if (level == ThinkingLevelOption.HIGH || level == ThinkingLevelOption.EXTREME_SUPER_POWERFUL) {
+                ImageProviderRouter.GEMINI_PRO_IMAGE_MODEL
+            } else {
+                ImageProviderRouter.GEMINI_FLASH_IMAGE_MODEL
+            }
+            assertEquals("Expected $expectedFirst first for $level", expectedFirst, chain.first())
         }
 
-        assertEquals(26, ImageProviderRouter.FLUX_2_DEV_DEFAULT_STEPS)
+        assertEquals(20, ImageProviderRouter.FLUX_2_DEV_DEFAULT_STEPS)
         val fluxReq = ImageProviderRouter.buildFlux2DevMultipartRequest(
             url = "https://api.cloudflare.com/client/v4/accounts/acc/ai/run/@cf/black-forest-labs/flux-2-dev",
             apiToken = "tok",
@@ -344,14 +347,21 @@ class MasterForensicRepairTest {
         fluxReq.body!!.writeTo(bodyBuf)
         val bodyText = bodyBuf.readUtf8()
         assertTrue(bodyText.contains("name=\"steps\""))
-        assertTrue(bodyText.contains("26"))
+        assertTrue(bodyText.contains("20"))
 
         val autoOrder = LuminaSuperMixedFusionDirector.selectModelOrder(
             genre = LuminaAestheticGenre.PHOTOREALISTIC_CINEMA,
             thinkingLevel = ThinkingLevelOption.AUTO_3_GEAR,
             hasReferenceImage = false
         )
-        assertEquals(ImageProviderRouter.CF_FLUX_2_DEV, autoOrder.first())
+        assertEquals(ImageProviderRouter.CF_FLUX_KLEIN, autoOrder.first())
+
+        val highOrder = LuminaSuperMixedFusionDirector.selectModelOrder(
+            genre = LuminaAestheticGenre.PHOTOREALISTIC_CINEMA,
+            thinkingLevel = ThinkingLevelOption.HIGH,
+            hasReferenceImage = false
+        )
+        assertEquals(ImageProviderRouter.CF_FLUX_2_DEV, highOrder.first())
 
         val context: Context = ApplicationProvider.getApplicationContext()
         val prefs = context.getSharedPreferences("lumina_score_${System.nanoTime()}", Context.MODE_PRIVATE)

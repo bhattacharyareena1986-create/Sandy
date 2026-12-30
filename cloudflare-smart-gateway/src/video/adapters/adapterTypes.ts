@@ -46,6 +46,7 @@ export interface AdapterPollResult {
   block_reasons?: string[];
   error_message?: string;
   raw_progress?: number;
+  metadata?: Record<string, unknown>;
 }
 
 export interface VideoProviderAdapter {

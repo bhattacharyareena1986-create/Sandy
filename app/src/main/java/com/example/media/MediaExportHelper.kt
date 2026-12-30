@@ -8,6 +8,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.OpenableColumns
+import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
 import java.io.File
 import java.io.FileInputStream
@@ -80,7 +82,7 @@ object MediaExportHelper {
                 put(MediaStore.Images.Media.DISPLAY_NAME, name)
                 put(MediaStore.Images.Media.MIME_TYPE, mime)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/SuperMixedAI")
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Sandy")
                     put(MediaStore.Images.Media.IS_PENDING, 1)
                 }
             }
@@ -110,7 +112,7 @@ object MediaExportHelper {
                 put(MediaStore.Images.Media.DISPLAY_NAME, name)
                 put(MediaStore.Images.Media.MIME_TYPE, "image/png")
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/SuperMixedAI")
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Sandy")
                     put(MediaStore.Images.Media.IS_PENDING, 1)
                 }
             }
@@ -149,7 +151,7 @@ object MediaExportHelper {
                 put(MediaStore.Video.Media.DISPLAY_NAME, name)
                 put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/SuperMixedAI")
+                    put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/Sandy")
                     put(MediaStore.Video.Media.IS_PENDING, 1)
                 }
             }
@@ -186,8 +188,31 @@ object MediaExportHelper {
     fun copyUriToPrivateFile(context: Context, uri: Uri, destDir: File, prefix: String): File? =
         runCatching {
             if (!destDir.exists()) destDir.mkdirs()
-            val out = File(destDir, "${prefix}_${System.currentTimeMillis()}.jpg")
-            context.contentResolver.openInputStream(uri)?.use { input ->
+            val resolver = context.contentResolver
+            val mimeExt = resolver.getType(uri)
+                ?.let { mime -> MimeTypeMap.getSingleton().getExtensionFromMimeType(mime) }
+                ?.trim()
+                ?.lowercase()
+                ?.takeIf { it.isNotBlank() }
+            val displayExt = if (mimeExt == null) {
+                resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if (idx >= 0) {
+                            cursor.getString(idx)?.substringAfterLast('.', "")
+                                ?.trim()
+                                ?.lowercase()
+                                ?.takeIf { it.isNotBlank() && it.length <= 5 && it.all { ch -> ch.isLetterOrDigit() } }
+                        } else null
+                    } else null
+                }
+            } else null
+            val rawExt = (mimeExt ?: displayExt ?: "jpg").let { ext ->
+                if (ext == "jpeg") "jpg" else ext
+            }
+            val safeExt = rawExt.filter { it.isLetterOrDigit() }.ifBlank { "jpg" }
+            val out = File(destDir, "${prefix}_${System.currentTimeMillis()}.$safeExt")
+            resolver.openInputStream(uri)?.use { input ->
                 FileOutputStream(out).use { output -> input.copyTo(output) }
             } ?: return null
             out

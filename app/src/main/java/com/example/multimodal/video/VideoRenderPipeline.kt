@@ -157,6 +157,12 @@ object VideoRenderPipeline {
             chapterFiles.first().copyTo(outputFile, overwrite = true)
             return outputFile
         }
+        if (chapterFiles.size > 1 && !shouldApplyVfx) {
+            return withContext(Dispatchers.IO) {
+                appendMp4FilesSequential(chapterFiles, outputFile)
+                outputFile
+            }
+        }
 
         val safeExpectedMs = expectedTotalDurationMs.coerceAtLeast(10_000L)
         val stitchTimeoutMs = maxOf(180_000L, safeExpectedMs * 3L).coerceAtMost(2_400_000L)
@@ -369,7 +375,10 @@ object VideoRenderPipeline {
                         extractor.getTrackFormat(it).getString(MediaFormat.KEY_MIME).orEmpty().startsWith("audio/")
                     }
 
+                    var chapterHadVideo = false
+                    var chapterHadAudio = false
                     if (srcVideo != null && outVideoTrack >= 0) {
+                        chapterHadVideo = true
                         extractor.selectTrack(srcVideo)
                         while (true) {
                             buffer.clear()
@@ -380,15 +389,15 @@ object VideoRenderPipeline {
                             bufferInfo.offset = 0
                             bufferInfo.size = sampleSize
                             bufferInfo.presentationTimeUs = videoOffsetUs + sampleTime
-                            bufferInfo.flags = extractor.sampleFlags
+                            bufferInfo.flags = mapExtractorFlags(extractor.sampleFlags)
                             muxer.writeSampleData(outVideoTrack, buffer, bufferInfo)
                             extractor.advance()
                         }
                         extractor.unselectTrack(srcVideo)
-                        videoOffsetUs += maxVideoPtsChapter + 66_667L
                     }
 
                     if (srcAudio != null && outAudioTrack >= 0) {
+                        chapterHadAudio = true
                         extractor.selectTrack(srcAudio)
                         while (true) {
                             buffer.clear()
@@ -399,13 +408,23 @@ object VideoRenderPipeline {
                             bufferInfo.offset = 0
                             bufferInfo.size = sampleSize
                             bufferInfo.presentationTimeUs = audioOffsetUs + sampleTime
-                            bufferInfo.flags = extractor.sampleFlags
+                            bufferInfo.flags = mapExtractorFlags(extractor.sampleFlags)
                             muxer.writeSampleData(outAudioTrack, buffer, bufferInfo)
                             extractor.advance()
                         }
                         extractor.unselectTrack(srcAudio)
-                        audioOffsetUs += maxAudioPtsChapter + 23_220L
                     }
+
+                    val (nextVideoOffsetUs, nextAudioOffsetUs) = computeNextChapterTrackOffsetsUs(
+                        currentVideoOffsetUs = videoOffsetUs,
+                        maxVideoPtsChapterUs = maxVideoPtsChapter,
+                        currentAudioOffsetUs = audioOffsetUs,
+                        maxAudioPtsChapterUs = maxAudioPtsChapter,
+                        hasVideo = chapterHadVideo,
+                        hasAudio = chapterHadAudio
+                    )
+                    videoOffsetUs = nextVideoOffsetUs
+                    audioOffsetUs = nextAudioOffsetUs
                 } finally {
                     runCatching { extractor.release() }
                 }
@@ -414,6 +433,37 @@ object VideoRenderPipeline {
             if (muxerStarted) runCatching { muxer.stop() }
             runCatching { muxer.release() }
         }
+    }
+
+    private fun mapExtractorFlags(sampleFlags: Int): Int {
+        var flags = 0
+        if ((sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+            flags = flags or MediaCodec.BUFFER_FLAG_KEY_FRAME
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            (sampleFlags and MediaExtractor.SAMPLE_FLAG_PARTIAL_FRAME) != 0
+        ) {
+            flags = flags or MediaCodec.BUFFER_FLAG_PARTIAL_FRAME
+        }
+        return flags
+    }
+
+    /**
+     * Advances both video and audio chapter base offsets in lockstep so multi-chapter appends
+     * maintain strict monotonic timestamps with zero cumulative A/V drift across chapters.
+     */
+    internal fun computeNextChapterTrackOffsetsUs(
+        currentVideoOffsetUs: Long,
+        maxVideoPtsChapterUs: Long,
+        currentAudioOffsetUs: Long,
+        maxAudioPtsChapterUs: Long,
+        hasVideo: Boolean = true,
+        hasAudio: Boolean = true
+    ): Pair<Long, Long> {
+        val videoEndUs = if (hasVideo) currentVideoOffsetUs + maxVideoPtsChapterUs.coerceAtLeast(0L) + 41_666L else currentVideoOffsetUs
+        val audioEndUs = if (hasAudio) currentAudioOffsetUs + maxAudioPtsChapterUs.coerceAtLeast(0L) + 21_333L else currentAudioOffsetUs
+        val nextOffsetUs = maxOf(videoEndUs, audioEndUs)
+        return nextOffsetUs to nextOffsetUs
     }
 
     /**

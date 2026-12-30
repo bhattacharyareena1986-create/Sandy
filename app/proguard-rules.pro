@@ -126,3 +126,9 @@
 # Coil Image Loading
 -keep class coil.** { *; }
 -dontwarn coil.**
+
+# Sandy Studio Core & LiteRT 1.4.0
+-keep class com.sandyos.studio.** { *; }
+-keep class com.google.ai.edge.litert.** { *; }
+-dontwarn com.google.ai.edge.litert.**
+-dontwarn org.tensorflow.**

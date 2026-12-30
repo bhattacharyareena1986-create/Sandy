@@ -46,6 +46,7 @@ import {
   buildVerificationHeaders,
   failureToResponse,
   runVerificationPipeline,
+  sha256Hex,
   type JwksCache
 } from "./verificationPipeline.js";
 
@@ -333,7 +334,12 @@ export async function handleGatewayRequest(
 
     const nowFn = options.nowFn ?? Date.now;
     const nowMs = nowFn();
-    const cacheKey = activeProviders.slice().sort().join(",");
+    const keySignature = activeProviders
+      .slice()
+      .sort()
+      .map((p) => `${p}:${getProviderKeyPool(env, p).join(",")}`)
+      .join("|");
+    const cacheKey = await sha256Hex(keySignature);
     const runFastProbes = async () => {
       const settled = await Promise.allSettled(
         activeProviders.map((provider) =>
@@ -346,9 +352,10 @@ export async function handleGatewayRequest(
           : {
               provider: activeProviders[idx],
               ok: false,
-              keys_configured: getProviderKeyPool(env, activeProviders[idx]).length,
-              keys_healthy: 0,
+              http_status: 504,
               latency_ms: VERIFY_FAST_PROBE_TIMEOUT_MS,
+              working_keys: 0,
+              total_keys: getProviderKeyPool(env, activeProviders[idx]).length,
               error: res.reason instanceof Error ? res.reason.message : "Probe failed"
             }
       );
@@ -647,12 +654,22 @@ export async function handleGatewayRequest(
     const segments = rest.split("/").filter(Boolean);
     const jobId = segments[0] ? decodeURIComponent(segments[0]) : "";
     const action = segments[1] ?? "";
+    const headerOrQueryToken =
+      request.headers.get("X-Video-Job-Token")?.trim() ||
+      url.searchParams.get("job_token")?.trim() ||
+      undefined;
 
     if (method === "GET" && segments.length === 1 && jobId) {
-      return handleGetVideoJob(jobId, env, authHeaders, options);
+      return handleGetVideoJob(jobId, env, authHeaders, {
+        ...options,
+        videoJobToken: headerOrQueryToken
+      });
     }
     if (method === "GET" && segments.length === 2 && action === "content" && jobId) {
-      return handleProxyVideoContent(jobId, env, authHeaders, options);
+      return handleProxyVideoContent(jobId, env, authHeaders, {
+        ...options,
+        videoJobToken: headerOrQueryToken
+      });
     }
     if (method === "POST" && segments.length === 2 && jobId) {
       let body: Record<string, unknown> = {};
@@ -665,6 +682,14 @@ export async function handleGatewayRequest(
           authHeaders
         );
       }
+      const bodyJobToken =
+        typeof body.job_token === "string" && body.job_token.trim().length > 0
+          ? body.job_token.trim()
+          : headerOrQueryToken;
+      const videoRuntime = {
+        ...options,
+        videoJobToken: bodyJobToken
+      };
       if (action === "promote-draft") {
         return handlePromoteVideoDraft(
           jobId,
@@ -677,10 +702,11 @@ export async function handleGatewayRequest(
             interaction_id?: string;
             duration_sec?: number;
             aspect_ratio?: VideoAspectRatio;
+            job_token?: string;
           },
           env,
           authHeaders,
-          options
+          videoRuntime
         );
       }
       if (action === "edit") {
@@ -690,14 +716,14 @@ export async function handleGatewayRequest(
           env,
           authResult.uidHash,
           authHeaders,
-          options
+          videoRuntime
         );
       }
       if (action === "audit") {
         return handleAuditVideoJob(jobId, body, env, authHeaders, options);
       }
       if (action === "cancel") {
-        return handleCancelVideoJob(jobId, env, authHeaders, options);
+        return handleCancelVideoJob(jobId, env, authHeaders, videoRuntime);
       }
     }
   }

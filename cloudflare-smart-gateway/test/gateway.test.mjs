@@ -960,6 +960,7 @@ describe("5-stage server verification pipeline (dual-auth RS256 JWT + master tok
         },
         body: JSON.stringify({
           prompt: "Futuristic glass citadel",
+          compare_mode: true,
           models: [
             "@cf/black-forest-labs/flux-2-dev",
             "@cf/black-forest-labs/flux-2-klein-9b",

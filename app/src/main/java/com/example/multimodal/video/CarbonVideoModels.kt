@@ -558,6 +558,7 @@ data class CarbonVideoJob(
     val blueprint: CarbonDirectorBlueprint? = null,
     val qaReport: CarbonVideoQaReport? = null,
     val thinkingTier: CarbonThinkingTier? = null,
+    val jobToken: String? = null,
     val createdAt: String = "",
     val updatedAt: String = ""
 ) {
@@ -585,6 +586,7 @@ data class CarbonVideoJob(
         if (blueprint != null) put("blueprint", blueprint.toJson())
         if (qaReport != null) put("qa_report", qaReport.toJson())
         if (thinkingTier != null) put("thinking_tier", thinkingTier.wireId)
+        if (!jobToken.isNullOrBlank()) put("job_token", jobToken)
         put("created_at", createdAt)
         put("updated_at", updatedAt)
     }
@@ -618,6 +620,7 @@ data class CarbonVideoJob(
                 blueprint = obj.optJSONObject("blueprint")?.let { CarbonDirectorBlueprint.fromJson(it) },
                 qaReport = obj.optJSONObject("qa_report")?.let { CarbonVideoQaReport.fromJson(it) },
                 thinkingTier = parsedTier,
+                jobToken = obj.optString("job_token").ifBlank { null },
                 createdAt = obj.optString("created_at"),
                 updatedAt = obj.optString("updated_at")
             )

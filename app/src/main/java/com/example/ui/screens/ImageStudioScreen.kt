@@ -8,6 +8,8 @@ import android.graphics.Paint as AndroidPaint
 import android.graphics.Path as AndroidPath
 import android.os.Build
 import android.widget.Toast
+import androidx.compose.ui.res.stringResource
+import com.example.R
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -139,6 +141,20 @@ import com.example.ui.components.StarterTemplateGrid
 import com.example.ui.components.VoiceInputButton
 import com.example.ui.state.CarbonImageController
 import com.example.ui.state.CarbonImageUiState
+import com.sandyos.studio.core.AspectRatioPreset
+import com.sandyos.studio.core.CharacterDNA
+import com.sandyos.studio.core.ChronosEs3VfxRenderer
+import com.sandyos.studio.core.CloudflareNeuronBudgetGuard
+import com.sandyos.studio.core.DepthEstimator
+import com.sandyos.studio.core.OfflineShadowCinemaEngine
+import com.sandyos.studio.core.RenderMode
+import com.sandyos.studio.core.StudioHandoffPayload
+import com.sandyos.studio.core.UnifiedStudioSessionBus
+import com.sandyos.studio.ui.CloudGpuClimaxGuideDialog
+import com.sandyos.studio.ui.NeuronBudgetMeterBar
+import com.sandyos.studio.ui.ThreePathModeSelector
+import com.sandyos.studio.ui.UnifiedVfxAndDepthSheet
+import com.sandyos.studio.ui.VideoFrameScrubberDialog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -176,6 +192,8 @@ fun ImageStudioScreen(
     carbonImageRepository: CarbonImageRepository? = null,
     initialPrompt: String? = null,
     onConsumeInitialPrompt: () -> Unit = {},
+    initialHandoffPayload: StudioHandoffPayload? = null,
+    onConsumeHandoffPayload: () -> Unit = {},
     resetTrigger: Int = 0,
     isSignedInWithGoogle: Boolean = false,
     hasGatewayCredential: Boolean? = null,
@@ -185,6 +203,7 @@ fun ImageStudioScreen(
     onSignInWithGoogle: (() -> Unit)? = null,
     onOpenSettings: (() -> Unit)? = null,
     onAnimateInVideoStudio: (prompt: String, imagePath: String) -> Unit = { _, _ -> },
+    onAnimateInVideoStudioWithPayload: ((StudioHandoffPayload) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -223,7 +242,14 @@ fun ImageStudioScreen(
 
     var showCarbonProjectsSheet by remember { mutableStateOf(false) }
     var showImageSettingsSheet by remember { mutableStateOf(false) }
+    var showUnifiedVfxSheet by remember { mutableStateOf(false) }
+    var showCloudGuideDialog by remember { mutableStateOf(false) }
+    var scrubberClipUri by remember { mutableStateOf<android.net.Uri?>(null) }
     var compareCandidatesJobId by remember { mutableStateOf<String?>(null) }
+
+    val sharedRenderMode by UnifiedStudioSessionBus.sharedRenderMode.collectAsStateWithLifecycle()
+    val sharedVfxConfig by UnifiedStudioSessionBus.sharedVfxConfig.collectAsStateWithLifecycle()
+    val pinnedCharacters by UnifiedStudioSessionBus.pinnedCharacters.collectAsStateWithLifecycle()
 
     val studioPrefs = remember(context) {
         context.getSharedPreferences("lumina_studio_prefs", android.content.Context.MODE_PRIVATE)
@@ -236,6 +262,21 @@ fun ImageStudioScreen(
             prompt = initialPrompt
             onConsumeInitialPrompt()
         }
+    }
+    LaunchedEffect(initialHandoffPayload) {
+        val payload = initialHandoffPayload ?: return@LaunchedEffect
+        if (payload.prompt.isNotBlank()) prompt = payload.prompt
+        if (!payload.imagePath.isNullOrBlank()) {
+            referencePath = payload.imagePath
+            val refFile = File(payload.imagePath)
+            if (refFile.exists()) {
+                carbonController?.addReferenceFromUri(android.net.Uri.fromFile(refFile), CarbonImageReferenceRole.SUBJECT)
+            }
+        }
+        UnifiedStudioSessionBus.updateVfxConfig(payload.vfxConfig)
+        UnifiedStudioSessionBus.updateRenderMode(payload.renderMode)
+        payload.characterSheets.forEach { UnifiedStudioSessionBus.pinCharacter(it) }
+        onConsumeHandoffPayload()
     }
     LaunchedEffect(resetTrigger) {
         if (resetTrigger > 0) {
@@ -313,6 +354,14 @@ fun ImageStudioScreen(
         }
     }
 
+    val videoStillExtractorPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            scrubberClipUri = uri
+        }
+    }
+
     val notifPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { }
@@ -351,6 +400,90 @@ fun ImageStudioScreen(
         }
         val chosenLevel = autoTier.toThinkingLevelOption()
         val chosenModel = selectedModelId
+
+        // Path 2: Offline Vector Shadow-Puppet ($0.00 Unlimited, 0 Neurons)
+        if (sharedRenderMode == RenderMode.OFFLINE_SHADOW_PUPPET_VECTOR && overridePrompt == null) {
+            val jobId = UUID.randomUUID().toString()
+            val aspectPreset = when (effectiveAspect) {
+                ImageAspectRatio.LANDSCAPE -> AspectRatioPreset.RATIO_16_9
+                ImageAspectRatio.PORTRAIT -> AspectRatioPreset.RATIO_9_16
+                else -> AspectRatioPreset.RATIO_1_1
+            }
+            prompt = ""
+            referencePath = null
+            scope.launch(Dispatchers.IO) {
+                mediaJobDao.upsertJob(
+                    MediaJobEntity(
+                        id = jobId,
+                        mediaType = "IMAGE",
+                        engineMode = LuminaApexXEngine.ENGINE_ID,
+                        prompt = clean,
+                        stylePreset = activeStyleLabel,
+                        aspectRatio = effectiveAspect.label,
+                        status = "GENERATING_FRAMES",
+                        statusMessage = "Offline Shadow Puppet ES3 synthesis ($0.00)...",
+                        progressPercent = 45,
+                        modelUsed = "Path 2 • Shadow Puppet ($0.00)",
+                        createdAtEpochMs = System.currentTimeMillis()
+                    )
+                )
+                val outImg = File(MediaExportHelper.imagesDir(context), "shadow_still_$jobId.png")
+                val outDepth = File(File(context.filesDir, "depth_cache").apply { mkdirs() }, "shadow_depth_$jobId.png")
+                val es3 = ChronosEs3VfxRenderer()
+                val res = runCatching {
+                    OfflineShadowCinemaEngine.renderStillToFiles(
+                        prompt = promptWithStyle,
+                        aspect = aspectPreset,
+                        vfxConfig = sharedVfxConfig,
+                        outputImageFile = outImg,
+                        outputDepthFile = outDepth,
+                        renderer = es3,
+                        seed = System.currentTimeMillis(),
+                        eyeColorHex = pinnedCharacters.firstOrNull()?.emissiveEyeColorHex
+                    )
+                }.also {
+                    es3.release()
+                }
+                res.onSuccess { (imgFile, _) ->
+                    mediaJobDao.markCompleted(
+                        id = jobId,
+                        outputPath = imgFile.absolutePath,
+                        thumbnailPath = imgFile.absolutePath,
+                        modelUsed = "Path 2 • Shadow Puppet + ES3 ($0.00)",
+                        message = "Rendered 6-layer shadow scene + depth map locally (0 Neurons spent)"
+                    )
+                }.onFailure { err ->
+                    mediaJobDao.markFailed(jobId, "Failed", err.localizedMessage ?: "Offline shadow synthesis failed.")
+                }
+            }
+            return
+        }
+
+        // Path 3: Cloud GPU Climax Frame Scrubber -> Depth-Graded Master Still
+        if (sharedRenderMode == RenderMode.CLOUD_GPU_CLIP_HYBRID && overridePrompt == null) {
+            videoStillExtractorPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
+            return
+        }
+
+        // Record Neuron estimate locally on Path 1 Cloudflare requests
+        val neuronModelId = when (chosenModel) {
+            ImageProviderRouter.LUMINA_MODEL_AUTO,
+            ImageProviderRouter.CF_FLUX_SCHNELL -> "@cf/black-forest-labs/flux-1-schnell"
+            ImageProviderRouter.CF_FLUX_KLEIN -> "@cf/black-forest-labs/flux-2-klein-4b"
+            ImageProviderRouter.CF_LUCID_ORIGIN -> "@cf/leonardo/lucid-origin"
+            else -> chosenModel
+        }
+        val estimatedN = CloudflareNeuronBudgetGuard.evaluateRequest(
+            context = context,
+            modelId = neuronModelId,
+            sceneCount = carbonState.numberOfImages.coerceIn(1, 4),
+            width = effectiveAspect.width,
+            height = effectiveAspect.height,
+            hasReferenceImage = !activeRefPath.isNullOrBlank() || carbonState.references.isNotEmpty()
+        )
+        if (neuronModelId.startsWith("@cf/") || carbonState.routingMode.wireName.startsWith("cf_") || carbonState.routingMode == CarbonImageRoutingMode.AUTO) {
+            CloudflareNeuronBudgetGuard.recordUsage(context, estimatedN.estimatedNeurons)
+        }
 
         val ctrl = carbonController
         val useGatewayCarbonPath = overridePrompt == null &&
@@ -398,7 +531,9 @@ fun ImageStudioScreen(
                                 resolutionTier = carbonState.resolutionTier,
                                 outputFormat = carbonState.outputFormat,
                                 transparentBg = carbonState.transparentBg,
-                                exactText = carbonState.exactText.ifBlank { null }
+                                exactText = carbonState.exactText.ifBlank { null },
+                                enableCompareTwoEngines = carbonState.enableCompareTwoEngines,
+                                studioPolishEnabled = carbonState.studioPolishOverride
                             )
                         }
                     }
@@ -407,6 +542,8 @@ fun ImageStudioScreen(
             return
         }
 
+        val effectiveCompareMode = carbonState.enableCompareTwoEngines ||
+            chosenModel == ImageProviderRouter.LUMINA_MODEL_PARALLEL_COMPARE
         val queuedTargets = if (overridePrompt == null && chosenModel == ImageProviderRouter.LUMINA_MODEL_PARALLEL_COMPARE) {
             ImageProviderRouter.DEFAULT_PARALLEL_MODELS
         } else {
@@ -426,7 +563,7 @@ fun ImageStudioScreen(
                 stylePreset = activeStyleLabel,
                 aspectRatio = effectiveAspect.label,
                 status = "DEEP_THINKING",
-                statusMessage = if (chosenModel == ImageProviderRouter.LUMINA_MODEL_PARALLEL_COMPARE) {
+                statusMessage = if (effectiveCompareMode) {
                     "Compare (${idx + 1}/${queuedTargets.size}): $labelBadge..."
                 } else {
                     "Lumina Deep Thinking ($labelBadge)..."
@@ -455,7 +592,9 @@ fun ImageStudioScreen(
                     resolutionTier = carbonState.resolutionTier,
                     outputFormat = carbonState.outputFormat,
                     transparentBg = carbonState.transparentBg,
-                    exactText = carbonState.exactText.ifBlank { null }
+                    exactText = carbonState.exactText.ifBlank { null },
+                    enableCompareTwoEngines = effectiveCompareMode,
+                    studioPolishEnabled = carbonState.studioPolishOverride
                 )
             }
         }
@@ -471,10 +610,14 @@ fun ImageStudioScreen(
     ) {
         // Single Slim Top Header: Title + compact active pill + Projects + Image Settings button
         val headerAspectLabel = if (aspectSelection == ASPECT_AUTO) "Auto" else aspectSelection
-        val headerEngineShort = if (selectedModelId == ImageProviderRouter.LUMINA_MODEL_AUTO) {
-            "Super-Mix Auto"
-        } else {
-            ImageProviderRouter.displayOptionLabel(selectedModelId)
+        val latestCompletedModel = remember(jobs) {
+            jobs.firstOrNull { it.status == "COMPLETED" && it.modelUsed.isNotBlank() }?.modelUsed
+        }
+        val headerEngineShort = when {
+            !latestCompletedModel.isNullOrBlank() -> latestCompletedModel
+            carbonState.enableCompareTwoEngines -> "Compare 2x • $headerAspectLabel"
+            selectedModelId == ImageProviderRouter.LUMINA_MODEL_AUTO -> "Single-Best • $headerAspectLabel"
+            else -> "${ImageProviderRouter.displayOptionLabel(selectedModelId)} • $headerAspectLabel"
         }
         Row(
             modifier = Modifier
@@ -502,7 +645,7 @@ fun ImageStudioScreen(
                     modifier = Modifier.testTag("image_active_status_pill")
                 ) {
                     Text(
-                        text = "$headerEngineShort • $headerAspectLabel",
+                        text = headerEngineShort,
                         style = MaterialTheme.typography.labelSmall,
                         fontWeight = FontWeight.Medium,
                         color = MaterialTheme.colorScheme.onPrimaryContainer,
@@ -559,6 +702,75 @@ fun ImageStudioScreen(
             }
         }
 
+        val neuronModelForBadge = when (selectedModelId) {
+            ImageProviderRouter.CF_FLUX_KLEIN -> "@cf/black-forest-labs/flux-2-klein-4b"
+            ImageProviderRouter.CF_LUCID_ORIGIN -> "@cf/leonardo/lucid-origin"
+            else -> "@cf/black-forest-labs/flux-1-schnell"
+        }
+        val imageNeuronEstimate = remember(jobs.size, selectedModelId, carbonState.numberOfImages, carbonState.references.size) {
+            CloudflareNeuronBudgetGuard.evaluateRequest(
+                context = context,
+                modelId = neuronModelForBadge,
+                sceneCount = carbonState.numberOfImages.coerceIn(1, 4),
+                hasReferenceImage = carbonState.references.isNotEmpty()
+            )
+        }
+        ThreePathModeSelector(
+            activeMode = sharedRenderMode,
+            vfxConfig = sharedVfxConfig,
+            onSelectMode = { mode -> UnifiedStudioSessionBus.updateRenderMode(mode) },
+            onOpenVfxAndDepthSheet = { showUnifiedVfxSheet = true },
+            onOpenCloudGuide = { showCloudGuideDialog = true },
+            pinnedCharacters = pinnedCharacters,
+            testTagPrefix = "image"
+        )
+        NeuronBudgetMeterBar(
+            estimate = imageNeuronEstimate,
+            activeRenderMode = sharedRenderMode,
+            onSwitchToOfflinePath2 = { UnifiedStudioSessionBus.updateRenderMode(RenderMode.OFFLINE_SHADOW_PUPPET_VECTOR) }
+        )
+
+        val workerQuotaBanner = remember(jobs) {
+            jobs.firstOrNull {
+                it.statusMessage.contains("00:00 UTC", ignoreCase = true) ||
+                    it.statusMessage.contains("CLOUDFLARE_NEURONS_EXHAUSTED", ignoreCase = true)
+            }?.statusMessage?.substringBefore(" • ")
+        }
+        val activeNeuronsBanner = carbonState.neuronsQuotaFallbackBanner ?: workerQuotaBanner
+        var dismissedNeuronsBanner by remember(activeNeuronsBanner) { mutableStateOf(false) }
+        if (!activeNeuronsBanner.isNullOrBlank() && !dismissedNeuronsBanner) {
+            Surface(
+                color = MaterialTheme.colorScheme.tertiaryContainer,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                    .testTag("image_neurons_exhausted_banner")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = activeNeuronsBanner,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        onClick = {
+                            dismissedNeuronsBanner = true
+                            carbonController?.clearBanners()
+                        },
+                        modifier = Modifier.minimumInteractiveComponentSize()
+                    ) {
+                        Text(stringResource(R.string.image_neurons_exhausted_dismiss))
+                    }
+                }
+            }
+        }
+
         if (!carbonState.statusBanner.isNullOrBlank()) {
             Text(
                 text = carbonState.statusBanner.orEmpty(),
@@ -593,7 +805,7 @@ fun ImageStudioScreen(
                         onClick = { carbonController?.clearBanners() },
                         modifier = Modifier.minimumInteractiveComponentSize()
                     ) {
-                        Text("Dismiss")
+                        Text(stringResource(R.string.image_neurons_exhausted_dismiss))
                     }
                 }
             }
@@ -817,7 +1029,7 @@ fun ImageStudioScreen(
                                                     val lastClick = lastSaveClickMs[key] ?: 0L
                                                     if (now - lastClick < 1_500L) return@IconButton
                                                     if (key in savedFilePaths) {
-                                                        Toast.makeText(context, "Already saved to Pictures/SuperMixedAI", Toast.LENGTH_SHORT).show()
+                                                        Toast.makeText(context, "Already saved to Pictures/Sandy", Toast.LENGTH_SHORT).show()
                                                         return@IconButton
                                                     }
                                                     lastSaveClickMs = lastSaveClickMs + (key to now)
@@ -826,7 +1038,7 @@ fun ImageStudioScreen(
                                                         val res = MediaExportHelper.saveImageFileToGallery(context, file)
                                                         if (res.isSuccess) {
                                                             savedFilePaths = savedFilePaths + key
-                                                            Toast.makeText(context, "Saved HD to Pictures/SuperMixedAI", Toast.LENGTH_SHORT).show()
+                                                            Toast.makeText(context, "Saved HD to Pictures/Sandy", Toast.LENGTH_SHORT).show()
                                                         } else {
                                                             Toast.makeText(context, "Save failed", Toast.LENGTH_SHORT).show()
                                                         }
@@ -876,7 +1088,28 @@ fun ImageStudioScreen(
                                             onSaveSubjectSheet = { ctrl.saveAsSubjectSheet(job) },
                                             onAnimateInVideoStudio = {
                                                 val (handoffPrompt, handoffPath) = ctrl.buildL7VideoHandoff(job)
-                                                onAnimateInVideoStudio(handoffPrompt, handoffPath.ifBlank { file.absolutePath })
+                                                val resolvedImgPath = handoffPath.ifBlank { file.absolutePath }
+                                                val depthCached = File(File(context.filesDir, "depth_cache"), "shadow_depth_${job.id}.png")
+                                                    .takeIf { it.exists() }?.absolutePath
+                                                val charDna = CharacterDNA(
+                                                    characterId = "char_${job.id.take(8)}",
+                                                    name = job.prompt.take(24).ifBlank { "Master Subject" },
+                                                    promptAnchor = handoffPrompt,
+                                                    referenceImageUri = resolvedImgPath
+                                                )
+                                                val payload = StudioHandoffPayload(
+                                                    prompt = handoffPrompt,
+                                                    imagePath = resolvedImgPath,
+                                                    depthMapPath = depthCached,
+                                                    vfxConfig = sharedVfxConfig,
+                                                    characterSheets = (pinnedCharacters + charDna).distinctBy { it.characterId },
+                                                    renderMode = sharedRenderMode
+                                                )
+                                                if (onAnimateInVideoStudioWithPayload != null) {
+                                                    onAnimateInVideoStudioWithPayload(payload)
+                                                } else {
+                                                    onAnimateInVideoStudio(handoffPrompt, resolvedImgPath)
+                                                }
                                             }
                                         )
                                     }
@@ -1219,6 +1452,15 @@ fun ImageStudioScreen(
                     }
                 }
 
+                FilterChip(
+                    selected = carbonState.enableCompareTwoEngines,
+                    onClick = { carbonController?.setCompareTwoEngines(!carbonState.enableCompareTwoEngines) },
+                    label = { Text(stringResource(R.string.image_compare_two_engines_label)) },
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("image_compare_2_engines_chip")
+                )
+
                 Text("Images per Prompt", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1250,6 +1492,30 @@ fun ImageStudioScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                         Text(
+                            text = stringResource(R.string.image_studio_polish_title),
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = stringResource(R.string.image_studio_polish_subtitle),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = carbonState.studioPolishOverride ?: false,
+                        onCheckedChange = { checked -> carbonController?.setStudioPolishOverride(checked) },
+                        modifier = Modifier.minimumInteractiveComponentSize().testTag("image_studio_polish_switch")
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text(
                             text = "Transparent Background (RGBA)",
                             style = MaterialTheme.typography.labelLarge,
                             fontWeight = FontWeight.SemiBold
@@ -1263,7 +1529,7 @@ fun ImageStudioScreen(
                     Switch(
                         checked = carbonState.transparentBg,
                         onCheckedChange = { carbonController?.setTransparentBg(it) },
-                        modifier = Modifier.testTag("image_transparent_switch")
+                        modifier = Modifier.minimumInteractiveComponentSize().testTag("image_transparent_switch")
                     )
                 }
 
@@ -1385,6 +1651,68 @@ fun ImageStudioScreen(
                 }
             }
         }
+    }
+
+    if (showUnifiedVfxSheet) {
+        UnifiedVfxAndDepthSheet(
+            vfxConfig = sharedVfxConfig,
+            onUpdateVfx = { UnifiedStudioSessionBus.updateVfxConfig(it) },
+            onDismiss = { showUnifiedVfxSheet = false }
+        )
+    }
+
+    if (showCloudGuideDialog) {
+        CloudGpuClimaxGuideDialog(
+            onPickVideoClip = {
+                videoStillExtractorPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
+            },
+            onDismiss = { showCloudGuideDialog = false }
+        )
+    }
+
+    scrubberClipUri?.let { clipUri ->
+        VideoFrameScrubberDialog(
+            sourceUri = clipUri,
+            initialVfxConfig = sharedVfxConfig,
+            outputImagesDir = MediaExportHelper.imagesDir(context),
+            outputDepthDir = File(context.filesDir, "depth_cache").apply { mkdirs() },
+            onExtractedMasterStill = { extracted, pinChar ->
+                val newId = UUID.randomUUID().toString()
+                val titlePrompt = prompt.trim().ifBlank { "Cloud GPU Climax Still (${extracted.timestampUs / 1_000L}ms)" }
+                scope.launch(Dispatchers.IO) {
+                    mediaJobDao.upsertJob(
+                        MediaJobEntity(
+                            id = newId,
+                            mediaType = "IMAGE",
+                            engineMode = LuminaApexXEngine.ENGINE_ID,
+                            prompt = titlePrompt,
+                            stylePreset = sharedVfxConfig.lutPreset.label,
+                            aspectRatio = "16:9",
+                            status = "COMPLETED",
+                            statusMessage = "Path 3 • Scrubbed & ES3 Graded Master Still (Depth Cached)",
+                            progressPercent = 100,
+                            outputFilePath = extracted.imageFile.absolutePath,
+                            thumbnailPath = extracted.imageFile.absolutePath,
+                            modelUsed = "Path 3 • Climax Still + Depth ($0.00)",
+                            createdAtEpochMs = System.currentTimeMillis()
+                        )
+                    )
+                }
+                if (pinChar) {
+                    UnifiedStudioSessionBus.pinCharacter(
+                        CharacterDNA(
+                            characterId = "clip_${newId.take(8)}",
+                            name = titlePrompt.take(24),
+                            promptAnchor = titlePrompt,
+                            referenceImageUri = extracted.imageFile.absolutePath
+                        )
+                    )
+                }
+                referencePath = extracted.imageFile.absolutePath
+                scrubberClipUri = null
+            },
+            onDismiss = { scrubberClipUri = null }
+        )
     }
 }
 
@@ -1645,7 +1973,7 @@ private fun FullScreenImageViewerDialog(
                                     cropped.recycle()
                                     Toast.makeText(
                                         context,
-                                        if (res.isSuccess) "Saved $label crop to Pictures/SuperMixedAI" else "Crop save failed",
+                                        if (res.isSuccess) "Saved $label crop to Pictures/Sandy" else "Crop save failed",
                                         Toast.LENGTH_SHORT
                                     ).show()
                                 }
@@ -1675,7 +2003,7 @@ private fun FullScreenImageViewerDialog(
                             val key = file.absolutePath
                             val hasMarkup = strokes.isNotEmpty()
                             if (!hasMarkup && key in viewerSavedPaths.value) {
-                                Toast.makeText(context, "Already saved to Pictures/SuperMixedAI", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, "Already saved to Pictures/Sandy", Toast.LENGTH_SHORT).show()
                                 return@ViewerActionItem
                             }
                             viewerLastSaveMs.value = now
@@ -1695,7 +2023,7 @@ private fun FullScreenImageViewerDialog(
                                     if (!hasMarkup) {
                                         viewerSavedPaths.value = viewerSavedPaths.value + key
                                     }
-                                    Toast.makeText(context, "Saved HD to Pictures/SuperMixedAI", Toast.LENGTH_SHORT).show()
+                                    Toast.makeText(context, "Saved HD to Pictures/Sandy", Toast.LENGTH_SHORT).show()
                                 } else {
                                     Toast.makeText(context, "Save failed", Toast.LENGTH_SHORT).show()
                                 }

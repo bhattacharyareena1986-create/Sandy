@@ -66,7 +66,9 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
+import com.example.R
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -585,7 +587,7 @@ fun CarbonImageQaAndHandoffStrip(
             ) {
                 Icon(Icons.Outlined.Movie, contentDescription = null, modifier = Modifier.size(14.dp))
                 Spacer(Modifier.width(4.dp))
-                Text("Animate in Chronos Video", style = MaterialTheme.typography.labelSmall)
+                Text(stringResource(R.string.studio_animate_in_video), style = MaterialTheme.typography.labelSmall)
             }
             OutlinedButton(
                 onClick = onSaveSubjectSheet,

@@ -55,7 +55,10 @@ data class RoutedImageOutput(
     val backendModel: String,
     val tierLabel: String,
     val usedSilentQuotaFallback: Boolean = false,
-    val rawModelId: String = backendModel
+    val rawModelId: String = backendModel,
+    val usedNeuronsQuotaFallback: Boolean = false,
+    val quotaFallbackNotice: String? = null,
+    val latencyMs: Long = 0L
 )
 
 data class ParallelImageComparisonResult(
@@ -123,7 +126,10 @@ class ImageProviderRouter(
 
     private class ProxyHttpException(
         val httpCode: Int,
-        override val message: String
+        override val message: String,
+        val errorCode: String? = null,
+        val retryableFallback: Boolean = false,
+        val resetUtc: String? = null
     ) : RuntimeException(message)
 
     private suspend fun resolveGatewayCredential(forceRefresh: Boolean = false): GatewayAuthCredential? {
@@ -173,6 +179,11 @@ class ImageProviderRouter(
             }
             val effectiveSeed = seed ?: (((blueprint.masterPromptEn.hashCode() xor System.nanoTime().toInt()) and 0x7FFFFFFF).let { if (it <= 0) 1 else it })
 
+            val routeStartMs = System.currentTimeMillis()
+            val freeAspect = capAspectForFreeTier(aspect, thinkingLevel)
+            var cfNeuronsQuotaNotice: String? = null
+            var skipDirectCfDueToNeurons = false
+
             // Tier 1: Official 2026 Gemini Nano Banana :generateContent chain (skipped when user explicitly chose a @cf/... model)
             if (isExplicitGeminiByok && paidGeminiKey.isEmpty()) {
                 error("Gemini (BYOK) image engine selected, but no Gemini API key is configured in Settings.")
@@ -200,7 +211,8 @@ class ImageProviderRouter(
                             backendModel = formatBackendModelBadge(modelId),
                             tierLabel = GEMINI_TIER_LABEL,
                             usedSilentQuotaFallback = false,
-                            rawModelId = modelId
+                            rawModelId = modelId,
+                            latencyMs = (System.currentTimeMillis() - routeStartMs).coerceAtLeast(1L)
                         )
                     } else {
                         val ex = geminiRes.exceptionOrNull()
@@ -241,10 +253,11 @@ class ImageProviderRouter(
 
             if (isReachableGatewayUrl(gatewayUrl) && initialProxyCredential != null) {
                 val proxyLadder = when (thinkingLevel) {
-                    ThinkingLevelOption.NORMAL ->
-                        listOf(CF_FLUX_KLEIN, CF_FLUX_2_DEV, CF_FLUX_KLEIN_9B, CF_LUCID_ORIGIN, CF_PHOENIX, CF_FLUX_SCHNELL)
-                    else ->
+                    ThinkingLevelOption.HIGH,
+                    ThinkingLevelOption.EXTREME_SUPER_POWERFUL ->
                         listOf(CF_FLUX_2_DEV, CF_FLUX_KLEIN_9B, CF_LUCID_ORIGIN, CF_FLUX_KLEIN, CF_PHOENIX, CF_FLUX_SCHNELL)
+                    else ->
+                        listOf(CF_FLUX_KLEIN, CF_LUCID_ORIGIN, CF_FLUX_2_DEV, CF_FLUX_KLEIN_9B, CF_PHOENIX, CF_FLUX_SCHNELL)
                 }
                 val preferredModel = if (isExplicitCfModel) {
                     normalizedSelection
@@ -258,7 +271,7 @@ class ImageProviderRouter(
                         initialCredential = initialProxyCredential,
                         blueprint = blueprint,
                         preferredModel = preferredModel,
-                        aspect = aspect,
+                        aspect = freeAspect,
                         referenceImagePaths = refPaths.take(4),
                         seed = effectiveSeed,
                         strictModel = effectiveStrict
@@ -272,16 +285,28 @@ class ImageProviderRouter(
                         backendModel = formatBackendModelBadge(usedModel),
                         tierLabel = "$0.00 Free Cloud",
                         usedSilentQuotaFallback = silentFallbackFromTier1 || (usedModel != preferredModel && !effectiveStrict),
-                        rawModelId = usedModel
+                        rawModelId = usedModel,
+                        latencyMs = (System.currentTimeMillis() - routeStartMs).coerceAtLeast(1L)
                     )
                 } else {
                     val ex = proxyRes.exceptionOrNull()
+                    val proxyEx = ex as? ProxyHttpException
                     proxyError = ex?.localizedMessage
+                    val isNeuronsExhausted = proxyEx?.errorCode == CLOUDFLARE_NEURONS_EXHAUSTED_CODE ||
+                        proxyEx?.httpCode == 429 ||
+                        classifyCloudflareError(proxyEx?.httpCode ?: 0, proxyError.orEmpty()) == CloudflareHealAction.ABORT_DAILY_NEURONS_3036
+                    if (isNeuronsExhausted) {
+                        val resetAt = proxyEx?.resetUtc?.ifBlank { null } ?: "00:00 UTC"
+                        cfNeuronsQuotaNotice =
+                            "Cloudflare daily 10,000 Neurons free quota reached (resets at $resetAt). Switched to free fallback."
+                        skipDirectCfDueToNeurons = true
+                        proxyError = cfNeuronsQuotaNotice
+                    }
                     com.example.diagnostics.ForensicErrorStore.record(
                         screenTag = "ImageStudio",
                         module = "ImageProviderRouter:Proxy",
                         summary = proxyError ?: "Proxy image route failed",
-                        httpCode = (ex as? ProxyHttpException)?.httpCode,
+                        httpCode = proxyEx?.httpCode,
                         throwable = ex,
                         providerOrModel = preferredModel
                     )
@@ -294,15 +319,23 @@ class ImageProviderRouter(
             val accountId = credentialStore.getCloudflareAccountId()?.trim().orEmpty()
             val cfToken = credentialStore.getCloudflareAiToken()?.trim().orEmpty()
             var cfError: String? = null
-            if (accountId.isNotEmpty() && cfToken.isNotEmpty()) {
+            if (!skipDirectCfDueToNeurons && accountId.isNotEmpty() && cfToken.isNotEmpty()) {
                 val chain = when {
                     isExplicitCfModel -> listOf(normalizedSelection)
                     !preferredModelOrder.isNullOrEmpty() -> preferredModelOrder
-                    else -> listOf(
+                    thinkingLevel == ThinkingLevelOption.HIGH || thinkingLevel == ThinkingLevelOption.EXTREME_SUPER_POWERFUL -> listOf(
                         CF_FLUX_2_DEV,
                         CF_FLUX_KLEIN_9B,
                         CF_FLUX_KLEIN,
                         CF_LUCID_ORIGIN,
+                        CF_PHOENIX,
+                        CF_FLUX_SCHNELL
+                    )
+                    else -> listOf(
+                        CF_FLUX_KLEIN,
+                        CF_LUCID_ORIGIN,
+                        CF_FLUX_2_DEV,
+                        CF_FLUX_KLEIN_9B,
                         CF_PHOENIX,
                         CF_FLUX_SCHNELL
                     )
@@ -333,7 +366,7 @@ class ImageProviderRouter(
                             apiToken = cfToken,
                             modelId = modelId,
                             blueprint = attemptBlueprint,
-                            aspect = aspect,
+                            aspect = freeAspect,
                             referenceImagePath = activeRefPath,
                             seed = effectiveSeed
                         )
@@ -345,7 +378,8 @@ class ImageProviderRouter(
                             backendModel = formatBackendModelBadge(modelId),
                             tierLabel = "$0.00 Free Cloud",
                             usedSilentQuotaFallback = silentFallbackFromTier1,
-                            rawModelId = modelId
+                            rawModelId = modelId,
+                            latencyMs = (System.currentTimeMillis() - routeStartMs).coerceAtLeast(1L)
                         )
                     }
 
@@ -356,7 +390,8 @@ class ImageProviderRouter(
 
                     when (healAction) {
                         CloudflareHealAction.ABORT_DAILY_NEURONS_3036 -> {
-                            lastErr = "Cloudflare daily 10,000 Neurons free quota reached. Resets at 00:00 UTC."
+                            lastErr = "Cloudflare daily 10,000 Neurons free quota reached (resets at 00:00 UTC)."
+                            cfNeuronsQuotaNotice = "$lastErr Switched to free fallback."
                             abortCfLoop = true
                         }
                         CloudflareHealAction.REPHRASE_MODERATED_3030 -> {
@@ -364,12 +399,45 @@ class ImageProviderRouter(
                                 didRephraseFor3030 = true
                                 activePrompt = sanitizeBenignPrompt(activePrompt)
                                 val retryRes = runCatching {
+                                    callCloudflareDirect(
+                                        accountId = accountId,
+                                        apiToken = cfToken,
+                                        modelId = modelId,
+                                        blueprint = blueprint.copy(masterPromptEn = activePrompt),
+                                        aspect = freeAspect,
+                                        referenceImagePath = activeRefPath,
+                                        seed = effectiveSeed
+                                    )
+                                }
+                                if (retryRes.isSuccess) {
+                                    onStage(95, "Finalizing high-res image...")
+                                    return@runCatching RoutedImageOutput(
+                                        file = writeImageBytes(retryRes.getOrThrow()),
+                                        backendModel = formatBackendModelBadge(modelId),
+                                        tierLabel = "$0.00 Free Cloud",
+                                        usedSilentQuotaFallback = true,
+                                        rawModelId = modelId,
+                                        latencyMs = (System.currentTimeMillis() - routeStartMs).coerceAtLeast(1L)
+                                    )
+                                }
+                            }
+                        }
+                        CloudflareHealAction.BACKOFF_CAPACITY_3040 -> {
+                            delay(1_200L)
+                        }
+                        CloudflareHealAction.REENCODE_INPUT_5004 -> {
+                            if (!didReencodeFor5004 && !activeRefPath.isNullOrBlank()) {
+                                didReencodeFor5004 = true
+                                val cleaned = reencodeReferenceImageCleanly(activeRefPath)
+                                if (cleaned != null) {
+                                    activeRefPath = cleaned.absolutePath
+                                    val retryRes = runCatching {
                                         callCloudflareDirect(
                                             accountId = accountId,
                                             apiToken = cfToken,
                                             modelId = modelId,
-                                            blueprint = blueprint.copy(masterPromptEn = activePrompt),
-                                            aspect = aspect,
+                                            blueprint = attemptBlueprint,
+                                            aspect = freeAspect,
                                             referenceImagePath = activeRefPath,
                                             seed = effectiveSeed
                                         )
@@ -380,43 +448,11 @@ class ImageProviderRouter(
                                             file = writeImageBytes(retryRes.getOrThrow()),
                                             backendModel = formatBackendModelBadge(modelId),
                                             tierLabel = "$0.00 Free Cloud",
-                                            usedSilentQuotaFallback = true,
-                                            rawModelId = modelId
+                                            usedSilentQuotaFallback = silentFallbackFromTier1,
+                                            rawModelId = modelId,
+                                            latencyMs = (System.currentTimeMillis() - routeStartMs).coerceAtLeast(1L)
                                         )
                                     }
-                                }
-                                // Fall through to next backup model (flux-1-schnell / phoenix-1.0)
-                            }
-                            CloudflareHealAction.BACKOFF_CAPACITY_3040 -> {
-                                delay(1_200L)
-                            }
-                            CloudflareHealAction.REENCODE_INPUT_5004 -> {
-                                if (!didReencodeFor5004 && !activeRefPath.isNullOrBlank()) {
-                                    didReencodeFor5004 = true
-                                    val cleaned = reencodeReferenceImageCleanly(activeRefPath)
-                                    if (cleaned != null) {
-                                        activeRefPath = cleaned.absolutePath
-                                        val retryRes = runCatching {
-                                            callCloudflareDirect(
-                                                accountId = accountId,
-                                                apiToken = cfToken,
-                                                modelId = modelId,
-                                                blueprint = attemptBlueprint,
-                                                aspect = aspect,
-                                                referenceImagePath = activeRefPath,
-                                                seed = effectiveSeed
-                                            )
-                                        }
-                                        if (retryRes.isSuccess) {
-                                            onStage(95, "Finalizing high-res image...")
-                                            return@runCatching RoutedImageOutput(
-                                                file = writeImageBytes(retryRes.getOrThrow()),
-                                                backendModel = formatBackendModelBadge(modelId),
-                                                tierLabel = "$0.00 Free Cloud",
-                                                usedSilentQuotaFallback = silentFallbackFromTier1,
-                                                rawModelId = modelId
-                                            )
-                                        }
                                 }
                             }
                         }
@@ -429,7 +465,7 @@ class ImageProviderRouter(
                 cfError = lastErr
             }
 
-            if (effectiveStrict && isExplicitCfModel) {
+            if (effectiveStrict && isExplicitCfModel && !skipDirectCfDueToNeurons) {
                 val explicitReason = buildString {
                     append("Selected model $normalizedSelection failed cleanly without aliasing. ")
                     if (!cfError.isNullOrBlank()) append("Direct CF: $cfError. ")
@@ -440,11 +476,16 @@ class ImageProviderRouter(
 
             // Tier 3: Pollinations Flux fallback (optional Bearer API key via gen.pollinations.ai, else unkeyed zero-key fallback)
             val pollinationsKey = credentialStore.getPollinationsApiKey()?.trim().orEmpty().ifBlank { null }
-            onStage(72, if (pollinationsKey != null) "Generating via Pollinations Flux..." else "Generating via Free Zero-Key Fallback...")
+            val stageFallbackMsg = when {
+                cfNeuronsQuotaNotice != null -> "Cloudflare daily Neurons reached — switching to free fallback..."
+                pollinationsKey != null -> "Generating via Pollinations Flux..."
+                else -> "Generating via Free Zero-Key Fallback..."
+            }
+            onStage(72, stageFallbackMsg)
             val freeRes = runCatching {
                 callPollinationsFallback(
                     prompt = blueprint.masterPromptEn,
-                    aspect = aspect,
+                    aspect = freeAspect,
                     apiKey = pollinationsKey,
                     seed = effectiveSeed
                 )
@@ -456,16 +497,23 @@ class ImageProviderRouter(
                     backendModel = "Pollinations Flux",
                     tierLabel = if (pollinationsKey != null) "Pollinations Keyed" else FREE_FALLBACK_TIER_LABEL,
                     usedSilentQuotaFallback = true,
-                    rawModelId = "pollinations/flux"
+                    rawModelId = "pollinations/flux",
+                    usedNeuronsQuotaFallback = cfNeuronsQuotaNotice != null,
+                    quotaFallbackNotice = cfNeuronsQuotaNotice,
+                    latencyMs = (System.currentTimeMillis() - routeStartMs).coerceAtLeast(1L)
                 )
             }
 
             val reason = buildString {
-                append("Image generation failed across configured and zero-key free routes. ")
+                if (cfNeuronsQuotaNotice != null) {
+                    append(cfNeuronsQuotaNotice).append(" ")
+                } else {
+                    append("Image generation failed across configured and zero-key free routes. ")
+                }
                 val freeErr = freeRes.exceptionOrNull()?.localizedMessage
                 if (!freeErr.isNullOrBlank()) append("Free fallback: $freeErr. ")
                 if (!cfError.isNullOrBlank()) append("Cloudflare: $cfError. ")
-                if (!proxyError.isNullOrBlank()) append("Proxy: $proxyError. ")
+                if (!proxyError.isNullOrBlank() && cfNeuronsQuotaNotice == null) append("Proxy: $proxyError. ")
                 if (!tier1Error.isNullOrBlank() && !silentFallbackFromTier1) append("BYOK: $tier1Error")
             }
             com.example.diagnostics.ForensicErrorStore.record(
@@ -576,6 +624,7 @@ class ImageProviderRouter(
         branchTimeoutMs: Long = 90_000L,
         includeByokBranch: Boolean = true,
         skipBoundsCheckForUnitTest: Boolean = false,
+        enableMultiEngineCompare: Boolean = false,
         onFastPreviewReady: (suspend (RoutedImageOutput) -> Unit)? = null,
         onStage: suspend (Int, String) -> Unit = { _, _ -> }
     ): Result<SuperMixFusionResult> = withContext(Dispatchers.IO) {
@@ -587,27 +636,21 @@ class ImageProviderRouter(
 
         val highFidelityModel = preferredModelOrder?.firstOrNull {
             it == CF_FLUX_2_DEV || it == CF_LUCID_ORIGIN || it == CF_FLUX_KLEIN_9B || it == CF_FLUX_KLEIN
-        } ?: if (thinkingLevel == ThinkingLevelOption.NORMAL) {
-            CF_FLUX_KLEIN
-        } else {
+        } ?: if (thinkingLevel == ThinkingLevelOption.HIGH || thinkingLevel == ThinkingLevelOption.EXTREME_SUPER_POWERFUL) {
             CF_FLUX_2_DEV
+        } else {
+            CF_FLUX_KLEIN
         }
 
         val paidGeminiKey = credentialStore.getPaidGeminiKey()?.trim().orEmpty()
             .ifEmpty { credentialStore.getApiKey(HostingProvider.GEMINI_PLATFORM_DIRECT)?.trim().orEmpty() }
-
-        val poolModels = buildList {
-            add(CF_FLUX_SCHNELL) // Fast branch for rapid preview & resilient fallback
-            if (highFidelityModel != CF_FLUX_SCHNELL) add(highFidelityModel) // High-fidelity branch
-            if (includeByokBranch && paidGeminiKey.isNotEmpty()) add(GEMINI_BYOK_MODEL_SELECTION) // Optional BYOK branch
-        }.distinct().take(3)
 
         val gatewayUrl = gatewayBaseUrlProvider().trim().trimEnd('/')
         val hasGatewayCred = isReachableGatewayUrl(gatewayUrl) && resolveGatewayCredential(forceRefresh = false) != null
         val hasDirectCf = !credentialStore.getCloudflareAccountId().isNullOrBlank() &&
             !credentialStore.getCloudflareAiToken().isNullOrBlank()
 
-        if (!hasGatewayCred && !hasDirectCf && paidGeminiKey.isEmpty()) {
+        if (!enableMultiEngineCompare || (!hasGatewayCred && !hasDirectCf && paidGeminiKey.isEmpty())) {
             val singleFallback = routeAndGenerate(
                 blueprint = blueprint,
                 aspect = aspect,
@@ -619,7 +662,8 @@ class ImageProviderRouter(
                 onStage = onStage
             )
             return@withContext singleFallback.map { out ->
-                val scored = scoreImageCandidate(out.file, aspect, latencyMs = 1L, modelId = out.rawModelId, skipBoundsCheckForUnitTest = skipBoundsCheckForUnitTest)
+                val latency = out.latencyMs.coerceAtLeast(1L)
+                val scored = scoreImageCandidate(out.file, aspect, latencyMs = latency, modelId = out.rawModelId, skipBoundsCheckForUnitTest = skipBoundsCheckForUnitTest)
                 SuperMixFusionResult(
                     winner = out,
                     candidates = listOf(
@@ -628,17 +672,24 @@ class ImageProviderRouter(
                             backendLabel = out.backendModel,
                             localFilePath = out.file.absolutePath,
                             tierLabel = out.tierLabel,
-                            latencyMs = 1L,
+                            latencyMs = latency,
                             qualityScore = scored.score,
                             width = scored.width,
                             height = scored.height,
                             isWinner = true
                         )
                     ),
-                    fusedSummary = "1 engine rendered (${out.backendModel})"
+                    fusedSummary = "Single Best: ${out.backendModel}"
                 )
             }
         }
+
+        // Opt-in Compare 2 Engines: strictly max 2 free models to protect daily 10,000 Neuron budget
+        val poolModels = buildList {
+            add(CF_FLUX_SCHNELL)
+            if (highFidelityModel != CF_FLUX_SCHNELL) add(highFidelityModel)
+            if (size < 2 && includeByokBranch && paidGeminiKey.isNotEmpty()) add(GEMINI_BYOK_MODEL_SELECTION)
+        }.distinct().take(2)
 
         onStage(38, "Fusing ${poolModels.size} engines in parallel (${poolModels.joinToString(" + ") { friendlyBackendName(it) }})...")
 
@@ -880,14 +931,18 @@ class ImageProviderRouter(
         val parts = JSONArray().put(JSONObject().put("text", prompt))
         for (refPath in referenceImagePaths.take(14)) {
             val refFile = File(refPath)
-            if (refFile.exists() && refFile.length() in 1..(6 * 1024 * 1024)) {
-                val (mime, _) = MediaExportHelper.detectImageMimeAndExtension(refFile)
-                val b64 = Base64.encodeToString(refFile.readBytes(), Base64.NO_WRAP)
+            if (refFile.exists() && refFile.length() > 0L) {
+                val b64 = BoundedBitmapDecoder.encodeBoundedReferenceJpegBase64(
+                    file = refFile,
+                    maxEdgePx = BoundedBitmapDecoder.DEFAULT_REF_MAX_EDGE_PX,
+                    quality = BoundedBitmapDecoder.DEFAULT_REF_JPEG_QUALITY,
+                    maxBytes = 4 * 1024 * 1024
+                ) ?: continue
                 parts.put(
                     JSONObject().put(
                         "inlineData",
                         JSONObject()
-                            .put("mimeType", mime)
+                            .put("mimeType", "image/jpeg")
                             .put("data", b64)
                     )
                 )
@@ -988,8 +1043,8 @@ class ImageProviderRouter(
     ): Pair<ByteArray, String> {
         val alignedW = alignMultipleOf16(aspect.width.coerceAtMost(1280))
         val alignedH = alignMultipleOf16(aspect.height.coerceAtMost(1280))
-        val requestedSteps = if (preferredModel == CF_FLUX_2_DEV && blueprint.recommendedSteps < 24) {
-            FLUX_2_DEV_DEFAULT_STEPS
+        val requestedSteps = if (preferredModel == CF_FLUX_2_DEV) {
+            if (blueprint.recommendedSteps in 16..28) blueprint.recommendedSteps else FLUX_2_DEV_DEFAULT_STEPS
         } else {
             blueprint.recommendedSteps.coerceIn(4, 28)
         }
@@ -1006,8 +1061,13 @@ class ImageProviderRouter(
         val encodedRefs = JSONArray()
         referenceImagePaths.take(4).forEach { refPath ->
             val refFile = File(refPath)
-            if (refFile.exists() && refFile.length() in 1..(4 * 1024 * 1024)) {
-                encodedRefs.put(Base64.encodeToString(refFile.readBytes(), Base64.NO_WRAP))
+            if (refFile.exists() && refFile.length() > 0L) {
+                BoundedBitmapDecoder.encodeBoundedReferenceJpegBase64(
+                    file = refFile,
+                    maxEdgePx = BoundedBitmapDecoder.DEFAULT_REF_MAX_EDGE_PX,
+                    quality = BoundedBitmapDecoder.DEFAULT_REF_JPEG_QUALITY,
+                    maxBytes = 4 * 1024 * 1024
+                )?.let { encodedRefs.put(it) }
             }
         }
         if (encodedRefs.length() > 0) {
@@ -1025,10 +1085,18 @@ class ImageProviderRouter(
         httpClient.newCall(req).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
-                val errMsg = runCatching {
-                    JSONObject(raw).optJSONObject("error")?.optString("message")
-                }.getOrNull()?.takeIf { it.isNotBlank() } ?: "HTTP ${resp.code}"
-                throw ProxyHttpException(resp.code, "Proxy image error (HTTP ${resp.code}): $errMsg")
+                val errObj = runCatching { JSONObject(raw).optJSONObject("error") }.getOrNull()
+                val errMsg = errObj?.optString("message")?.takeIf { it.isNotBlank() } ?: "HTTP ${resp.code}"
+                val errCode = errObj?.optString("code")?.takeIf { it.isNotBlank() }
+                val retryableFallback = errObj?.optBoolean("retryable_fallback", false) ?: false
+                val resetUtc = errObj?.optString("reset_utc")?.takeIf { it.isNotBlank() }
+                throw ProxyHttpException(
+                    httpCode = resp.code,
+                    message = "Proxy image error (HTTP ${resp.code}): $errMsg",
+                    errorCode = errCode,
+                    retryableFallback = retryableFallback,
+                    resetUtc = resetUtc
+                )
             }
             val json = JSONObject(raw)
             val b64 = json.optJSONArray("data")?.optJSONObject(0)?.optString("b64_json").orEmpty()
@@ -1098,8 +1166,8 @@ class ImageProviderRouter(
         val alignedW = alignMultipleOf16(aspect.width.coerceAtMost(1280))
         val alignedH = alignMultipleOf16(aspect.height.coerceAtMost(1280))
         val hasFlux2Dev = models.any { it.contains("flux-2-dev") }
-        val requestedSteps = if (hasFlux2Dev && blueprint.recommendedSteps < 24) {
-            FLUX_2_DEV_DEFAULT_STEPS
+        val requestedSteps = if (hasFlux2Dev) {
+            if (blueprint.recommendedSteps in 16..28) blueprint.recommendedSteps else FLUX_2_DEV_DEFAULT_STEPS
         } else {
             blueprint.recommendedSteps.coerceIn(4, 28)
         }
@@ -1107,6 +1175,7 @@ class ImageProviderRouter(
             .put("prompt", blueprint.masterPromptEn)
             .put("negative_prompt", blueprint.negativePrompt)
             .put("models", JSONArray(models))
+            .put("compare_mode", true)
             .put("width", alignedW)
             .put("height", alignedH)
             .put("seed", seed)
@@ -1115,8 +1184,13 @@ class ImageProviderRouter(
         val encodedRefs = JSONArray()
         referenceImagePaths.take(4).forEach { refPath ->
             val refFile = File(refPath)
-            if (refFile.exists() && refFile.length() in 1..(4 * 1024 * 1024)) {
-                encodedRefs.put(Base64.encodeToString(refFile.readBytes(), Base64.NO_WRAP))
+            if (refFile.exists() && refFile.length() > 0L) {
+                BoundedBitmapDecoder.encodeBoundedReferenceJpegBase64(
+                    file = refFile,
+                    maxEdgePx = BoundedBitmapDecoder.DEFAULT_REF_MAX_EDGE_PX,
+                    quality = BoundedBitmapDecoder.DEFAULT_REF_JPEG_QUALITY,
+                    maxBytes = 4 * 1024 * 1024
+                )?.let { encodedRefs.put(it) }
             }
         }
         if (encodedRefs.length() > 0) {
@@ -1221,7 +1295,7 @@ class ImageProviderRouter(
                 prompt = blueprint.masterPromptEn,
                 width = alignedW,
                 height = alignedH,
-                steps = if (blueprint.recommendedSteps < 24) FLUX_2_DEV_DEFAULT_STEPS else blueprint.recommendedSteps.coerceIn(24, 28),
+                steps = if (blueprint.recommendedSteps in 16..28) blueprint.recommendedSteps else FLUX_2_DEV_DEFAULT_STEPS,
                 guidance = 4.0f,
                 seed = seed,
                 referenceImageFile = referenceImagePath?.let { File(it) }?.takeIf { it.exists() && it.length() in 1..(4 * 1024 * 1024) }
@@ -1317,7 +1391,32 @@ class ImageProviderRouter(
         const val FREE_FALLBACK_WARNING =
             "Free zero-key fallback used (rate-limited & watermarked). Sign in to Smart Gateway or add a free Cloudflare Workers AI token (or paid Gemini key) in Settings for HD watermark-free FLUX."
         const val MAX_IMAGE_PROMPT_CHARS = 1_800
-        const val FLUX_2_DEV_DEFAULT_STEPS = 26
+        const val FLUX_2_DEV_DEFAULT_STEPS = 20
+        const val CLOUDFLARE_NEURONS_EXHAUSTED_CODE = "CLOUDFLARE_NEURONS_EXHAUSTED"
+
+        fun capAspectForFreeTier(
+            aspect: LuminaAspectSpec,
+            thinkingLevel: ThinkingLevelOption
+        ): LuminaAspectSpec {
+            val maxEdge = if (thinkingLevel == ThinkingLevelOption.HIGH ||
+                thinkingLevel == ThinkingLevelOption.EXTREME_SUPER_POWERFUL
+            ) {
+                1280
+            } else {
+                1024
+            }
+            val currentMax = maxOf(aspect.width, aspect.height)
+            if (currentMax <= maxEdge) {
+                return aspect.copy(
+                    width = alignMultipleOf16(aspect.width, maxDim = maxEdge),
+                    height = alignMultipleOf16(aspect.height, maxDim = maxEdge)
+                )
+            }
+            val scale = maxEdge.toFloat() / currentMax.coerceAtLeast(1).toFloat()
+            val scaledW = alignMultipleOf16((aspect.width * scale).toInt(), maxDim = maxEdge)
+            val scaledH = alignMultipleOf16((aspect.height * scale).toInt(), maxDim = maxEdge)
+            return aspect.copy(width = scaledW, height = scaledH)
+        }
 
         const val CF_FLUX_2_DEV = "@cf/black-forest-labs/flux-2-dev"
         const val CF_FLUX_KLEIN_9B = "@cf/black-forest-labs/flux-2-klein-9b"
@@ -1332,14 +1431,12 @@ class ImageProviderRouter(
 
         val DEFAULT_PARALLEL_MODELS: List<String> = listOf(
             CF_FLUX_2_DEV,
-            CF_FLUX_KLEIN_9B,
-            CF_LUCID_ORIGIN,
             CF_FLUX_SCHNELL
         )
 
         val SELECTABLE_OPTIONS: List<LuminaBackendOption> = listOf(
             LuminaBackendOption(LUMINA_MODEL_AUTO, "Auto Fusion", "auto_fusion"),
-            LuminaBackendOption(LUMINA_MODEL_PARALLEL_COMPARE, "Compare 4x", "compare_4x"),
+            LuminaBackendOption(LUMINA_MODEL_PARALLEL_COMPARE, "Compare 2x", "compare_4x"),
             LuminaBackendOption(CF_FLUX_2_DEV, "FLUX.2-Dev", "flux_2_dev"),
             LuminaBackendOption(CF_FLUX_KLEIN_9B, "FLUX.2-Klein-9B", "flux_2_klein_9b"),
             LuminaBackendOption(CF_FLUX_KLEIN, "FLUX.2-Klein-4B", "flux_2_klein_4b"),
@@ -1395,7 +1492,6 @@ class ImageProviderRouter(
             when (thinkingLevel) {
                 ThinkingLevelOption.HIGH,
                 ThinkingLevelOption.EXTREME_SUPER_POWERFUL -> listOf(
-                    GEMINI_NANO_BANANA_3_MODEL,
                     GEMINI_PRO_IMAGE_MODEL,
                     GEMINI_FLASH_IMAGE_MODEL,
                     GEMINI_FLASH_LITE_IMAGE_MODEL,
@@ -1404,7 +1500,6 @@ class ImageProviderRouter(
                 ThinkingLevelOption.NORMAL,
                 ThinkingLevelOption.AUTO_3_GEAR,
                 ThinkingLevelOption.THINKING -> listOf(
-                    GEMINI_NANO_BANANA_3_MODEL,
                     GEMINI_FLASH_IMAGE_MODEL,
                     GEMINI_FLASH_LITE_IMAGE_MODEL,
                     GEMINI_25_FLASH_IMAGE_MODEL

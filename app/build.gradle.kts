@@ -118,6 +118,18 @@ android {
     includeInApk = false
     includeInBundle = true
   }
+  packaging {
+    jniLibs {
+      useLegacyPackaging = false
+    }
+  }
+}
+
+configurations.configureEach {
+  exclude(group = "org.tensorflow", module = "tensorflow-lite")
+  exclude(group = "org.tensorflow", module = "tensorflow-lite-api")
+  exclude(group = "org.tensorflow", module = "tensorflow-lite-support")
+  exclude(group = "org.tensorflow", module = "tensorflow-lite-metadata")
 }
 
 // Configure the Secrets Gradle Plugin to use .env and .env.example files
@@ -177,6 +189,10 @@ dependencies {
   implementation(libs.logging.interceptor)
   implementation(libs.moshi.kotlin)
   implementation(libs.okhttp)
+  implementation(libs.litert)
+  implementation(libs.litert.api)
+  // implementation(libs.litert.support)
+  // implementation(libs.litert.metadata)
   // implementation(libs.play.services.location)
   implementation(libs.retrofit)
   testImplementation(libs.androidx.compose.ui.test.junit4)

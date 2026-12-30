@@ -1,12 +1,10 @@
 /**
- * Adapter 2: Google Gemini Nano Banana 3 (`gemini-nano-banana-3`).
- * Enforces:
- *  - locations/global endpoint strictly when using Google Global endpoint URL
- *  - store: false privacy setting
- *  - 1K / 2K / 4K / 8K tiers
- *  - background: "transparent" via response_format
- *  - svg_layering, layer_decompose, upscale, hard binary-mask editing (base_image & mask),
- *    up to 14 reference images, Web/Image search grounding, thinking minimal/medium/high.
+ * Adapter 2: Google Gemini Image Generation (`v1beta/models/${modelId}:generateContent`).
+ * Strictly gated behind explicit GEMINI_IMAGE_MODEL + API key.
+ * Strips invalid fields (`locations/global`, `store`, `response_format`) and emits
+ * standard `contents` + `generationConfig.responseModalities: ["IMAGE", "TEXT"]`.
+ * Throws NanoBananaUpstreamError with HTTP status on 400/403/404 so jobHandler
+ * falls back cleanly to Tier 0 Cloudflare Workers AI.
  */
 
 import type { GatewayEnv } from "../../providers.js";
@@ -18,22 +16,56 @@ import {
   type ImageAdapterResult
 } from "./adapterTypes.js";
 
-const DEFAULT_NANO_BANANA_GLOBAL_URL =
-  "https://generativelanguage.googleapis.com/v1beta/locations/global/models/gemini-nano-banana-3:generateContent";
-
-function resolveNanoBananaEndpoint(env: GatewayEnv): { url: string; key: string } {
-  const key = env.GEMINI_NANO_BANANA_KEY?.trim() || env.GEMINI_API_KEYS?.split(",")[0]?.trim() || "";
-  if (!key) throw new Error("GEMINI_NANO_BANANA_KEY not configured on Cloudflare Worker.");
-  const customBase = env.GEMINI_NANO_BANANA_BASE_URL?.trim();
-  const url = customBase
-    ? customBase.includes("locations/global")
-      ? customBase.replace(/\/+$/, "")
-      : `${customBase.replace(/\/+$/, "")}/locations/global/models/gemini-nano-banana-3:generateContent`
-    : DEFAULT_NANO_BANANA_GLOBAL_URL;
-  return { url, key };
+export class NanoBananaUpstreamError extends Error {
+  constructor(
+    public readonly httpStatus: number,
+    message: string
+  ) {
+    super(message);
+    this.name = "NanoBananaUpstreamError";
+  }
 }
 
-function parseNanoBananaArtifacts(json: Record<string, unknown>, fallbackMime: string): GeneratedImageArtifact[] {
+function resolveGeminiImageModelId(env: GatewayEnv, requestedModelId?: string): string {
+  const configured = env.GEMINI_IMAGE_MODEL?.trim() ?? "";
+  const candidate = requestedModelId?.trim() || configured;
+  if (!candidate || (candidate === "gemini-nano-banana-3" && !configured)) {
+    throw new NanoBananaUpstreamError(
+      400,
+      "GEMINI_IMAGE_MODEL is not configured on Cloudflare Worker."
+    );
+  }
+  return candidate;
+}
+
+function resolveGeminiImageEndpoint(
+  env: GatewayEnv,
+  requestedModelId?: string
+): { url: string; key: string; modelId: string } {
+  const modelId = resolveGeminiImageModelId(env, requestedModelId);
+  const key =
+    env.GEMINI_NANO_BANANA_KEY?.trim() ||
+    env.GEMINI_API_KEYS?.split(",")[0]?.trim() ||
+    env.GEMINI_API_KEY?.trim() ||
+    "";
+  if (!key) {
+    throw new NanoBananaUpstreamError(
+      403,
+      "GEMINI_NANO_BANANA_KEY / GEMINI_API_KEYS not configured on Cloudflare Worker."
+    );
+  }
+  const customBase = env.GEMINI_NANO_BANANA_BASE_URL?.trim();
+  const baseRoot = customBase
+    ? customBase.replace(/\/+$/, "").replace(/\/locations\/global.*$/, "")
+    : "https://generativelanguage.googleapis.com";
+  const url = `${baseRoot}/v1beta/models/${encodeURIComponent(modelId)}:generateContent`;
+  return { url, key, modelId };
+}
+
+function parseGeminiImageArtifacts(
+  json: Record<string, unknown>,
+  fallbackMime: string
+): GeneratedImageArtifact[] {
   const artifacts: GeneratedImageArtifact[] = [];
   const candidates = Array.isArray(json.candidates)
     ? (json.candidates as Array<{ content?: { parts?: Array<Record<string, unknown>> } }>)
@@ -76,7 +108,7 @@ export async function generateWithNanoBanana3(
   params: ImageAdapterGenerateParams,
   fetchImpl: typeof fetch = fetch
 ): Promise<ImageAdapterResult> {
-  const { url, key } = resolveNanoBananaEndpoint(env);
+  const { url, key, modelId } = resolveGeminiImageEndpoint(env, params.modelId);
   const refs = params.references.slice(0, 14);
   const parts: Array<Record<string, unknown>> = [{ text: params.prompt }];
 
@@ -91,24 +123,12 @@ export async function generateWithNanoBanana3(
     }
   }
 
-  const wantsSvg = params.outputFormat === "svg";
   const body: Record<string, unknown> = {
-    store: false,
-    location: "global",
     contents: [{ role: "user", parts }],
     generationConfig: {
-      aspectRatio: params.aspectRatio,
-      imageSize: params.resolution,
-      thinkingLevel: params.thinkingLevel ?? "medium",
-      response_format: {
-        mimeType: wantsSvg ? "image/svg+xml" : `image/${params.outputFormat === "jpeg" ? "jpeg" : "png"}`,
-        background: params.background === "transparent" ? "transparent" : "opaque",
-        ...(wantsSvg ? { svg_layering: true } : {})
-      }
+      responseModalities: ["IMAGE", "TEXT"]
     },
-    ...(params.useSearchGrounding
-      ? { tools: [{ googleSearch: {} }] }
-      : {})
+    ...(params.useSearchGrounding ? { tools: [{ googleSearch: {} }] } : {})
   };
 
   const resp = await fetchImpl(`${url}?key=${encodeURIComponent(key)}`, {
@@ -119,27 +139,28 @@ export async function generateWithNanoBanana3(
 
   if (!resp.ok) {
     const errText = await resp.text().catch(() => "");
-    throw new Error(`Gemini Nano Banana 3 HTTP ${resp.status}: ${errText.slice(0, 280)}`);
+    throw new NanoBananaUpstreamError(
+      resp.status,
+      `Gemini image HTTP ${resp.status}: ${errText.slice(0, 280)}`
+    );
   }
 
   const json = (await resp.json()) as Record<string, unknown>;
-  const artifacts = parseNanoBananaArtifacts(
+  const artifacts = parseGeminiImageArtifacts(
     json,
     params.outputFormat === "jpeg" ? "image/jpeg" : "image/png"
   );
   if (artifacts.length === 0) {
-    throw new Error("Gemini Nano Banana 3 returned no image/SVG artifacts.");
+    throw new Error("Gemini image response contained no image artifacts.");
   }
 
   return {
     provider: "nano_banana_3",
-    model_id: "gemini-nano-banana-3",
+    model_id: modelId,
     artifacts,
     request_metadata: {
       endpoint: url,
-      store: false,
-      resolution: params.resolution,
-      svg_layering: wantsSvg
+      resolution: params.resolution
     }
   };
 }
@@ -149,44 +170,30 @@ export async function editWithNanoBanana3(
   params: ImageAdapterEditParams,
   fetchImpl: typeof fetch = fetch
 ): Promise<ImageAdapterResult> {
-  const { url, key } = resolveNanoBananaEndpoint(env);
+  const { url, key, modelId } = resolveGeminiImageEndpoint(env, params.modelId);
 
-  const editMode =
-    params.operation === "layer_decompose"
-      ? "layer_decompose"
-      : params.operation === "upscale"
-        ? "upscale"
-        : params.operation === "bg_remove"
-          ? "object_segmentation"
-          : "binary_mask_edit";
+  const parts: Array<Record<string, unknown>> = [
+    { text: params.prompt },
+    {
+      inlineData: {
+        mimeType: "image/png",
+        data: stripDataUri(params.baseImageBase64)
+      }
+    }
+  ];
+  if (params.maskImageBase64) {
+    parts.push({
+      inlineData: {
+        mimeType: "image/png",
+        data: stripDataUri(params.maskImageBase64)
+      }
+    });
+  }
 
   const body: Record<string, unknown> = {
-    store: false,
-    location: "global",
-    editMode,
-    prompt: params.prompt,
-    base_image: {
-      mimeType: "image/png",
-      data: stripDataUri(params.baseImageBase64)
-    },
-    ...(params.maskImageBase64
-      ? {
-          mask: {
-            mimeType: "image/png",
-            data: stripDataUri(params.maskImageBase64)
-          }
-        }
-      : {}),
-    ...(params.operation === "upscale"
-      ? { upscale_target: params.upscaleFactor ?? params.resolution }
-      : {}),
-    response_format: {
-      mimeType: params.outputFormat === "svg" ? "image/svg+xml" : "image/png",
-      background:
-        params.operation === "bg_remove" || params.background === "transparent"
-          ? "transparent"
-          : "opaque",
-      ...(params.operation === "layer_decompose" ? { multi_layer_decomposition: true } : {})
+    contents: [{ role: "user", parts }],
+    generationConfig: {
+      responseModalities: ["IMAGE", "TEXT"]
     }
   };
 
@@ -198,23 +205,25 @@ export async function editWithNanoBanana3(
 
   if (!resp.ok) {
     const errText = await resp.text().catch(() => "");
-    throw new Error(`Gemini Nano Banana 3 edit HTTP ${resp.status}: ${errText.slice(0, 280)}`);
+    throw new NanoBananaUpstreamError(
+      resp.status,
+      `Gemini image edit HTTP ${resp.status}: ${errText.slice(0, 280)}`
+    );
   }
 
   const json = (await resp.json()) as Record<string, unknown>;
-  const artifacts = parseNanoBananaArtifacts(json, "image/png");
+  const artifacts = parseGeminiImageArtifacts(json, "image/png");
   if (artifacts.length === 0) {
-    throw new Error("Gemini Nano Banana 3 edit returned zero layers/images.");
+    throw new Error("Gemini image edit returned zero image artifacts.");
   }
 
   return {
     provider: "nano_banana_3",
-    model_id: "gemini-nano-banana-3",
+    model_id: modelId,
     artifacts,
     request_metadata: {
       endpoint: url,
-      store: false,
-      editMode
+      operation: params.operation
     }
   };
 }

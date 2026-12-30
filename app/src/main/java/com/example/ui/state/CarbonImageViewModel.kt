@@ -6,6 +6,7 @@ import android.util.Base64
 import com.example.database.MediaJobDao
 import com.example.database.MediaJobEntity
 import com.example.media.MediaExportHelper
+import com.example.multimodal.image.BoundedBitmapDecoder
 import com.example.multimodal.image.CarbonImageBlueprint
 import com.example.multimodal.image.CarbonImageCostEstimate
 import com.example.multimodal.image.CarbonImageProject
@@ -18,10 +19,12 @@ import com.example.multimodal.image.CarbonImageRepository
 import com.example.multimodal.image.CarbonImageRoutingMode
 import com.example.multimodal.image.CarbonImageVersion
 import com.example.multimodal.image.CarbonSubjectSheet
+import com.example.multimodal.image.LocalImagePostEnhancer
 import com.example.multimodal.image.LuminaApexXEngine
 import com.example.multimodal.image.LuminaCandidateStore
 import com.example.multimodal.image.SuperMixRenderCandidate
 import com.example.multimodal.image.VisualThinkingMode
+import com.example.data.models.ThinkingLevelOption
 import com.example.fusion.CarbonOmniVaultStore
 import com.example.fusion.CarbonThinkingTier
 import com.example.fusion.CarbonThinkingTrace
@@ -61,6 +64,8 @@ data class CarbonImageUiState(
     val complexity: String = "medium",
     val quality: String = "high",
     val exactText: String = "",
+    val enableCompareTwoEngines: Boolean = false,
+    val studioPolishOverride: Boolean? = null,
     val references: List<CarbonImageReference> = emptyList(),
     val providersSnapshot: CarbonImageProvidersSnapshot? = null,
     val isPlanning: Boolean = false,
@@ -74,7 +79,8 @@ data class CarbonImageUiState(
     val activeProjectId: String? = null,
     val pendingPaidApproval: PendingImagePaidApproval? = null,
     val statusBanner: String? = null,
-    val errorBanner: String? = null
+    val errorBanner: String? = null,
+    val neuronsQuotaFallbackBanner: String? = null
 )
 
 class CarbonImageController(
@@ -92,13 +98,20 @@ class CarbonImageController(
             val savedTierRaw = prefs.getString("carbon_thinking_tier", null)
             val tier = if (!savedTierRaw.isNullOrBlank()) CarbonThinkingTier.fromWire(savedTierRaw)
             else CarbonThinkingTier.fromLegacyVisualMode(savedMode)
+            val polishOverride = when (prefs.getString("studio_polish_override", "auto")) {
+                "on" -> true
+                "off" -> false
+                else -> null
+            }
             CarbonImageUiState(
                 visualThinkingMode = savedMode,
                 carbonThinkingTier = tier,
                 routingMode = CarbonImageRoutingMode.fromWire(prefs.getString("routing_mode", null)),
                 resolutionTier = prefs.getString("resolution_tier", "1K") ?: "1K",
                 outputFormat = prefs.getString("output_format", "png") ?: "png",
-                transparentBg = prefs.getBoolean("transparent_bg", false)
+                transparentBg = prefs.getBoolean("transparent_bg", false),
+                enableCompareTwoEngines = prefs.getBoolean("enable_compare_two_engines", false),
+                studioPolishOverride = polishOverride
             )
         }
     )
@@ -222,6 +235,21 @@ class CarbonImageController(
         _uiState.update { it.copy(transparentBg = enabled) }
     }
 
+    fun setCompareTwoEngines(enabled: Boolean) {
+        prefs.edit().putBoolean("enable_compare_two_engines", enabled).apply()
+        _uiState.update { it.copy(enableCompareTwoEngines = enabled) }
+    }
+
+    fun setStudioPolishOverride(enabled: Boolean?) {
+        val wire = when (enabled) {
+            true -> "on"
+            false -> "off"
+            null -> "auto"
+        }
+        prefs.edit().putString("studio_polish_override", wire).apply()
+        _uiState.update { it.copy(studioPolishOverride = enabled) }
+    }
+
     fun setNumberOfImages(count: Int) {
         _uiState.update { it.copy(numberOfImages = count.coerceIn(1, 10)) }
     }
@@ -250,7 +278,7 @@ class CarbonImageController(
             val ref = CarbonImageReference(
                 localPath = copied.absolutePath,
                 role = role,
-                mimeType = "image/png",
+                mimeType = "image/jpeg",
                 label = copied.name,
                 dataBase64 = b64
             )
@@ -302,7 +330,7 @@ class CarbonImageController(
     }
 
     fun clearBanners() {
-        _uiState.update { it.copy(statusBanner = null, errorBanner = null) }
+        _uiState.update { it.copy(statusBanner = null, errorBanner = null, neuronsQuotaFallbackBanner = null) }
     }
 
     fun resetDraftSession() {
@@ -439,6 +467,7 @@ class CarbonImageController(
                 executeEdit(
                     prompt = pending.prompt,
                     operation = pending.operation,
+                    providerOverride = pending.provider,
                     aspectRatio = aspectRatio,
                     baseImageFile = pending.baseImageFile,
                     maskImageFile = pending.maskImageFile,
@@ -456,6 +485,7 @@ class CarbonImageController(
         confirmPaid: Boolean,
         maxCostUsd: Double?
     ) {
+        val genStartMs = System.currentTimeMillis()
         val st = _uiState.value
         val jobId = UUID.randomUUID().toString()
         val pendingEntity = MediaJobEntity(
@@ -472,9 +502,19 @@ class CarbonImageController(
             createdAtEpochMs = System.currentTimeMillis()
         )
         withContext(Dispatchers.IO) { mediaJobDao.upsertJob(pendingEntity) }
-        _uiState.update { it.copy(isPlanning = false, isGenerating = true, statusBanner = "Synthesizing with ${st.routingMode.displayLabel}...") }
+        _uiState.update {
+            it.copy(
+                isPlanning = false,
+                isGenerating = true,
+                neuronsQuotaFallbackBanner = null,
+                statusBanner = "Synthesizing with ${st.routingMode.displayLabel}..."
+            )
+        }
 
-        val res = if (st.routingMode == CarbonImageRoutingMode.AUTO && !confirmPaid && st.numberOfImages <= 1) {
+        val useCompareTwo = (st.enableCompareTwoEngines || st.routingMode == CarbonImageRoutingMode.PARALLEL_COMPARE) &&
+            !confirmPaid && st.numberOfImages <= 1 && !st.routingMode.isPaidTier
+
+        val res = if (useCompareTwo) {
             val parallelRes = repository.generateFreeSuperMixParallel(
                 prompt = prompt,
                 blueprint = st.latestBlueprint,
@@ -536,6 +576,23 @@ class CarbonImageController(
                 return@onSuccess
             }
 
+            val shouldPolish = !primary.isSvg &&
+                LocalImagePostEnhancer.shouldDefaultPolish(out.modelId, st.studioPolishOverride)
+            val polishOutcome = LocalImagePostEnhancer.polishIfEnabled(
+                sourceFile = File(primary.localPath),
+                enabled = shouldPolish,
+                outputFormat = st.outputFormat
+            )
+            val finalLocalPath = polishOutcome.file.absolutePath
+            val bounds = BoundedBitmapDecoder.readBounds(polishOutcome.file)
+            val dimsSuffix = if (bounds.outWidth > 0 && bounds.outHeight > 0) " • ${bounds.outWidth}x${bounds.outHeight}" else ""
+            val elapsedMs = (System.currentTimeMillis() - genStartMs).coerceAtLeast(1L)
+            val latencySuffix = if (elapsedMs >= 1000L) {
+                " • ${String.format(java.util.Locale.US, "%.1fs", elapsedMs / 1000.0)}"
+            } else {
+                " • ${elapsedMs}ms"
+            }
+
             if (out.parallelCandidates.isNotEmpty()) {
                 withContext(Dispatchers.IO) {
                     LuminaCandidateStore.save(
@@ -547,14 +604,18 @@ class CarbonImageController(
                 }
             }
             val fusedSuffix = if (out.parallelCandidates.size > 1) " • ${out.parallelCandidates.size} fused" else ""
+            val polishBadge = if (polishOutcome.applied) " • Polish" else ""
+            val neuronsWarning = out.requirementWarnings.firstOrNull {
+                it.contains("NEURONS", ignoreCase = true) || it.contains("00:00 UTC", ignoreCase = true)
+            }
 
             // Record into MediaJobDao so ImageStudioScreen feed shows it seamlessly
             withContext(Dispatchers.IO) {
                 mediaJobDao.markCompleted(
                     id = jobId,
-                    outputPath = primary.localPath,
-                    thumbnailPath = primary.localPath,
-                    modelUsed = "${out.modelId} ($${String.format(java.util.Locale.US, "%.2f", out.estimatedCostUsd)})$fusedSuffix",
+                    outputPath = finalLocalPath,
+                    thumbnailPath = finalLocalPath,
+                    modelUsed = "${out.modelId} ($${String.format(java.util.Locale.US, "%.2f", out.estimatedCostUsd)})$dimsSuffix$latencySuffix$polishBadge$fusedSuffix",
                     message = out.blueprint?.directorPlan ?: "Carbon Fusion Image Complete"
                 )
             }
@@ -571,7 +632,7 @@ class CarbonImageController(
                     prompt = prompt,
                     provider = out.provider,
                     modelId = out.modelId,
-                    localImagePath = primary.localPath,
+                    localImagePath = finalLocalPath,
                     svgFilePath = primary.svgPath,
                     mimeType = primary.mimeType,
                     estimatedCostUsd = out.estimatedCostUsd
@@ -582,6 +643,7 @@ class CarbonImageController(
                     isGenerating = false,
                     activeProjectId = proj.projectId,
                     latestWarnings = out.requirementWarnings,
+                    neuronsQuotaFallbackBanner = neuronsWarning,
                     candidatesByJobId = if (out.parallelCandidates.isNotEmpty()) {
                         it.candidatesByJobId + (jobId to out.parallelCandidates)
                     } else {
@@ -592,31 +654,39 @@ class CarbonImageController(
                     } else {
                         it.fusedSummaryByJobId
                     },
-                    statusBanner = "Generated via ${out.modelId}$fusedSuffix ($${String.format(java.util.Locale.US, "%.2f", out.estimatedCostUsd)})."
+                    statusBanner = "Generated via ${out.modelId}$dimsSuffix$latencySuffix$fusedSuffix ($${String.format(java.util.Locale.US, "%.2f", out.estimatedCostUsd)})."
                 )
             }
 
-            // Run automated Vision QA evaluation (with max 2 surgical refinements on Tier 0 Free if needed)
+            // Automated Vision QA evaluation (auto-retry disabled in NORMAL/AUTO; max 1 retry strictly in EXTREME_SUPER_POWERFUL)
             evaluateAndOptionallyRefine(
                 jobId = jobId,
                 projectId = proj.projectId,
                 versionId = versionId,
                 prompt = prompt,
                 aspectRatio = aspectRatio,
-                artifactFile = File(primary.localPath),
+                artifactFile = polishOutcome.file,
                 isSvg = primary.isSvg,
                 isTier0Free = out.tier == "tier_0_free",
                 attempt = 0
             )
         }.onFailure { err ->
+            val errMsg = err.localizedMessage ?: "Carbon Image generation failed."
+            val isNeuronsCap = errMsg.contains("CLOUDFLARE_NEURONS_EXHAUSTED", ignoreCase = true) ||
+                errMsg.contains("Neurons", ignoreCase = true) && errMsg.contains("00:00 UTC", ignoreCase = true)
             withContext(Dispatchers.IO) {
-                mediaJobDao.markFailed(jobId, "Failed", err.localizedMessage ?: "Generation failed.")
+                mediaJobDao.markFailed(jobId, "Failed", errMsg)
             }
             _uiState.update {
                 it.copy(
                     isGenerating = false,
                     statusBanner = null,
-                    errorBanner = err.localizedMessage ?: "Carbon Image generation failed."
+                    neuronsQuotaFallbackBanner = if (isNeuronsCap) {
+                        "Cloudflare daily 10,000 Neurons free quota reached (resets at 00:00 UTC). Switched to Pollinations/BYOK fallback."
+                    } else {
+                        it.neuronsQuotaFallbackBanner
+                    },
+                    errorBanner = errMsg
                 )
             }
         }
@@ -647,8 +717,9 @@ class CarbonImageController(
             _uiState.update { cur ->
                 cur.copy(latestQaByJobId = cur.latestQaByJobId + (jobId to qa))
             }
-            // Bounded max 2 auto-corrections ONLY on free Tier 0 to avoid unapproved spend
-            if (isTier0Free && attempt < 2 && qa.overallScore < 72 && !qa.surgicalCorrectionPrompt.isNullOrBlank()) {
+            val allowRetryForTier = st.carbonThinkingTier.toThinkingLevelOption() == ThinkingLevelOption.EXTREME_SUPER_POWERFUL
+            // Disabled in NORMAL/AUTO; strict max 1 auto-correction ONLY in EXTREME_SUPER_POWERFUL
+            if (allowRetryForTier && isTier0Free && attempt < 1 && qa.overallScore < 72 && !qa.surgicalCorrectionPrompt.isNullOrBlank()) {
                 val refinedRes = repository.generateImage(
                     prompt = "${prompt}. ${qa.surgicalCorrectionPrompt}",
                     thinkingMode = st.visualThinkingMode,
@@ -711,9 +782,45 @@ class CarbonImageController(
         val baseFile = File(basePath)
         if (!baseFile.exists()) return
         val st = _uiState.value
+        val configuredProviders = st.providersSnapshot?.providers
+            ?.filter { it.configured }
+            ?.map { it.provider }
+            ?.toSet()
+            .orEmpty()
         val provider = when (operation) {
-            "bg_remove", "upscale", "layer_decompose" -> "nano_banana_3"
-            "vectorize" -> "recraft"
+            "bg_remove" -> when {
+                "recraft" in configuredProviders -> "recraft"
+                "openai_gpt_image" in configuredProviders -> "openai_gpt_image"
+                else -> "cloudflare_flux"
+            }
+            "upscale" -> when {
+                "flux_bfl" in configuredProviders -> "flux_bfl"
+                "ideogram_4_6" in configuredProviders -> "ideogram_4_6"
+                else -> "cloudflare_flux"
+            }
+            "layer_decompose" -> {
+                if ("ideogram_4_6" in configuredProviders) {
+                    "ideogram_4_6"
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            errorBanner = "Layer decomposition requires Ideogram 4.6 (IDEOGRAM_API_KEY) configured on the Smart Gateway."
+                        )
+                    }
+                    return
+                }
+            }
+            "vectorize" -> {
+                if (st.providersSnapshot != null && "recraft" !in configuredProviders) {
+                    _uiState.update {
+                        it.copy(
+                            errorBanner = "SVG vectorization requires Recraft V4.1 (RECRAFT_API_TOKEN) configured on the Smart Gateway."
+                        )
+                    }
+                    return
+                }
+                "recraft"
+            }
             else -> st.routingMode.wireName.takeIf { it != "auto" && !it.startsWith("cf_") } ?: "cloudflare_flux"
         }
         if (provider != "cloudflare_flux") {
@@ -738,6 +845,7 @@ class CarbonImageController(
             executeEdit(
                 prompt = editPrompt,
                 operation = operation,
+                providerOverride = provider,
                 aspectRatio = job.aspectRatio,
                 baseImageFile = baseFile,
                 maskImageFile = maskFile,
@@ -750,6 +858,7 @@ class CarbonImageController(
     private suspend fun executeEdit(
         prompt: String,
         operation: String,
+        providerOverride: String? = null,
         aspectRatio: String,
         baseImageFile: File,
         maskImageFile: File?,
@@ -778,7 +887,7 @@ class CarbonImageController(
         val res = repository.editImage(
             prompt = prompt,
             operation = operation,
-            provider = null,
+            provider = providerOverride,
             routingMode = st.routingMode,
             baseImageFile = baseImageFile,
             maskImageFile = maskImageFile,

@@ -34,6 +34,10 @@ class VideoGenerationWorker(
         val dao = container.database.mediaJobDao()
         val job = dao.getJobById(jobId) ?: return Result.failure()
         if (job.status == "COMPLETED") return Result.success()
+        if (container.carbonVideoJobStore.isCancelled(jobId)) {
+            dao.markFailed(jobId, "Cancelled by user", "Cancelled by user.")
+            return Result.success()
+        }
 
         ImageGenerationWorker.ensureChannel(applicationContext)
         var highestProgress = maxOf(job.progressPercent, 4)
@@ -75,6 +79,7 @@ class VideoGenerationWorker(
                 .firstOrNull { it.name.equals(job.stylePreset, ignoreCase = true) || it.displayLabel.equals(job.stylePreset, ignoreCase = true) }
                 ?: com.example.multimodal.video.ChronosGenre.AUTO
             val voiceoverMuted = inputData.getBoolean(KEY_VOICEOVER_MUTED, false)
+            val preferFreeCinema = inputData.getBoolean(KEY_PREFER_FREE_CINEMA, false)
             val outcome = engine.generate(
                 rawPrompt = job.prompt,
                 aspectRatio = job.aspectRatio,
@@ -84,11 +89,19 @@ class VideoGenerationWorker(
                 genre = resolvedGenre,
                 voiceoverMuted = voiceoverMuted,
                 autoAdaptiveThinking = true,
+                jobId = jobId,
+                preferFreeCinemaEngine = preferFreeCinema,
                 onStage = { status, progress, msg -> updateStage(status, progress, "[$tierCode] $msg") }
             )
 
             if (outcome.isSuccess) {
                 val out = outcome.getOrThrow()
+                if (container.carbonVideoJobStore.isCancelled(jobId) || isStopped) {
+                    runCatching { out.file.delete() }
+                    container.carbonVideoJobStore.markCancelled(jobId)
+                    dao.markFailed(jobId, "Cancelled by user", "Cancelled by user.")
+                    return Result.success()
+                }
                 val integrity = com.example.multimodal.video.StoryboardMp4Renderer.validateMp4Integrity(out.file)
                 if (!integrity.isValid) {
                     runCatching { out.file.delete() }
@@ -142,7 +155,12 @@ class VideoGenerationWorker(
                         carbonJob.copy(
                             status = com.example.multimodal.video.CarbonJobStatus.COMPLETED,
                             localFilePath = out.file.absolutePath,
-                            updatedAt = java.time.Instant.now().toString()
+                            updatedAt = java.text.SimpleDateFormat(
+                                "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+                                java.util.Locale.US
+                            ).apply {
+                                timeZone = java.util.TimeZone.getTimeZone("UTC")
+                            }.format(java.util.Date())
                         )
                     )
                 }
@@ -157,6 +175,11 @@ class VideoGenerationWorker(
                 Result.success(Data.Builder().putString(KEY_JOB_ID, jobId).build())
             } else {
                 val ex = outcome.exceptionOrNull()
+                if (ex is CancellationException || container.carbonVideoJobStore.isCancelled(jobId) || isStopped) {
+                    container.carbonVideoJobStore.markCancelled(jobId)
+                    dao.markFailed(jobId, "Cancelled by user", "Cancelled by user.")
+                    return Result.success()
+                }
                 val err = ex?.localizedMessage ?: "CHRONOS APEX-V generation failed."
                 com.example.diagnostics.ForensicErrorStore.record(
                     screenTag = "VideoStudio",
@@ -178,6 +201,8 @@ class VideoGenerationWorker(
                 Result.failure(Data.Builder().putString(KEY_ERROR, err).build())
             }
         } catch (ce: CancellationException) {
+            container.carbonVideoJobStore.markCancelled(jobId)
+            dao.markFailed(jobId, "Cancelled by user", "Cancelled by user.")
             throw ce
         } catch (t: Throwable) {
             val err = t.localizedMessage ?: "Unexpected video worker failure (${t.javaClass.simpleName})."
@@ -259,6 +284,7 @@ class VideoGenerationWorker(
         const val KEY_THINKING_LEVEL = "thinking_level"
         const val KEY_CARBON_THINKING_TIER = "carbon_thinking_tier"
         const val KEY_VOICEOVER_MUTED = "voiceover_muted"
+        const val KEY_PREFER_FREE_CINEMA = "prefer_free_cinema"
         const val KEY_ERROR = "error"
         const val SINGLE_KEYFRAME_BANNER_MARKER = "Single-keyframe fallback"
         private const val TAG = "VideoGenWorker"
@@ -269,7 +295,8 @@ class VideoGenerationWorker(
             jobId: String,
             thinkingLevel: com.example.data.models.ThinkingLevelOption = com.example.data.models.ThinkingLevelOption.AUTO_3_GEAR,
             voiceoverMuted: Boolean = false,
-            carbonThinkingTier: com.example.fusion.CarbonThinkingTier? = null
+            carbonThinkingTier: com.example.fusion.CarbonThinkingTier? = null,
+            preferFreeCinemaEngine: Boolean = false
         ): UUID {
             val resolvedTier = carbonThinkingTier ?: com.example.fusion.CarbonThinkingTier.fromThinkingLevelOption(thinkingLevel)
             val req = OneTimeWorkRequestBuilder<VideoGenerationWorker>()
@@ -279,6 +306,7 @@ class VideoGenerationWorker(
                         .putString(KEY_THINKING_LEVEL, thinkingLevel.storageKey)
                         .putString(KEY_CARBON_THINKING_TIER, resolvedTier.wireId)
                         .putBoolean(KEY_VOICEOVER_MUTED, voiceoverMuted)
+                        .putBoolean(KEY_PREFER_FREE_CINEMA, preferFreeCinemaEngine)
                         .build()
                 )
                 .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)

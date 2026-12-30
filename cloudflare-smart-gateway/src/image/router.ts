@@ -55,7 +55,12 @@ export function hasConfiguredImageProviderSecret(
     case "openai_gpt_image":
       return Boolean(env.OPENAI_API_KEY?.trim());
     case "nano_banana_3":
-      return Boolean(env.GEMINI_NANO_BANANA_KEY?.trim() || env.GEMINI_API_KEYS?.trim());
+      return Boolean(
+        env.GEMINI_IMAGE_MODEL?.trim() &&
+          (env.GEMINI_NANO_BANANA_KEY?.trim() ||
+            env.GEMINI_API_KEYS?.trim() ||
+            env.GEMINI_API_KEY?.trim())
+      );
     case "ideogram_4_6":
       return Boolean(env.IDEOGRAM_API_KEY?.trim());
     case "flux_bfl":
@@ -85,7 +90,7 @@ export function resolveProviderFromRoutingMode(mode?: ImageRoutingMode): {
     case "gpt_image_2_6":
       return { provider: "openai_gpt_image", modelId: "gpt-image-2.6-sunburst" };
     case "nano_banana_3":
-      return { provider: "nano_banana_3", modelId: "gemini-nano-banana-3" };
+      return { provider: "nano_banana_3" };
     case "ideogram_4_6":
       return { provider: "ideogram_4_6", modelId: "ideogram-4-6" };
     case "flux_3_1":
@@ -150,22 +155,22 @@ export function buildImageProviderCatalog(env: GatewayEnv): ImageProviderCatalog
     },
     {
       provider: "nano_banana_3",
-      display_name: "Google Gemini Nano Banana 3",
-      default_model_id: "gemini-nano-banana-3",
-      models: ["gemini-nano-banana-3"],
+      display_name: "Google Gemini Image (Explicit Model)",
+      default_model_id: env.GEMINI_IMAGE_MODEL?.trim() || "unconfigured",
+      models: env.GEMINI_IMAGE_MODEL?.trim() ? [env.GEMINI_IMAGE_MODEL.trim()] : [],
       tier: "paid_api",
-      secret_env_name: "GEMINI_NANO_BANANA_KEY",
+      secret_env_name: "GEMINI_IMAGE_MODEL + GEMINI_NANO_BANANA_KEY",
       configured: hasConfiguredImageProviderSecret(env, "nano_banana_3"),
-      resolutions: ["1K", "2K", "4K", "8K"],
-      max_resolution: "8K",
+      resolutions: ["1K", "2K", "4K"],
+      max_resolution: "4K",
       max_reference_images: 14,
-      supports_transparent_png: true,
-      supports_svg_vector: true,
+      supports_transparent_png: false,
+      supports_svg_vector: false,
       supports_mask_edit: true,
-      supports_layer_decompose: true,
-      supports_upscale: true,
+      supports_layer_decompose: false,
+      supports_upscale: false,
       supports_multi_image: false,
-      notes: "Global endpoint only, store=false privacy default, 1K-8K, layer decomposition, segmentation, binary-mask editing, and layered SVG."
+      notes: "Requires explicit GEMINI_IMAGE_MODEL env var + Gemini API key; calls standard v1beta generateContent with IMAGE+TEXT modalities."
     },
     {
       provider: "ideogram_4_6",
@@ -383,7 +388,11 @@ export function scoreImageProviders(params: {
           ? "@cf/black-forest-labs/flux-2-klein-4b"
           : isTypography && entry.provider === "cloudflare_flux"
             ? "@cf/leonardo/lucid-origin"
-            : entry.default_model_id;
+            : entry.provider === "cloudflare_flux"
+              ? isPhotoreal && (params.resolution === "2K" || params.resolution === "4K" || params.resolution === "8K")
+                ? "@cf/black-forest-labs/flux-2-dev"
+                : "@cf/black-forest-labs/flux-2-klein-4b"
+              : entry.default_model_id;
 
     const cost = estimateImageCost({
       provider: entry.provider,

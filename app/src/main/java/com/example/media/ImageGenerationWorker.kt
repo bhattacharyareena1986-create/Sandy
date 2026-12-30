@@ -74,6 +74,12 @@ class ImageGenerationWorker(
             val outputFormat = inputData.getString(KEY_OUTPUT_FORMAT)?.takeIf { it.isNotBlank() } ?: "png"
             val transparentBg = inputData.getBoolean(KEY_TRANSPARENT_BG, false)
             val exactText = inputData.getString(KEY_EXACT_TEXT)?.takeIf { it.isNotBlank() }
+            val enableCompare2 = inputData.getBoolean(KEY_COMPARE_2_ENGINES, false)
+            val studioPolishOverride: Boolean? = when (inputData.getString(KEY_STUDIO_POLISH_OVERRIDE)) {
+                "on" -> true
+                "off" -> false
+                else -> null
+            }
             val result = engine.generate(
                 rawPrompt = job.prompt,
                 aspectRatioLabel = job.aspectRatio,
@@ -86,6 +92,8 @@ class ImageGenerationWorker(
                 transparentBg = transparentBg,
                 exactText = exactText,
                 autoAdaptiveThinking = true,
+                enableMultiEngineCompare = enableCompare2,
+                studioPolishEnabled = studioPolishOverride,
                 onStage = { pct, label, brief ->
                     val stageStatus = if (pct < 24) "DEEP_THINKING" else "GENERATING_FRAMES"
                     val taggedLabel = "[$tierTag] $label"
@@ -122,12 +130,18 @@ class ImageGenerationWorker(
                 } else {
                     ""
                 }
+                val completionSummary = buildString {
+                    if (!out.quotaFallbackNotice.isNullOrBlank()) {
+                        append(out.quotaFallbackNotice).append(" • ")
+                    }
+                    append(out.blueprint.thinkingSummary)
+                }
                 dao.markCompleted(
                     id = jobId,
                     outputPath = out.file.absolutePath,
                     thumbnailPath = out.file.absolutePath,
                     modelUsed = "${out.provenanceChip}$fusedBadgeSuffix",
-                    message = out.blueprint.thinkingSummary
+                    message = completionSummary
                 )
                 Result.success(Data.Builder().putString(KEY_JOB_ID, jobId).build())
             } else {
@@ -202,6 +216,8 @@ class ImageGenerationWorker(
         const val KEY_OUTPUT_FORMAT = "output_format"
         const val KEY_TRANSPARENT_BG = "transparent_bg"
         const val KEY_EXACT_TEXT = "exact_text"
+        const val KEY_COMPARE_2_ENGINES = "compare_2_engines"
+        const val KEY_STUDIO_POLISH_OVERRIDE = "studio_polish_override"
         const val KEY_ERROR = "error"
         private const val TAG = "ImageGenWorker"
         private const val CHANNEL_ID = "super_mixed_media_jobs"
@@ -226,9 +242,16 @@ class ImageGenerationWorker(
             resolutionTier: String = "1K",
             outputFormat: String = "png",
             transparentBg: Boolean = false,
-            exactText: String? = null
+            exactText: String? = null,
+            enableCompareTwoEngines: Boolean = false,
+            studioPolishEnabled: Boolean? = null
         ): UUID {
             val resolvedTier = carbonThinkingTier ?: com.example.fusion.CarbonThinkingTier.fromThinkingLevelOption(thinkingLevel)
+            val polishWire = when (studioPolishEnabled) {
+                true -> "on"
+                false -> "off"
+                null -> "auto"
+            }
             val dataBuilder = Data.Builder()
                 .putString(KEY_JOB_ID, jobId)
                 .putString(KEY_THINKING_LEVEL, thinkingLevel.storageKey)
@@ -237,6 +260,8 @@ class ImageGenerationWorker(
                 .putString(KEY_RESOLUTION_TIER, resolutionTier)
                 .putString(KEY_OUTPUT_FORMAT, outputFormat)
                 .putBoolean(KEY_TRANSPARENT_BG, transparentBg)
+                .putBoolean(KEY_COMPARE_2_ENGINES, enableCompareTwoEngines)
+                .putString(KEY_STUDIO_POLISH_OVERRIDE, polishWire)
             if (!exactText.isNullOrBlank()) {
                 dataBuilder.putString(KEY_EXACT_TEXT, exactText.trim())
             }

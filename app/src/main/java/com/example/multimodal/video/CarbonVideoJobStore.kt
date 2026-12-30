@@ -49,7 +49,7 @@ class CarbonVideoJobStore(context: Context) {
             val cancelled = existing.copy(
                 status = CarbonJobStatus.CANCELLED,
                 errorMessage = existing.errorMessage?.takeIf { it.isNotBlank() } ?: "Cancelled by user.",
-                updatedAt = java.time.Instant.now().toString()
+                updatedAt = nowIsoUtc()
             )
             upsertLocked(cancelled)
             return cancelled
@@ -139,4 +139,9 @@ class CarbonVideoJobStore(context: Context) {
             }
         }
     }
+
+    private fun nowIsoUtc(): String =
+        java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", java.util.Locale.US).apply {
+            timeZone = java.util.TimeZone.getTimeZone("UTC")
+        }.format(java.util.Date())
 }

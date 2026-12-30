@@ -91,6 +91,7 @@ import com.example.ui.components.AccountProfileCard
 import com.example.ui.components.ModelSelectorDropdownPill
 import com.example.ui.components.formatTriCoreEngineBadge
 import com.example.ui.state.ChatViewModel
+import com.sandyos.studio.core.StudioHandoffPayload
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
@@ -137,6 +138,8 @@ fun StudioNavigationShell(
     var historyExpanded by rememberSaveable { mutableStateOf(false) }
     var pendingImagePrompt by remember { mutableStateOf<String?>(null) }
     var pendingVideoHandoff by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var pendingImageHandoffPayload by remember { mutableStateOf<StudioHandoffPayload?>(null) }
+    var pendingVideoHandoffPayload by remember { mutableStateOf<StudioHandoffPayload?>(null) }
     var imageResetTrigger by rememberSaveable { mutableStateOf(0) }
     var videoResetTrigger by rememberSaveable { mutableStateOf(0) }
     var gameTestingResetTrigger by rememberSaveable { mutableStateOf(0) }
@@ -603,6 +606,8 @@ fun StudioNavigationShell(
                             mediaJobDao = mediaJobDao,
                             initialPrompt = pendingImagePrompt,
                             onConsumeInitialPrompt = { pendingImagePrompt = null },
+                            initialHandoffPayload = pendingImageHandoffPayload,
+                            onConsumeHandoffPayload = { pendingImageHandoffPayload = null },
                             resetTrigger = imageResetTrigger,
                             isSignedInWithGoogle = (authMode == AuthMode.GOOGLE_FIREBASE),
                             hasGatewayCredential = hasGatewayCredential,
@@ -614,6 +619,11 @@ fun StudioNavigationShell(
                             onAnimateInVideoStudio = { handoffPrompt, imagePath ->
                                 pendingVideoHandoff = handoffPrompt to imagePath
                                 activeMode = StudioMode.VIDEO
+                            },
+                            onAnimateInVideoStudioWithPayload = { payload ->
+                                pendingVideoHandoff = payload.prompt to (payload.imagePath ?: "")
+                                pendingVideoHandoffPayload = payload
+                                activeMode = StudioMode.VIDEO
                             }
                         )
                         StudioMode.VIDEO -> VideoStudioScreen(
@@ -623,13 +633,20 @@ fun StudioNavigationShell(
                             initialHandoffPrompt = pendingVideoHandoff?.first,
                             initialHandoffImagePath = pendingVideoHandoff?.second,
                             onConsumeHandoff = { pendingVideoHandoff = null },
+                            initialHandoffPayload = pendingVideoHandoffPayload,
+                            onConsumeHandoffPayload = { pendingVideoHandoffPayload = null },
                             resetTrigger = videoResetTrigger,
                             isSignedInWithGoogle = (authMode == AuthMode.GOOGLE_FIREBASE),
                             hasGatewayCredential = hasGatewayCredential,
                             isFirebaseReady = isFirebaseReady,
                             isAuthBusy = isAuthBusy,
                             onSignInWithGoogle = onSignInWithGoogle,
-                            onOpenSettings = onOpenSettings
+                            onOpenSettings = onOpenSettings,
+                            onCaptureSceneAsMasterStill = { payload ->
+                                pendingImagePrompt = payload.prompt
+                                pendingImageHandoffPayload = payload
+                                activeMode = StudioMode.IMAGES
+                            }
                         )
                         StudioMode.GAME_TESTING -> com.example.multimodal.testing.GameTestingScreen(
                             resetTrigger = gameTestingResetTrigger,

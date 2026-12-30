@@ -17,8 +17,9 @@ import androidx.media3.effect.GlShaderProgram
  * [ChronosVfxShaders] on the GPU frame pipeline during post-production export.
  */
 @OptIn(UnstableApi::class)
-class ChronosGlVfxEffect(
-    val genre: ChronosGenre
+class ChronosGlVfxEffect @JvmOverloads constructor(
+    val genre: ChronosGenre,
+    val vfxConfig: com.sandyos.studio.core.ChronosVfxConfig = com.sandyos.studio.core.ChronosVfxConfig.forMood(genre)
 ) : GlEffect {
 
     override fun isNoOp(inputWidth: Int, inputHeight: Int): Boolean = false

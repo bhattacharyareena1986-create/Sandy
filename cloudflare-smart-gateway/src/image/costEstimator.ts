@@ -50,6 +50,84 @@ export function normalizeResolutionForImageProvider(
   }
 }
 
+export const CLOUDFLARE_DAILY_FREE_NEURONS = 10_000;
+
+export interface CloudflareNeuronEstimate {
+  model_id: string;
+  estimated_neurons: number;
+  daily_free_limit: number;
+  estimated_daily_quota_pct: number;
+  notes: string;
+}
+
+export function estimateCloudflareImageNeurons(params: {
+  modelId?: string;
+  width?: number;
+  height?: number;
+  steps?: number;
+  imageCount?: number;
+  inputImageCount?: number;
+  hasInputReferenceImage?: boolean;
+}): CloudflareNeuronEstimate {
+  const modelId = (params.modelId?.trim() || "@cf/black-forest-labs/flux-2-klein-4b").toLowerCase();
+  const count = Math.max(1, Math.min(10, Math.round(params.imageCount ?? 1)));
+  const width = Math.max(256, Math.min(1280, Math.round(params.width ?? 1024)));
+  const height = Math.max(256, Math.min(1280, Math.round(params.height ?? 1024)));
+  const areaRatio = (width * height) / (1024 * 1024);
+  const megaPixels = Math.max(0.25, (width * height) / 1_000_000);
+  const tileUnits = Math.max(1, Math.ceil((width * height) / (512 * 512)));
+  const inputImages = Math.max(
+    0,
+    Math.min(
+      8,
+      Math.round(params.inputImageCount ?? (params.hasInputReferenceImage ? 1 : 0))
+    )
+  );
+
+  let perImageNeurons = 110;
+  let notes = "Workers AI FLUX.2 Klein 4B (~104.2N/MP + 21.48N/input-MP)";
+
+  if (modelId.includes("flux-1-schnell")) {
+    const steps = Math.max(1, Math.min(8, Math.round(params.steps ?? 4)));
+    perImageNeurons = Math.round((4.8 * tileUnits + 9.6 * steps) * 10) / 10;
+    notes = `Workers AI FLUX-1-schnell (${steps} steps, ${tileUnits}x512 tiles: ~${perImageNeurons} Neurons vs 10,000 free/day)`;
+  } else if (modelId.includes("flux-2-klein-9b")) {
+    perImageNeurons =
+      Math.round(
+        (185 * Math.max(1, megaPixels) + (inputImages > 0 ? 38 * megaPixels * inputImages : 0)) * 10
+      ) / 10;
+    notes = `Workers AI FLUX.2 Klein 9B (~${perImageNeurons} Neurons at ${width}x${height})`;
+  } else if (modelId.includes("flux-2-klein")) {
+    perImageNeurons =
+      Math.round(
+        (104.2 * Math.max(1, megaPixels) + (inputImages > 0 ? 21.48 * megaPixels * inputImages : 0)) * 10
+      ) / 10;
+    notes = `Workers AI FLUX.2 Klein 4B (~${perImageNeurons} Neurons at ${width}x${height}, refs=${inputImages})`;
+  } else if (modelId.includes("flux-2-dev")) {
+    const steps = Math.max(4, Math.min(28, Math.round(params.steps ?? 20)));
+    perImageNeurons = Math.round(320 * areaRatio * (steps / 20));
+    notes = `Workers AI FLUX.2 Dev (${steps} steps, ${width}x${height}: ~${perImageNeurons} Neurons)`;
+  } else if (modelId.includes("lucid-origin")) {
+    const steps = Math.max(8, Math.min(35, Math.round(params.steps ?? 24)));
+    perImageNeurons = Math.round(636 * tileUnits + 12 * steps);
+    notes = `Workers AI Lucid Origin (${steps} steps, ${tileUnits}x512 tiles: ~${perImageNeurons} Neurons)`;
+  } else if (modelId.includes("phoenix-1.0") || modelId.includes("phoenix")) {
+    const steps = Math.max(8, Math.min(35, Math.round(params.steps ?? 24)));
+    perImageNeurons = Math.round(530 * tileUnits + 10 * steps);
+    notes = `Workers AI Phoenix 1.0 (${steps} steps, ${tileUnits}x512 tiles: ~${perImageNeurons} Neurons)`;
+  }
+
+  const totalNeurons = Math.max(1, Math.round(perImageNeurons * count * 10) / 10);
+  const pct = Math.round((totalNeurons / CLOUDFLARE_DAILY_FREE_NEURONS) * 1000) / 10;
+  return {
+    model_id: params.modelId?.trim() || "@cf/black-forest-labs/flux-2-klein-4b",
+    estimated_neurons: totalNeurons,
+    daily_free_limit: CLOUDFLARE_DAILY_FREE_NEURONS,
+    estimated_daily_quota_pct: pct,
+    notes
+  };
+}
+
 export function estimateImageCost(params: {
   provider: ImageProviderId;
   modelId?: string;
@@ -58,6 +136,11 @@ export function estimateImageCost(params: {
   complexity?: "low" | "medium" | "high";
   outputFormat?: ImageOutputFormat;
   imageCount?: number;
+  width?: number;
+  height?: number;
+  steps?: number;
+  inputImageCount?: number;
+  hasInputReferenceImage?: boolean;
   operation?: "generate" | "inpaint" | "outpaint" | "bg_remove" | "upscale" | "layer_decompose" | "vectorize" | "edit";
 }): ImageCostBreakdown {
   const provider = params.provider;
@@ -66,6 +149,15 @@ export function estimateImageCost(params: {
   const count = Math.max(1, Math.min(10, Math.round(params.imageCount ?? 1)));
 
   if (provider === "cloudflare_flux") {
+    const neuronEst = estimateCloudflareImageNeurons({
+      modelId,
+      width: params.width,
+      height: params.height,
+      steps: params.steps,
+      imageCount: count,
+      inputImageCount: params.inputImageCount,
+      hasInputReferenceImage: params.hasInputReferenceImage
+    });
     return {
       provider,
       model_id: modelId,
@@ -74,7 +166,9 @@ export function estimateImageCost(params: {
       image_count: count,
       unit_cost_usd: 0,
       estimated_cost_usd: 0,
-      billing_notes: "Cloudflare Workers AI Tier 0 Free ($0.00 / included in daily Neurons quota)."
+      estimated_neurons: neuronEst.estimated_neurons,
+      daily_neuron_quota_pct: neuronEst.estimated_daily_quota_pct,
+      billing_notes: `${neuronEst.notes} ($0.00 / ${CLOUDFLARE_DAILY_FREE_NEURONS.toLocaleString()} daily free Neurons).`
     };
   }
 

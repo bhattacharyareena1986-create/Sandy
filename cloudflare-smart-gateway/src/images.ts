@@ -10,11 +10,17 @@
 
 import type { GatewayEnv } from "./providers.js";
 import { buildCorsHeaders, jsonResponse } from "./security.js";
+import { estimateCloudflareImageNeurons } from "./image/costEstimator.js";
+import {
+  CLOUDFLARE_NEURONS_EXHAUSTED_CODE,
+  isCloudflareNeuronExhaustionError
+} from "./image/adapters/cloudflareFlux.js";
 
 export interface ImageGenerationRequestBody {
   prompt?: string;
   model?: string;
   models?: string[];
+  compare_mode?: boolean;
   strict_model?: boolean;
   width?: number;
   height?: number;
@@ -74,26 +80,97 @@ function base64ToBytes(b64: string): Uint8Array | null {
   }
 }
 
-function toBase64AndBytes(data: unknown): { b64: string; bytes: Uint8Array } | null {
+function isReadableStreamLike(val: unknown): val is ReadableStream<unknown> {
+  return Boolean(
+    val &&
+      typeof val === "object" &&
+      (val instanceof ReadableStream ||
+        typeof (val as { getReader?: unknown }).getReader === "function")
+  );
+}
+
+async function readReadableStreamBytes(
+  stream: ReadableStream<unknown>,
+  maxBytes = 24 * 1024 * 1024
+): Promise<Uint8Array | null> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value == null) continue;
+      let chunk: Uint8Array;
+      if (value instanceof Uint8Array) {
+        chunk = value;
+      } else if (value instanceof ArrayBuffer) {
+        chunk = new Uint8Array(value);
+      } else if (ArrayBuffer.isView(value)) {
+        chunk = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+      } else {
+        continue;
+      }
+      if (chunk.byteLength === 0) continue;
+      total += chunk.byteLength;
+      if (total > maxBytes) {
+        throw new Error(`Image stream exceeded max buffer limit of ${maxBytes} bytes.`);
+      }
+      chunks.push(chunk);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore release errors when stream already closed
+    }
+  }
+  if (total === 0) return null;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.byteLength;
+  }
+  return out;
+}
+
+export async function toBase64AndBytes(
+  data: unknown,
+  depth = 0
+): Promise<{ b64: string; bytes: Uint8Array } | null> {
+  if (depth > 3 || data == null) return null;
   if (typeof data === "string" && data.trim().length > 0) {
     const b64 = data.trim().replace(/^data:[^;]+;base64,/, "");
     const bytes = base64ToBytes(b64);
     if (bytes && bytes.byteLength > 0) return { b64, bytes };
     return null;
   }
-  if (data && typeof data === "object") {
-    const obj = data as { image?: unknown; audio?: unknown };
-    if (typeof obj.image === "string" && obj.image.trim().length > 0) {
-      return toBase64AndBytes(obj.image);
-    }
-    if (typeof obj.audio === "string" && obj.audio.trim().length > 0) {
-      return toBase64AndBytes(obj.audio);
-    }
+  if (isReadableStreamLike(data)) {
+    const bytes = await readReadableStreamBytes(data);
+    if (!bytes || bytes.byteLength === 0) return null;
+    return { b64: bytesToBase64(bytes), bytes };
   }
-  if (data instanceof Uint8Array || data instanceof ArrayBuffer) {
-    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+  if (data instanceof Uint8Array || data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
+    const bytes =
+      data instanceof Uint8Array
+        ? data
+        : data instanceof ArrayBuffer
+          ? new Uint8Array(data)
+          : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
     if (bytes.byteLength === 0) return null;
     return { b64: bytesToBase64(bytes), bytes };
+  }
+  if (typeof data === "object") {
+    const obj = data as { image?: unknown; audio?: unknown };
+    if (obj.image !== undefined) {
+      const parsedImage = await toBase64AndBytes(obj.image, depth + 1);
+      if (parsedImage) return parsedImage;
+    }
+    if (obj.audio !== undefined) {
+      const parsedAudio = await toBase64AndBytes(obj.audio, depth + 1);
+      if (parsedAudio) return parsedAudio;
+    }
   }
   return null;
 }
@@ -312,7 +389,7 @@ export async function handleImageGeneration(
   const schnellSteps = Math.max(1, Math.min(rawSteps, 8));
   const flux2DevSteps = hasExplicitSteps
     ? Math.max(1, Math.min(rawSteps <= 6 ? rawSteps * 4 : rawSteps, 28))
-    : 26;
+    : 20;
   const guidance =
     typeof body.guidance === "number" && Number.isFinite(body.guidance)
       ? Math.max(1, Math.min(body.guidance, 15))
@@ -395,7 +472,7 @@ export async function handleImageGeneration(
     try {
       const inputs = buildInputsForModel(model, seed);
       const result = await aiBinding.run(model, inputs);
-      const parsed = toBase64AndBytes(result);
+      const parsed = await toBase64AndBytes(result);
       if (parsed) {
         const mimeType = detectImageMimeFromBytes(parsed.bytes);
         const actualDims = readImageDimensionsFromBytes(parsed.bytes);
@@ -446,6 +523,13 @@ export async function handleImageGeneration(
             requested_height: alignedHeight,
             resolution_matched: resolutionMatched,
             free_tier: true,
+            estimated_neurons: estimateCloudflareImageNeurons({
+              modelId: model,
+              width: reportedWidth,
+              height: reportedHeight,
+              steps: model.includes("flux-1-schnell") ? schnellSteps : model.includes("flux-2-dev") ? flux2DevSteps : undefined,
+              inputImageCount: refImages.length
+            }).estimated_neurons,
             data: [{ b64_json: parsed.b64, width: reportedWidth, height: reportedHeight }]
           },
           200,
@@ -454,6 +538,23 @@ export async function handleImageGeneration(
       }
       lastError = `Model ${model} returned an empty image payload.`;
     } catch (err) {
+      if (isCloudflareNeuronExhaustionError(err)) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        return jsonResponse(
+          {
+            error: {
+              code: CLOUDFLARE_NEURONS_EXHAUSTED_CODE,
+              type: "rate_limit_exceeded",
+              message: `Cloudflare Workers AI daily 10,000 Neurons quota exhausted (${errMsg.slice(0, 180)}). Resets at 00:00 UTC.`,
+              provider: "cloudflare_flux",
+              model_id: model,
+              reset_utc: "00:00 UTC",
+              retryable_fallback: "pollinations_or_byok"
+            }
+          },
+          429
+        );
+      }
       lastError = `Model ${model} failed: ${err instanceof Error ? err.message : String(err)}`;
     }
   }
@@ -497,7 +598,7 @@ export async function handleMultiModelImageGeneration(
   const schnellSteps = Math.max(1, Math.min(rawSteps, 8));
   const flux2DevSteps = hasExplicitSteps
     ? Math.max(1, Math.min(rawSteps <= 6 ? rawSteps * 4 : rawSteps, 28))
-    : 26;
+    : 20;
   const guidance =
     typeof body.guidance === "number" && Number.isFinite(body.guidance)
       ? Math.max(1, Math.min(body.guidance, 15))
@@ -514,15 +615,22 @@ export async function handleMultiModelImageGeneration(
   const negativePrompt = (body.negative_prompt ?? "").trim();
   const refImages = collectReferenceImages(body);
 
+  const compareMode = body.compare_mode === true;
   const requestedModels = Array.isArray(body.models) && body.models.length > 0
     ? body.models.map((m) => String(m).trim()).filter((m) => m.startsWith("@cf/"))
-    : [
-        "@cf/black-forest-labs/flux-2-dev",
-        "@cf/black-forest-labs/flux-2-klein-9b",
-        "@cf/leonardo/lucid-origin",
-        "@cf/black-forest-labs/flux-1-schnell"
-      ];
-  const uniqueModels = requestedModels.filter((m, idx, arr) => arr.indexOf(m) === idx).slice(0, 6);
+    : compareMode
+      ? [
+          "@cf/black-forest-labs/flux-2-klein-4b",
+          "@cf/black-forest-labs/flux-2-dev",
+          "@cf/leonardo/lucid-origin",
+          "@cf/black-forest-labs/flux-1-schnell"
+        ]
+      : [
+          "@cf/black-forest-labs/flux-2-klein-4b",
+          "@cf/black-forest-labs/flux-1-schnell"
+        ];
+  const maxMultiFanout = compareMode ? 6 : 2;
+  const uniqueModels = requestedModels.filter((m, idx, arr) => arr.indexOf(m) === idx).slice(0, maxMultiFanout);
   if (uniqueModels.length === 0) {
     return jsonResponse(
       { error: { message: "At least one valid @cf/ model id is required in models[].", type: "invalid_request_error" } },
@@ -530,88 +638,117 @@ export async function handleMultiModelImageGeneration(
     );
   }
 
-  const settled = await Promise.allSettled(
-    uniqueModels.map(async (model, idx) => {
-      const mStart = nowFn();
-      const modelSeed = ((baseSeed + idx * 977) & 0x7fffffff) || 1;
-      const modelPrompt = sanitizePromptForModel(prompt, model);
-      let inputs: Record<string, unknown>;
-      if (model.includes("flux-1-schnell")) {
-        inputs = { prompt: modelPrompt, steps: schnellSteps };
-      } else if (model.includes("flux-2-dev")) {
-        inputs = buildFlux2MultipartInput({
-          prompt: modelPrompt,
-          width: alignedWidth,
-          height: alignedHeight,
-          seed: modelSeed,
-          guidance,
-          includeSteps: true,
-          steps: flux2DevSteps,
-          refImagesB64: refImages
-        });
-      } else if (model.includes("flux-2-klein")) {
-        inputs = buildFlux2MultipartInput({
-          prompt: modelPrompt,
-          width: alignedWidth,
-          height: alignedHeight,
-          seed: modelSeed,
-          guidance,
-          includeSteps: false,
-          steps: 4,
-          refImagesB64: refImages
-        });
-      } else {
-        inputs = {
-          prompt: modelPrompt,
-          width: alignedWidth,
-          height: alignedHeight,
-          guidance,
-          num_steps: Math.max(8, Math.min(rawSteps * 3, 25)),
-          seed: modelSeed,
-          ...(negativePrompt ? { negative_prompt: negativePrompt } : {})
-        };
+  const MAX_MULTI_CONCURRENCY = 2;
+  const workerResults: Array<
+    | {
+        model: string;
+        ok: true;
+        seed: number;
+        mime_type: string;
+        width: number;
+        height: number;
+        latency_ms: number;
+        b64_json: string;
       }
+    | {
+        model: string;
+        ok: false;
+        latency_ms: number;
+        error: string;
+      }
+  > = new Array(uniqueModels.length);
 
-      const timeoutMs = 30_000;
-      const runPromise = aiBinding.run(model, inputs);
-      const timeoutPromise = new Promise<never>((_, reject) => {
-        setTimeout(() => reject(new Error(`Model ${model} timed out after ${timeoutMs}ms`)), timeoutMs);
-      });
-      const result = await Promise.race([runPromise, timeoutPromise]);
-      const parsed = toBase64AndBytes(result);
-      if (!parsed) {
-        return {
-          model,
-          ok: false as const,
-          latency_ms: Math.max(0, nowFn() - mStart),
-          error: `Model ${model} returned an empty image payload.`
-        };
+  let nextIdx = 0;
+  const workerCount = Math.min(MAX_MULTI_CONCURRENCY, uniqueModels.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const idx = nextIdx++;
+        if (idx >= uniqueModels.length) break;
+        const model = uniqueModels[idx];
+        const mStart = nowFn();
+        try {
+          const modelSeed = ((baseSeed + idx * 977) & 0x7fffffff) || 1;
+          const modelPrompt = sanitizePromptForModel(prompt, model);
+          let inputs: Record<string, unknown>;
+          if (model.includes("flux-1-schnell")) {
+            inputs = { prompt: modelPrompt, steps: schnellSteps };
+          } else if (model.includes("flux-2-dev")) {
+            inputs = buildFlux2MultipartInput({
+              prompt: modelPrompt,
+              width: alignedWidth,
+              height: alignedHeight,
+              seed: modelSeed,
+              guidance,
+              includeSteps: true,
+              steps: flux2DevSteps,
+              refImagesB64: refImages
+            });
+          } else if (model.includes("flux-2-klein")) {
+            inputs = buildFlux2MultipartInput({
+              prompt: modelPrompt,
+              width: alignedWidth,
+              height: alignedHeight,
+              seed: modelSeed,
+              guidance,
+              includeSteps: false,
+              steps: 4,
+              refImagesB64: refImages
+            });
+          } else {
+            inputs = {
+              prompt: modelPrompt,
+              width: alignedWidth,
+              height: alignedHeight,
+              guidance,
+              num_steps: Math.max(8, Math.min(rawSteps * 3, 25)),
+              seed: modelSeed,
+              ...(negativePrompt ? { negative_prompt: negativePrompt } : {})
+            };
+          }
+
+          const timeoutMs = 30_000;
+          const runPromise = aiBinding.run(model, inputs);
+          const timeoutPromise = new Promise<never>((_, reject) => {
+            setTimeout(() => reject(new Error(`Model ${model} timed out after ${timeoutMs}ms`)), timeoutMs);
+          });
+          const result = await Promise.race([runPromise, timeoutPromise]);
+          const parsed = await toBase64AndBytes(result);
+          if (!parsed) {
+            workerResults[idx] = {
+              model,
+              ok: false as const,
+              latency_ms: Math.max(0, nowFn() - mStart),
+              error: `Model ${model} returned an empty image payload.`
+            };
+            continue;
+          }
+          const mimeType = detectImageMimeFromBytes(parsed.bytes);
+          const dims = readImageDimensionsFromBytes(parsed.bytes);
+          workerResults[idx] = {
+            model,
+            ok: true as const,
+            seed: modelSeed,
+            mime_type: mimeType,
+            width: dims?.width ?? alignedWidth,
+            height: dims?.height ?? alignedHeight,
+            latency_ms: Math.max(0, nowFn() - mStart),
+            b64_json: parsed.b64
+          };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          workerResults[idx] = {
+            model,
+            ok: false as const,
+            latency_ms: Math.max(0, nowFn() - mStart),
+            error: msg.slice(0, 260)
+          };
+        }
       }
-      const mimeType = detectImageMimeFromBytes(parsed.bytes);
-      return {
-        model,
-        ok: true as const,
-        seed: modelSeed,
-        mime_type: mimeType,
-        width: alignedWidth,
-        height: alignedHeight,
-        latency_ms: Math.max(0, nowFn() - mStart),
-        b64_json: parsed.b64
-      };
     })
   );
 
-  const results = settled.map((item, idx) => {
-    if (item.status === "fulfilled") return item.value;
-    const msg = item.reason instanceof Error ? item.reason.message : String(item.reason);
-    return {
-      model: uniqueModels[idx],
-      ok: false as const,
-      latency_ms: Math.max(0, nowFn() - startMs),
-      error: msg.slice(0, 260)
-    };
-  });
-
+  const results = workerResults;
   const okResults = results.filter((r): r is Extract<typeof r, { ok: true }> => r.ok);
   const rankModel = (modelId: string): number => {
     if (modelId.includes("flux-2-dev")) return 0;
@@ -624,16 +761,42 @@ export async function handleMultiModelImageGeneration(
   };
   const sortedOk = [...okResults].sort((a, b) => rankModel(a.model) - rankModel(b.model));
   const primaryWinner = sortedOk[0] ?? null;
-  const variants = sortedOk.map((r) => ({
+  const resultIndexByModel = new Map<string, number>();
+  results.forEach((r, idx) => resultIndexByModel.set(r.model, idx));
+  const variants = sortedOk.map((r, variantIdx) => ({
+    id: `${r.model}:${variantIdx}`,
+    model: r.model,
     model_id: r.model,
     latency_ms: r.latency_ms,
     width: r.width,
     height: r.height,
     mime_type: r.mime_type,
-    b64_json: r.b64_json
+    mimeType: r.mime_type,
+    artifact_index: resultIndexByModel.get(r.model) ?? variantIdx,
+    artifactIndex: resultIndexByModel.get(r.model) ?? variantIdx
   }));
 
   const succeededCount = okResults.length;
+  const neuronExhaustedFailure =
+    succeededCount === 0 &&
+    results.length > 0 &&
+    results.every((r) => !r.ok && isCloudflareNeuronExhaustionError(r.error));
+  if (neuronExhaustedFailure) {
+    return jsonResponse(
+      {
+        error: {
+          code: CLOUDFLARE_NEURONS_EXHAUSTED_CODE,
+          type: "rate_limit_exceeded",
+          message: `Cloudflare Workers AI daily 10,000 Neurons quota exhausted. Resets at 00:00 UTC.`,
+          provider: "cloudflare_flux",
+          model_id: results[0]?.model ?? "@cf/black-forest-labs/flux-2-klein-4b",
+          reset_utc: "00:00 UTC",
+          retryable_fallback: "pollinations_or_byok"
+        }
+      },
+      429
+    );
+  }
   const status = succeededCount > 0 ? 200 : 502;
   return jsonResponse(
     {
@@ -691,7 +854,7 @@ export async function handleSpeechSynthesis(
       prompt: text.slice(0, 600),
       lang: allowedLang
     });
-    const parsed = toBase64AndBytes(result);
+    const parsed = await toBase64AndBytes(result);
     if (!parsed) {
       return jsonResponse({ error: { message: "TTS returned empty audio payload." } }, 502);
     }

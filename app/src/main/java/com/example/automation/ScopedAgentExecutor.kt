@@ -7,6 +7,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Path
 import android.graphics.Rect
+import android.os.Build
 import android.os.Bundle
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -484,7 +485,8 @@ class ScopedAgentExecutor(
             if (node == null || depth > 14) return null
             val isEditable = node.isEditable || node.className?.toString()?.contains("EditText", ignoreCase = true) == true
             if (isEditable) {
-                val combined = "${node.hintText?.toString().orEmpty()} ${node.contentDescription?.toString().orEmpty()} ${node.text?.toString().orEmpty()}".lowercase()
+                val hintStr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) node.hintText?.toString().orEmpty() else ""
+                val combined = "$hintStr ${node.contentDescription?.toString().orEmpty()} ${node.text?.toString().orEmpty()}".lowercase()
                 if (lowerHint.isEmpty() || lowerHint in combined) {
                     return AccessibilityNodeInfo.obtain(node)
                 }

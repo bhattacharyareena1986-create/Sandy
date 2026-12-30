@@ -432,16 +432,25 @@ class CarbonImageRepository(
 
             val root = JSONObject(raw)
             val arr = root.optJSONArray("results") ?: JSONArray()
+            val rootArtifacts = root.optJSONArray("artifacts") ?: JSONArray()
             val candidates = mutableListOf<Pair<CarbonImageSavedArtifact, SuperMixRenderCandidate>>()
             val ts = System.currentTimeMillis()
             for (i in 0 until arr.length()) {
                 val item = arr.optJSONObject(i) ?: continue
                 val isOk = item.optBoolean("ok", false) || item.optString("status").equals("ok", ignoreCase = true)
-                val b64 = item.optString("b64_json").trim()
+                var b64 = item.optString("b64_json").trim()
+                if (b64.isBlank()) {
+                    val artIdx = item.optInt("artifact_index", -1)
+                    if (artIdx in 0 until rootArtifacts.length()) {
+                        b64 = rootArtifacts.optJSONObject(artIdx)?.optString("b64_json")?.trim().orEmpty()
+                    }
+                }
                 if (!isOk || b64.isBlank()) continue
                 val bytes = runCatching { Base64.decode(b64.substringAfter("base64,", b64), Base64.DEFAULT) }.getOrNull() ?: continue
                 if (bytes.isEmpty()) continue
-                val modelId = item.optString("model").ifBlank { parallelModels.getOrElse(i) { ImageProviderRouter.CF_FLUX_SCHNELL } }
+                val modelId = item.optString("model")
+                    .ifBlank { item.optString("model_id") }
+                    .ifBlank { parallelModels.getOrElse(i) { ImageProviderRouter.CF_FLUX_SCHNELL } }
                 val latency = item.optLong("latency_ms", 1L).coerceAtLeast(1L)
                 val ext = ImageProviderRouter.detectImageExtension(bytes)
                 val outFile = File(projectStore.assetsDir(), "carbon_sm_${ts}_${i}_${UUID.randomUUID().toString().take(6)}.$ext")
@@ -616,21 +625,23 @@ class CarbonImageRepository(
     }
 
     fun encodeScaledBase64(file: File, maxDim: Int = 1024): String? = runCatching {
-        val bounds = BoundedBitmapDecoder.readBounds(file)
-        if (bounds.outWidth <= 0) return encodeFileToBase64(file)
-        val bmp = BoundedBitmapDecoder.decodeBoundedFile(file, maxEdgePx = maxDim)
-            ?: return encodeFileToBase64(file)
-        val encodedBytes = BoundedBitmapDecoder.withRecycledBitmap(bmp) { safeBmp ->
-            val baos = ByteArrayOutputStream()
-            safeBmp.compress(Bitmap.CompressFormat.PNG, 95, baos)
-            baos.toByteArray()
-        }
-        Base64.encodeToString(encodedBytes, Base64.NO_WRAP)
+        if (!file.exists()) return null
+        BoundedBitmapDecoder.encodeBoundedReferenceJpegBase64(
+            file = file,
+            maxEdgePx = maxDim,
+            quality = BoundedBitmapDecoder.DEFAULT_REF_JPEG_QUALITY,
+            maxBytes = 4 * 1024 * 1024
+        )
     }.getOrNull()
 
     private fun encodeFileToBase64(file: File): String? = runCatching {
         if (!file.exists()) return null
-        Base64.encodeToString(file.readBytes(), Base64.NO_WRAP)
+        BoundedBitmapDecoder.encodeBoundedReferenceJpegBase64(
+            file = file,
+            maxEdgePx = BoundedBitmapDecoder.DEFAULT_REF_MAX_EDGE_PX,
+            quality = BoundedBitmapDecoder.DEFAULT_REF_JPEG_QUALITY,
+            maxBytes = 4 * 1024 * 1024
+        )
     }.getOrNull()
 
     private fun parseAndSaveArtifacts(root: JSONObject): CarbonImageGenerateResult {
@@ -686,6 +697,40 @@ class CarbonImageRepository(
                 )
             }
         }
+        val variantsArr = root.optJSONArray("variants")
+        val parsedCandidates = if (variantsArr != null && variantsArr.length() > 0) {
+            buildList {
+                for (i in 0 until variantsArr.length()) {
+                    val v = variantsArr.optJSONObject(i) ?: continue
+                    val vModel = v.optString("model_id").ifBlank { v.optString("model") }.ifBlank { modelId }
+                    val artIdx = if (v.has("artifact_index")) v.optInt("artifact_index", -1) else v.optInt("artifactIndex", -1)
+                    val matchedArtifact = if (artIdx in saved.indices) saved[artIdx] else saved.firstOrNull()
+                    if (artIdx < 0 && saved.isEmpty()) continue
+                    val localPath = if (artIdx in saved.indices) saved[artIdx].localPath else ""
+                    if (localPath.isBlank() && variantsArr.length() <= 1) continue
+                    add(
+                        SuperMixRenderCandidate(
+                            modelId = vModel,
+                            backendLabel = ImageProviderRouter.friendlyBackendName(vModel),
+                            localFilePath = localPath,
+                            tierLabel = if (tier == "tier_0_free") "$0.00 Free Cloud" else tier,
+                            latencyMs = v.optLong("latency_ms", 1L).coerceAtLeast(1L),
+                            qualityScore = if (artIdx == 0) 90 else 80,
+                            width = v.optInt("width", 0),
+                            height = v.optInt("height", 0),
+                            isWinner = artIdx == 0
+                        )
+                    )
+                }
+            }.filter { it.localFilePath.isNotBlank() }
+        } else {
+            emptyList()
+        }
+        val summary = if (parsedCandidates.size > 1) {
+            "${parsedCandidates.size} engines compared"
+        } else {
+            ""
+        }
         return CarbonImageGenerateResult(
             provider = provider,
             modelId = modelId,
@@ -693,7 +738,9 @@ class CarbonImageRepository(
             estimatedCostUsd = costUsd,
             requirementWarnings = warnings,
             blueprint = bp,
-            savedArtifacts = saved
+            savedArtifacts = saved,
+            parallelCandidates = parsedCandidates,
+            fusedEngineSummary = summary
         )
     }
 

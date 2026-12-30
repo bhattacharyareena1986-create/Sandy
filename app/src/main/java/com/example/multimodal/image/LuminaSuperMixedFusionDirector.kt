@@ -11,7 +11,7 @@ enum class LuminaAestheticGenre(
     AUTO(
         displayLabel = "Auto",
         styleLockTokens = "",
-        preferredCloudflareModel = ImageProviderRouter.CF_FLUX_2_DEV
+        preferredCloudflareModel = ImageProviderRouter.CF_FLUX_KLEIN
     ),
     PHOTOREALISTIC_CINEMA(
         displayLabel = "Cinematic Photo",
@@ -250,61 +250,61 @@ class LuminaSuperMixedFusionDirector(
             thinkingLevel: ThinkingLevelOption,
             hasReferenceImage: Boolean
         ): List<String> {
-            // Reference-image editing always prioritizes Klein 9B/4B multi-reference pipelines first
+            // Reference-image editing prioritizes Klein 4B first for fast low-neuron multi-ref editing, then Klein 9B & Dev
             if (hasReferenceImage) {
                 return listOf(
-                    ImageProviderRouter.CF_FLUX_KLEIN_9B,
                     ImageProviderRouter.CF_FLUX_KLEIN,
+                    ImageProviderRouter.CF_FLUX_KLEIN_9B,
                     ImageProviderRouter.CF_FLUX_2_DEV,
                     ImageProviderRouter.CF_PHOENIX,
                     ImageProviderRouter.CF_FLUX_SCHNELL
                 )
             }
 
-            // High / Extreme Thinking unleashes the maximum-detail FLUX.2-dev flagship first
+            val isStylizedGenre = genre == LuminaAestheticGenre.ANIME_SAKUGA ||
+                genre == LuminaAestheticGenre.FANTASY_CONCEPT ||
+                genre == LuminaAestheticGenre.VFX_CYBERPUNK
+
+            // High / Extreme Thinking unlocks FLUX.2-dev (or Lucid Origin for stylized/anime)
             if (thinkingLevel == ThinkingLevelOption.HIGH || thinkingLevel == ThinkingLevelOption.EXTREME_SUPER_POWERFUL) {
-                return when (genre) {
-                    LuminaAestheticGenre.ANIME_SAKUGA,
-                    LuminaAestheticGenre.FANTASY_CONCEPT,
-                    LuminaAestheticGenre.VFX_CYBERPUNK -> listOf(
+                return if (isStylizedGenre) {
+                    listOf(
                         ImageProviderRouter.CF_LUCID_ORIGIN,
                         ImageProviderRouter.CF_FLUX_2_DEV,
                         ImageProviderRouter.CF_FLUX_KLEIN_9B,
-                        ImageProviderRouter.CF_PHOENIX,
                         ImageProviderRouter.CF_FLUX_KLEIN,
+                        ImageProviderRouter.CF_PHOENIX,
                         ImageProviderRouter.CF_FLUX_SCHNELL
                     )
-                    else -> listOf(
+                } else {
+                    listOf(
                         ImageProviderRouter.CF_FLUX_2_DEV,
                         ImageProviderRouter.CF_FLUX_KLEIN_9B,
                         ImageProviderRouter.CF_LUCID_ORIGIN,
-                        ImageProviderRouter.CF_PHOENIX,
                         ImageProviderRouter.CF_FLUX_KLEIN,
+                        ImageProviderRouter.CF_PHOENIX,
                         ImageProviderRouter.CF_FLUX_SCHNELL
                     )
                 }
             }
 
-            // Normal Thinking prioritizes ultra-fast turbo Klein 4B & Schnell
-            if (thinkingLevel == ThinkingLevelOption.NORMAL) {
+            // Normal / Thinking / Auto prioritizes stylized Lucid Origin or ultra-efficient FLUX.2-Klein-4B first
+            if (isStylizedGenre) {
                 return listOf(
+                    ImageProviderRouter.CF_LUCID_ORIGIN,
                     ImageProviderRouter.CF_FLUX_KLEIN,
                     ImageProviderRouter.CF_FLUX_SCHNELL,
-                    ImageProviderRouter.CF_LUCID_ORIGIN,
                     ImageProviderRouter.CF_FLUX_KLEIN_9B,
                     ImageProviderRouter.CF_PHOENIX
                 )
             }
 
-            // Auto / Thinking prioritizes FLUX.2-dev flagship and genre strength
             return listOf(
-                genre.preferredCloudflareModel,
-                ImageProviderRouter.CF_FLUX_2_DEV,
-                ImageProviderRouter.CF_FLUX_KLEIN_9B,
-                ImageProviderRouter.CF_LUCID_ORIGIN,
                 ImageProviderRouter.CF_FLUX_KLEIN,
-                ImageProviderRouter.CF_PHOENIX,
-                ImageProviderRouter.CF_FLUX_SCHNELL
+                ImageProviderRouter.CF_FLUX_2_DEV,
+                ImageProviderRouter.CF_LUCID_ORIGIN,
+                ImageProviderRouter.CF_FLUX_SCHNELL,
+                ImageProviderRouter.CF_PHOENIX
             ).distinct()
         }
     }

@@ -179,19 +179,25 @@ test("Zero-Spend Guard blocks paid image APIs with HTTP 402 unless confirmPaidRe
   assert.equal(sentBody.n, 2);
 });
 
-test("Nano Banana 3 enforces locations/global, store=false, transparent background, binary mask edit, and layered SVG", async () => {
+test("Gemini Image adapter requires explicit GEMINI_IMAGE_MODEL, uses :generateContent with IMAGE+TEXT modalities, and falls back on 404", async () => {
   clearImageCircuitBreakerForTest();
-  const env = baseEnv({ GEMINI_NANO_BANANA_KEY: "nb3-secret-key" });
+  // GEMINI_API_KEYS alone without GEMINI_IMAGE_MODEL must NOT enable nano_banana_3
+  const unconfiguredRes = await handleGatewayRequest(authedReq("/v1/image/providers"), baseEnv({ GEMINI_API_KEYS: "AIzaChatOnlyKey" }));
+  const unconfiguredJson = await unconfiguredRes.json();
+  const nbEntry = unconfiguredJson.providers.find((p) => p.provider === "nano_banana_3");
+  assert.equal(nbEntry.configured, false);
+
+  const env = baseEnv({
+    GEMINI_IMAGE_MODEL: "gemini-2.5-flash-image",
+    GEMINI_NANO_BANANA_KEY: "nb3-secret-key"
+  });
   let capturedUrl = "";
   let capturedBody = null;
 
   const res = await handleGatewayRequest(
     authedReq("/v1/image/generate", "POST", {
-      prompt: "Vector emblem of a golden falcon",
+      prompt: "Golden falcon crest",
       routing_mode: "nano_banana_3",
-      resolution: "4K",
-      output_format: "svg",
-      background: "transparent",
       confirmPaidRender: true,
       maxApprovedCostUsd: 1.0
     }),
@@ -206,7 +212,6 @@ test("Nano Banana 3 enforces locations/global, store=false, transparent backgrou
               {
                 content: {
                   parts: [
-                    { text: '<svg viewBox="0 0 100 100"><g id="falcon"><path d="M10 10 L90 90 Z"/></g><text>FALCON</text></svg>' },
                     { inlineData: { mimeType: "image/png", data: SAMPLE_PNG_B64 } }
                   ]
                 }
@@ -220,13 +225,13 @@ test("Nano Banana 3 enforces locations/global, store=false, transparent backgrou
   );
 
   assert.equal(res.status, 200);
-  assert.ok(capturedUrl.includes("locations/global"));
-  assert.equal(capturedBody.store, false);
-  assert.equal(capturedBody.generationConfig.imageSize, "4K");
-  assert.equal(capturedBody.generationConfig.response_format.background, "transparent");
-  assert.equal(capturedBody.generationConfig.response_format.svg_layering, true);
+  assert.ok(capturedUrl.includes("/v1beta/models/gemini-2.5-flash-image:generateContent"));
+  assert.equal(capturedUrl.includes("locations/global"), false);
+  assert.equal(capturedBody.store, undefined);
+  assert.equal(capturedBody.response_format, undefined);
+  assert.deepEqual(capturedBody.generationConfig.responseModalities, ["IMAGE", "TEXT"]);
 
-  // Edit endpoint with base_image + mask
+  // Edit endpoint also uses :generateContent schema without invalid fields
   const editRes = await handleGatewayRequest(
     authedReq("/v1/image/edit", "POST", {
       prompt: "Replace jacket with crimson velvet",
@@ -239,10 +244,11 @@ test("Nano Banana 3 enforces locations/global, store=false, transparent backgrou
     }),
     env,
     {
-      fetchFn: async (_url, init) => {
+      fetchFn: async (url, init) => {
+        assert.ok(String(url).includes(":generateContent"));
         const parsed = JSON.parse(String(init.body));
-        assert.ok(parsed.base_image?.data);
-        assert.ok(parsed.mask?.data);
+        assert.ok(Array.isArray(parsed.contents?.[0]?.parts));
+        assert.equal(parsed.store, undefined);
         return new Response(
           JSON.stringify({ candidates: [{ content: { parts: [{ inlineData: { mimeType: "image/png", data: SAMPLE_PNG_B64 } }] } }] }),
           { status: 200 }
@@ -251,6 +257,24 @@ test("Nano Banana 3 enforces locations/global, store=false, transparent backgrou
     }
   );
   assert.equal(editRes.status, 200);
+
+  // HTTP 404 falls back cleanly to Tier 0 cloudflare_flux
+  const fallbackRes = await handleGatewayRequest(
+    authedReq("/v1/image/generate", "POST", {
+      prompt: "Golden falcon crest fallback test",
+      routing_mode: "nano_banana_3",
+      confirmPaidRender: true,
+      maxApprovedCostUsd: 1.0
+    }),
+    env,
+    {
+      fetchFn: async () => new Response(JSON.stringify({ error: { message: "Model not found" } }), { status: 404 })
+    }
+  );
+  assert.equal(fallbackRes.status, 200);
+  const fallbackJson = await fallbackRes.json();
+  assert.equal(fallbackJson.provider, "cloudflare_flux");
+  assert.equal(fallbackJson.fallback_used, true);
 });
 
 test("Ideogram 4.6 sets Api-Key header + magic_prompt=false and Recraft validates real SVG vectors while rejecting wrapped raster", async () => {
@@ -350,40 +374,67 @@ test("POST /v1/image/evaluate verifies valid PNG binary & flags non-Latin Canvas
   assert.equal(report.recommend_android_canvas_overlay, true);
 });
 
-test("Partner model error or empty bytes falls back to flux-1-schnell with fallback_model_used metadata", async () => {
+test("Non-quota partner model error falls back to flux-1-schnell, while 3036/429 Neurons exhaustion returns HTTP 429 without blind retry", async () => {
   clearImageCircuitBreakerForTest();
   const calledModels = [];
-  const env = baseEnv({
+  const transientEnv = baseEnv({
     AI: {
       async run(model) {
         calledModels.push(model);
         if (model === "@cf/black-forest-labs/flux-2-dev") {
-          throw new Error("429 Neurons daily allocation exceeded");
+          throw new Error("502 temporary capacity blip");
         }
         return { image: SAMPLE_PNG_B64 };
       }
     }
   });
 
-  const res = await handleGatewayRequest(
+  const okRes = await handleGatewayRequest(
     authedReq("/v1/image/generate", "POST", {
       prompt: "Editorial portrait of an astronaut",
       routing_mode: "cf_flux2_dev",
       aspect_ratio: "1:1"
     }),
-    env
+    transientEnv
   );
-  assert.equal(res.status, 200);
-  const data = await res.json();
+  assert.equal(okRes.status, 200);
+  const okData = await okRes.json();
   assert.deepEqual(calledModels, [
     "@cf/black-forest-labs/flux-2-dev",
     "@cf/black-forest-labs/flux-1-schnell"
   ]);
-  assert.equal(data.model_id, "@cf/black-forest-labs/flux-1-schnell");
-  assert.equal(data.request_metadata.fallback_model_used, "@cf/black-forest-labs/flux-1-schnell");
+  assert.equal(okData.model_id, "@cf/black-forest-labs/flux-1-schnell");
+  assert.equal(okData.request_metadata.fallback_model_used, "@cf/black-forest-labs/flux-1-schnell");
+  assert.ok(okData.request_metadata.estimated_neurons >= 43);
+
+  // Neuron exhaustion (3036 or 429 quota/neuron) MUST NOT blindly retry flux-1-schnell
+  const neuronCalls = [];
+  const exhaustedEnv = baseEnv({
+    AI: {
+      async run(model) {
+        neuronCalls.push(model);
+        throw new Error("AiError: 3036 Cloudflare daily 10000 Neurons allocation exceeded (429)");
+      }
+    }
+  });
+
+  const exhaustedRes = await handleGatewayRequest(
+    authedReq("/v1/image/generate", "POST", {
+      prompt: "Editorial portrait of an astronaut",
+      routing_mode: "cf_flux2_dev",
+      aspect_ratio: "1:1"
+    }),
+    exhaustedEnv
+  );
+  assert.equal(exhaustedRes.status, 429);
+  assert.deepEqual(neuronCalls, ["@cf/black-forest-labs/flux-2-dev"]);
+  const exhaustedJson = await exhaustedRes.json();
+  assert.equal(exhaustedJson.error.code, "CLOUDFLARE_NEURONS_EXHAUSTED");
+  assert.equal(exhaustedJson.error.reset_utc, "00:00 UTC");
+  assert.equal(exhaustedJson.error.retryable_fallback, "pollinations_or_byok");
 });
 
-test("POST /v1/image/generate auto/super_mix_parallel runs Dual-Lane parallel Super-Mix and returns primary + variants[]", async () => {
+test("POST /v1/image/generate auto runs 1 primary model (flux-2-klein-4b general, flux-2-dev HIGH_VISUAL), while super_mix_parallel runs multi-lane", async () => {
   clearImageCircuitBreakerForTest();
   const calledModels = [];
   const env = baseEnv({
@@ -395,7 +446,7 @@ test("POST /v1/image/generate auto/super_mix_parallel runs Dual-Lane parallel Su
     }
   });
 
-  const photoRes = await handleGatewayRequest(
+  const generalRes = await handleGatewayRequest(
     authedReq("/v1/image/generate", "POST", {
       prompt: "Golden hour mountain lake reflection 35mm photo",
       routing_mode: "auto",
@@ -403,13 +454,30 @@ test("POST /v1/image/generate auto/super_mix_parallel runs Dual-Lane parallel Su
     }),
     env
   );
-  assert.equal(photoRes.status, 200);
-  const photoJson = await photoRes.json();
-  assert.equal(photoJson.mode, "SUPER_MIX_DUAL_LANE");
-  assert.ok(calledModels.includes("@cf/black-forest-labs/flux-2-klein-4b"));
-  assert.ok(calledModels.includes("@cf/black-forest-labs/flux-2-dev"));
-  assert.equal(photoJson.model_id, "@cf/black-forest-labs/flux-2-dev");
-  assert.equal(photoJson.variants.length, 2);
+  assert.equal(generalRes.status, 200);
+  const generalJson = await generalRes.json();
+  assert.equal(generalJson.mode, "SINGLE_MODEL_AUTO");
+  assert.deepEqual(calledModels, ["@cf/black-forest-labs/flux-2-klein-4b"]);
+  assert.equal(generalJson.model_id, "@cf/black-forest-labs/flux-2-klein-4b");
+  assert.ok(generalJson.artifacts[0].b64_json);
+  assert.equal(generalJson.variants.length, 1);
+  assert.equal(generalJson.variants[0].b64_json, undefined, "variants[] must NOT duplicate b64_json");
+  assert.equal(generalJson.variants[0].artifact_index, 0);
+
+  calledModels.length = 0;
+  const highPhotoRes = await handleGatewayRequest(
+    authedReq("/v1/image/generate", "POST", {
+      prompt: "Golden hour mountain lake reflection 35mm photo",
+      routing_mode: "auto",
+      thinking_mode: "HIGH_VISUAL",
+      aspect_ratio: "16:9"
+    }),
+    env
+  );
+  assert.equal(highPhotoRes.status, 200);
+  const highPhotoJson = await highPhotoRes.json();
+  assert.deepEqual(calledModels, ["@cf/black-forest-labs/flux-2-dev"]);
+  assert.equal(highPhotoJson.model_id, "@cf/black-forest-labs/flux-2-dev");
 
   calledModels.length = 0;
   const animeRes = await handleGatewayRequest(
@@ -422,12 +490,14 @@ test("POST /v1/image/generate auto/super_mix_parallel runs Dual-Lane parallel Su
   );
   assert.equal(animeRes.status, 200);
   const animeJson = await animeRes.json();
+  assert.equal(animeJson.mode, "SUPER_MIX_DUAL_LANE");
   assert.ok(calledModels.includes("@cf/leonardo/lucid-origin"));
   assert.equal(animeJson.model_id, "@cf/leonardo/lucid-origin");
   assert.equal(animeJson.variants.length, 2);
+  assert.equal(animeJson.variants[0].b64_json, undefined);
 });
 
-test("POST /v1/images/multi clamps flux-1-schnell prompt <= 2000 and emits primary_artifact + variants[]", async () => {
+test("POST /v1/images/multi clamps default fan-out to max 2 models unless compare_mode=true, and clamps flux-1-schnell prompt <= 2000", async () => {
   clearImageCircuitBreakerForTest();
   let schnellInput = null;
   const env = baseEnv({
@@ -441,22 +511,34 @@ test("POST /v1/images/multi clamps flux-1-schnell prompt <= 2000 and emits prima
     }
   });
 
-  const res = await handleGatewayRequest(
+  // Default call without models or compare_mode clamps to [flux-2-klein-4b, flux-1-schnell]
+  const defaultMultiRes = await handleGatewayRequest(
     authedReq("/v1/images/multi", "POST", {
-      prompt: "Futuristic glass conservatory with glowing orchids ".repeat(60),
-      models: [
-        "@cf/black-forest-labs/flux-2-dev",
-        "@cf/black-forest-labs/flux-1-schnell"
-      ]
+      prompt: "Futuristic glass conservatory with glowing orchids ".repeat(60)
     }),
     env
   );
-  assert.equal(res.status, 200);
-  const json = await res.json();
-  assert.equal(json.primary_model, "@cf/black-forest-labs/flux-2-dev");
-  assert.ok(json.primary_artifact?.b64_json);
-  assert.equal(json.variants.length, 2);
+  assert.equal(defaultMultiRes.status, 200);
+  const defaultJson = await defaultMultiRes.json();
+  assert.deepEqual(defaultJson.requested_models, [
+    "@cf/black-forest-labs/flux-2-klein-4b",
+    "@cf/black-forest-labs/flux-1-schnell"
+  ]);
+  assert.equal(defaultJson.variants.length, 2);
   assert.equal(schnellInput.width, undefined);
   assert.equal(schnellInput.height, undefined);
   assert.ok(schnellInput.prompt.length <= 2000);
+
+  // Explicit compare_mode=true allows 4 models
+  const compareRes = await handleGatewayRequest(
+    authedReq("/v1/images/multi", "POST", {
+      prompt: "Futuristic glass conservatory with glowing orchids",
+      compare_mode: true
+    }),
+    env
+  );
+  assert.equal(compareRes.status, 200);
+  const compareJson = await compareRes.json();
+  assert.equal(compareJson.requested_models.length, 4);
+  assert.equal(compareJson.primary_model, "@cf/black-forest-labs/flux-2-dev");
 });

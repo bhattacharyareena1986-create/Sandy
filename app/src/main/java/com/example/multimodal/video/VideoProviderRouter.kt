@@ -1,11 +1,13 @@
 package com.example.multimodal.video
 
 import android.content.Context
+import com.example.media.GatewayFallbackRecommendedException
 import com.example.media.MediaExportHelper
 import com.example.media.NeuralVideoClient
 import com.example.providers.GatewayAuthCredential
 import com.example.providers.SmartGatewayAdapter
 import com.example.security.SecureCredentialStore
+import kotlinx.coroutines.CancellationException
 import java.io.File
 import java.util.UUID
 
@@ -37,8 +39,24 @@ class VideoProviderRouter(
     private val credentialStore: SecureCredentialStore,
     private val storyboardRenderer: StoryboardMp4Renderer,
     private val gatewayBaseUrlProvider: () -> String = { "" },
-    private val authCredentialProvider: (suspend (forceRefresh: Boolean) -> GatewayAuthCredential?)? = null
+    private val authCredentialProvider: (suspend (forceRefresh: Boolean) -> GatewayAuthCredential?)? = null,
+    private val enableExperimentalGeminiOmni: Boolean = false,
+    private val allowInsecureLoopbackForTest: Boolean = false,
+    private val gatewayProvidersFetcher: (suspend (gatewayBaseUrl: String, credentialProvider: suspend (Boolean) -> GatewayAuthCredential?) -> Result<CarbonProvidersSnapshot>)? = null
 ) {
+
+    private fun isAllowedGatewayUrl(base: String): Boolean =
+        base.startsWith("https://", ignoreCase = true) ||
+            (allowInsecureLoopbackForTest &&
+                (base.startsWith("http://127.0.0.1") || base.startsWith("http://localhost")))
+
+    private fun isExperimentalGeminiOmniEnabled(): Boolean {
+        if (enableExperimentalGeminiOmni) return true
+        return runCatching {
+            context.getSharedPreferences("chronos_studio_prefs", Context.MODE_PRIVATE)
+                .getBoolean("enable_experimental_gemini_omni", false)
+        }.getOrDefault(false)
+    }
 
     private suspend fun resolveGatewayCredential(forceRefresh: Boolean = false): GatewayAuthCredential? {
         val masterToken = credentialStore.getGatewayClientToken()?.trim().orEmpty()
@@ -62,8 +80,21 @@ class VideoProviderRouter(
         chapters: List<VideoChapterPlan>? = null,
         genre: ChronosGenre = ChronosGenre.AUTO,
         voiceoverMuted: Boolean = false,
+        jobId: String? = null,
+        preferFreeCinemaEngine: Boolean = false,
+        thinkingLevel: com.example.data.models.ThinkingLevelOption = com.example.data.models.ThinkingLevelOption.AUTO_3_GEAR,
         onStage: suspend (status: String, progress: Int, message: String) -> Unit
     ): Result<RoutedVideoOutput> {
+        val jobStore = if (!jobId.isNullOrBlank()) CarbonVideoJobStore(context) else null
+        fun checkCancelled(): Result<RoutedVideoOutput>? =
+            if (!jobId.isNullOrBlank() && jobStore?.isCancelled(jobId) == true) {
+                Result.failure(CancellationException("Video job cancelled by user."))
+            } else {
+                null
+            }
+
+        checkCancelled()?.let { return it }
+
         val refs = buildList {
             if (!referenceImagePath.isNullOrBlank()) add(referenceImagePath)
             referenceImagePaths.forEach { if (it.isNotBlank() && it !in this) add(it) }
@@ -77,69 +108,100 @@ class VideoProviderRouter(
             maxClipSec = MAX_NEURAL_CLIP_SEC
         )
 
-        // Path A1: Smart Gateway Neural Video Routing (HF LTX-2.5 / Wan2.2 / Veo 3.1 GA / Gemini Omni, up to 60s chained)
-        val gatewayBase = gatewayBaseUrlProvider().trim().trimEnd('/')
-        val canTryGateway = durationSeconds <= MAX_NEURAL_CHAIN_DURATION_SEC &&
-            gatewayBase.startsWith("https://", ignoreCase = true) &&
-            resolveGatewayCredential(false) != null
-        if (canTryGateway) {
-            onStage("RENDERING_MP4", 16, "Routing ${durationSeconds}s across ${segmentPlan.size} Smart Gateway neural segment(s)...")
-            val gwClient = NeuralVideoClient(context, { null }, { null })
-            val chainRes = runChainedNeuralSegments(
-                segments = segmentPlan,
-                heroRefs = refs,
-                initialInteractionId = previousInteractionId,
-                engineLabel = "Smart Gateway Neural Video"
-            ) { segIdx, seg, segRefs, prevId ->
-                val basePct = 16 + (segIdx * 70) / segmentPlan.size.coerceAtLeast(1)
-                val res = gwClient.generateGatewayVideoClip(
-                    gatewayBaseUrl = gatewayBase,
-                    credentialProvider = { force -> resolveGatewayCredential(force) },
-                    prompt = seg.prompt,
-                    aspectRatio = aspectRatio,
-                    durationSeconds = seg.durationSec,
-                    freePlanMode = true,
-                    referenceImagePaths = segRefs,
-                    previousInteractionId = prevId,
-                    onProgress = { pct, msg ->
-                        val scaled = (basePct + ((pct - 15) * 0.7f / segmentPlan.size.coerceAtLeast(1)).toInt()).coerceIn(16, 94)
-                        onStage("RENDERING_MP4", scaled, "Clip ${segIdx + 1}/${segmentPlan.size}: $msg")
-                    }
-                )
-                res.map { out -> ChainedClipOutput(out.file, out.interactionId, "${out.provider} (${out.modelId})") }
-            }
-            if (chainRes.isSuccess) {
-                val out = chainRes.getOrThrow()
-                return Result.success(
-                    RoutedVideoOutput(
-                        file = out.file,
-                        backendLabel = out.backendLabel,
-                        usedSilentFallbackToStoryboard = false,
-                        usedSingleKeyframeFallback = false,
-                        omniInteractionId = out.interactionId
-                    )
-                )
+        if (!preferFreeCinemaEngine) {
+            // Path A1: Smart Gateway Neural Video Routing — discover live /v1/video/providers first so we never waste /v1/video/jobs calls when unconfigured
+            val gatewayBase = gatewayBaseUrlProvider().trim().trimEnd('/')
+            val gatewayCred = if (durationSeconds <= MAX_NEURAL_CHAIN_DURATION_SEC && isAllowedGatewayUrl(gatewayBase)) {
+                resolveGatewayCredential(false)
             } else {
-                val errMsg = chainRes.exceptionOrNull()?.localizedMessage.orEmpty()
-                fellBackFromNeural = true
-                fallbackBanner = if (NeuralVideoClient.isBillingOrAccessRejection(errMsg)) {
-                    NeuralVideoClient.BILLING_FALLBACK_BADGE
-                } else {
-                    "Smart Gateway neural render unavailable ($errMsg) — using 24fps Chronos Cinema Engine"
+                null
+            }
+            if (gatewayCred != null) {
+            val gwClient = NeuralVideoClient(
+                context = context,
+                endpointProvider = { null },
+                apiKeyProvider = { null },
+                allowInsecureLoopbackForTest = allowInsecureLoopbackForTest
+            )
+            val providersSnap = (gatewayProvidersFetcher?.invoke(gatewayBase) { force -> resolveGatewayCredential(force) }
+                ?: gwClient.fetchGatewayVideoProviders(gatewayBase) { force -> resolveGatewayCredential(force) })
+                .getOrNull()
+            val configuredProviders = providersSnap?.providers?.filter { it.configured }.orEmpty()
+            val hasGatewayVideoProvider = (providersSnap?.hasPaidVideoProvider == true) ||
+                (providersSnap?.configuredVideoProviderCount ?: 0) > 0 ||
+                configuredProviders.isNotEmpty()
+            val preferredGatewayProvider = configuredProviders.firstOrNull { it.provider == "huggingface" }?.provider
+
+            if (hasGatewayVideoProvider) {
+                onStage("RENDERING_MP4", 16, "Routing ${durationSeconds}s across ${segmentPlan.size} Smart Gateway neural segment(s)...")
+                val chainRes = runChainedNeuralSegments(
+                    segments = segmentPlan,
+                    heroRefs = refs,
+                    initialInteractionId = previousInteractionId,
+                    engineLabel = "Smart Gateway Neural Video"
+                ) { segIdx, seg, segRefs, prevId ->
+                    val basePct = 16 + (segIdx * 70) / segmentPlan.size.coerceAtLeast(1)
+                    val res = gwClient.generateGatewayVideoClip(
+                        gatewayBaseUrl = gatewayBase,
+                        credentialProvider = { force -> resolveGatewayCredential(force) },
+                        prompt = seg.prompt,
+                        aspectRatio = aspectRatio,
+                        durationSeconds = seg.durationSec,
+                        preferredProvider = preferredGatewayProvider,
+                        freePlanMode = false,
+                        referenceImagePaths = segRefs,
+                        previousInteractionId = prevId,
+                        onProgress = { pct, msg ->
+                            val scaled = (basePct + ((pct - 15) * 0.7f / segmentPlan.size.coerceAtLeast(1)).toInt()).coerceIn(16, 94)
+                            onStage("RENDERING_MP4", scaled, "Clip ${segIdx + 1}/${segmentPlan.size}: $msg")
+                        }
+                    )
+                    res.map { out -> ChainedClipOutput(out.file, out.interactionId, "${out.provider} (${out.modelId})") }
                 }
-                onStage("GENERATING_FRAMES", 16, fallbackBanner)
+                if (chainRes.isSuccess) {
+                    val out = chainRes.getOrThrow()
+                    return Result.success(
+                        RoutedVideoOutput(
+                            file = out.file,
+                            backendLabel = out.backendLabel,
+                            usedSilentFallbackToStoryboard = false,
+                            usedSingleKeyframeFallback = false,
+                            omniInteractionId = out.interactionId
+                        )
+                    )
+                } else {
+                    val err = chainRes.exceptionOrNull()
+                    if (err is CancellationException || checkCancelled() != null) {
+                        return Result.failure(err as? CancellationException ?: CancellationException("Video job cancelled by user."))
+                    }
+                    val errMsg = err?.localizedMessage.orEmpty()
+                    fellBackFromNeural = true
+                    fallbackBanner = when {
+                        err is GatewayFallbackRecommendedException ||
+                            NeuralVideoClient.isBillingOrAccessRejection(errMsg) ->
+                            NeuralVideoClient.BILLING_FALLBACK_BADGE
+                        else ->
+                            "Smart Gateway neural render unavailable ($errMsg) — using 24fps Chronos Cinema Engine"
+                    }
+                    onStage("GENERATING_FRAMES", 16, fallbackBanner)
+                }
             }
         }
+        checkCancelled()?.let { return it }
 
-        // Path A2: Direct Native Google gemini-omni-1.2-flash Interactions API (multi-clip chaining up to 60s)
+        // Path A2: Experimental Direct Google gemini-omni-1.2-flash Interactions API (strictly opt-in via flag)
         val paidGeminiKey = credentialStore.getPaidGeminiKey()?.trim().orEmpty()
             .ifEmpty { credentialStore.getApiKey(com.example.models.HostingProvider.GEMINI_PLATFORM_DIRECT)?.trim().orEmpty() }
-        if (durationSeconds <= MAX_NEURAL_CHAIN_DURATION_SEC && paidGeminiKey.isNotEmpty()) {
+        if (durationSeconds <= MAX_NEURAL_CHAIN_DURATION_SEC &&
+            paidGeminiKey.isNotEmpty() &&
+            isExperimentalGeminiOmniEnabled()
+        ) {
             onStage("RENDERING_MP4", 16, "Routing ${durationSeconds}s across ${segmentPlan.size} Gemini Omni 1.2 Flash clip(s)...")
             val omniClient = NeuralVideoClient(
                 context = context,
                 endpointProvider = { null },
-                apiKeyProvider = { null }
+                apiKeyProvider = { null },
+                allowInsecureLoopbackForTest = allowInsecureLoopbackForTest
             )
             val chainRes = runChainedNeuralSegments(
                 segments = segmentPlan,
@@ -175,7 +237,11 @@ class VideoProviderRouter(
                     )
                 )
             } else {
-                val errMsg = chainRes.exceptionOrNull()?.localizedMessage.orEmpty()
+                val err = chainRes.exceptionOrNull()
+                if (err is CancellationException || checkCancelled() != null) {
+                    return Result.failure(err as? CancellationException ?: CancellationException("Video job cancelled by user."))
+                }
+                val errMsg = err?.localizedMessage.orEmpty()
                 fellBackFromNeural = true
                 fallbackBanner = if (NeuralVideoClient.isBillingOrAccessRejection(errMsg)) {
                     NeuralVideoClient.BILLING_FALLBACK_BADGE
@@ -225,11 +291,18 @@ class VideoProviderRouter(
                     )
                 )
             } else {
+                val err = chainRes.exceptionOrNull()
+                if (err is CancellationException || checkCancelled() != null) {
+                    return Result.failure(err as? CancellationException ?: CancellationException("Video job cancelled by user."))
+                }
                 fellBackFromNeural = true
                 fallbackBanner = "BYOK Neural Video unavailable — rendering with 24fps Chronos Super-Mixed Cinema Engine"
                 onStage("GENERATING_FRAMES", 16, fallbackBanner)
             }
         }
+        }
+
+        checkCancelled()?.let { return it }
 
         // Path B: $0.00 Chronos Super-Mixed Storyboard-to-Cinema Fallback
         val mp4Res = storyboardRenderer.render(
@@ -240,6 +313,8 @@ class VideoProviderRouter(
             chapters = chapters,
             genre = genre,
             voiceoverMuted = voiceoverMuted,
+            jobId = jobId,
+            thinkingLevel = thinkingLevel,
             onStage = onStage
         )
         return mp4Res.map { file ->

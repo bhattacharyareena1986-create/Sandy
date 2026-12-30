@@ -44,6 +44,7 @@ data class CarbonVideoUiState(
     val providersSnapshot: CarbonProvidersSnapshot? = null,
     val isLoadingProviders: Boolean = false,
     val selectedProviderMode: String = PROVIDER_AUTO,
+    val freeCinemaEngineEnabled: Boolean = false,
     val carbonThinkingTier: CarbonThinkingTier = CarbonThinkingTier.L3_CRITICAL_THINK,
     val latestThinkingTrace: CarbonThinkingTrace? = null,
     val isPlanning: Boolean = false,
@@ -91,8 +92,11 @@ class CarbonVideoController(
     private val videoHistoryDao: VideoHistoryDao?
 ) {
     private val prefs = context.getSharedPreferences("carbon_video_prefs", Context.MODE_PRIVATE)
+    private val initialFreeCinemaEnabled = prefs.getBoolean("free_cinema_engine_enabled", false)
     private val _uiState = MutableStateFlow(
         CarbonVideoUiState(
+            selectedProviderMode = if (initialFreeCinemaEnabled) CarbonVideoUiState.PROVIDER_FREE_STORYBOARD else CarbonVideoUiState.PROVIDER_AUTO,
+            freeCinemaEngineEnabled = initialFreeCinemaEnabled,
             carbonThinkingTier = CarbonThinkingTier.fromWire(prefs.getString("carbon_thinking_tier", null))
         )
     )
@@ -120,7 +124,26 @@ class CarbonVideoController(
     }
 
     fun selectProviderMode(mode: String) {
-        _uiState.update { it.copy(selectedProviderMode = mode, errorBanner = null) }
+        val isFree = mode == CarbonVideoUiState.PROVIDER_FREE_STORYBOARD
+        prefs.edit().putBoolean("free_cinema_engine_enabled", isFree).apply()
+        _uiState.update {
+            it.copy(
+                selectedProviderMode = mode,
+                freeCinemaEngineEnabled = isFree,
+                errorBanner = null
+            )
+        }
+    }
+
+    fun setFreeCinemaEngineEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("free_cinema_engine_enabled", enabled).apply()
+        _uiState.update {
+            it.copy(
+                freeCinemaEngineEnabled = enabled,
+                selectedProviderMode = if (enabled) CarbonVideoUiState.PROVIDER_FREE_STORYBOARD else CarbonVideoUiState.PROVIDER_AUTO,
+                errorBanner = null
+            )
+        }
     }
 
     fun selectCarbonThinkingTier(tier: CarbonThinkingTier) {
@@ -130,9 +153,15 @@ class CarbonVideoController(
 
     fun cancelJob(jobId: String) {
         if (_uiState.value.cancellingJobId == jobId) return
+        // Immediately lock cancellation in JobStore + stop polling + cancel WorkManager before async network call
+        repository.jobStore.markCancelled(jobId)
+        activePolls.remove(jobId)?.cancel()
+        runCatching {
+            androidx.work.WorkManager.getInstance(context).cancelUniqueWork("video_job_$jobId")
+        }
         scope.launch {
             _uiState.update { it.copy(cancellingJobId = jobId, errorBanner = null) }
-            activePolls.remove(jobId)?.cancel()
+            mediaJobDao.markFailed(jobId, "Cancelled by user", "Cancelled by user.")
             val res = repository.cancelVideoJob(jobId)
             res.onSuccess { cancelled ->
                 syncCarbonJobIntoRoom(cancelled)
@@ -343,7 +372,8 @@ class CarbonVideoController(
         val mode = _uiState.value.selectedProviderMode
         val snap = _uiState.value.providersSnapshot
         val forceFreeMode =
-            mode == CarbonVideoUiState.PROVIDER_FREE_STORYBOARD ||
+            _uiState.value.freeCinemaEngineEnabled ||
+                mode == CarbonVideoUiState.PROVIDER_FREE_STORYBOARD ||
                 durationSec > 60 ||
                 (snap != null && !snap.hasPaidVideoProvider)
 
@@ -657,14 +687,20 @@ class CarbonVideoController(
             var attempt = 0
             try {
                 while (attempt < 48) {
+                    if (repository.jobStore.isCancelled(jobId)) break
                     val pollRes = repository.pollJob(jobId)
                     val job = pollRes.getOrNull()
+                    if (repository.jobStore.isCancelled(jobId) || job?.status == CarbonJobStatus.CANCELLED) {
+                        job?.let { syncCarbonJobIntoRoom(it.copy(status = CarbonJobStatus.CANCELLED)) }
+                        break
+                    }
                     if (job != null) {
                         syncCarbonJobIntoRoom(job)
                         if (job.status == CarbonJobStatus.COMPLETED && job.localFilePath.isNullOrBlank() &&
                             (!job.videoUrl.isNullOrBlank() || !job.downloadProxyPath.isNullOrBlank())
                         ) {
                             val dl = repository.downloadVideoToLocal(job)
+                            if (repository.jobStore.isCancelled(jobId)) break
                             dl.onSuccess { file ->
                                 val refreshed = repository.jobStore.findByAnyId(job.jobId) ?: job.copy(localFilePath = file.absolutePath)
                                 syncCarbonJobIntoRoom(refreshed)
@@ -767,12 +803,14 @@ class CarbonVideoController(
                     )
                 }
             }
+            if (repository.jobStore.isCancelled(jobId)) return@launch
             ChronosVideoWorker.enqueue(
                 context = context,
                 jobId = jobId,
                 thinkingLevel = thinkingLevel,
                 voiceoverMuted = voiceoverMuted,
-                carbonThinkingTier = activeTier
+                carbonThinkingTier = activeTier,
+                preferFreeCinemaEngine = _uiState.value.freeCinemaEngineEnabled
             )
         }
     }

@@ -34,7 +34,8 @@
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
-        android:theme="@style/Theme.SuperMixedMultiModel">
+        android:theme="@style/Theme.SuperMixedMultiModel"
+        android:usesCleartextTraffic="false">
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -68,6 +69,11 @@
             android:name="com.example.voice.LiveScreenShareService"
             android:exported="false"
             android:foregroundServiceType="mediaProjection" />
+
+        <service
+            android:name="com.sandyos.studio.core.RenderForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProcessing" />
 
         <service
             android:name="com.example.multimodal.testing.recorder.QaAccessibilityService"

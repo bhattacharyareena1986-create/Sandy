@@ -236,6 +236,7 @@ export interface CarbonVideoJob {
   blueprint?: DirectorBlueprint;
   created_at: string;
   updated_at: string;
+  job_token?: string;
   cancelled_job_token?: string;
   metadata?: Record<string, unknown>;
 }

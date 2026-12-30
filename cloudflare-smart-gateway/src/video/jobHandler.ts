@@ -22,7 +22,11 @@ import { pollSeedanceJob, submitSeedanceJob } from "./adapters/seedance.js";
 import { DEFAULT_OPENAI_VIDEO_BASE, pollSoraJob, submitSoraJob } from "./adapters/sora.js";
 import { pollVeoJob, submitVeoJob } from "./adapters/veo.js";
 import { pollWanJob, submitWanJob } from "./adapters/wan.js";
-import { pollHuggingFaceVideoJob, submitHuggingFaceVideoJob } from "./adapters/huggingFaceVideo.js";
+import {
+  pollHuggingFaceVideoJob,
+  readCachedHfBinaryVideo,
+  submitHuggingFaceVideoJob
+} from "./adapters/huggingFaceVideo.js";
 import {
   estimateVideoCost,
   normalizeResolutionForProvider,
@@ -38,12 +42,18 @@ import {
 } from "./router.js";
 import type {
   CarbonVideoJob,
+  NormalizedVideoJobStatus,
   VideoAspectRatio,
   VideoCreateJobRequestBody,
+  VideoExecutionMode,
   VideoPlanRequestBody,
   VideoProviderId,
   VideoResolutionTier
 } from "./types.js";
+
+export type VideoJobRuntimeOptions = FailoverRuntimeOptions & {
+  videoJobToken?: string;
+};
 
 interface StatelessJobEnvelope {
   v: 1;
@@ -63,7 +73,31 @@ interface StatelessJobEnvelope {
 
 const MAX_IN_ISOLATE_JOBS = 256;
 const CANCEL_CACHE_TTL_SEC = 3600;
+const VIDEO_JOB_KV_TTL_SEC = 3600;
+const VIDEO_JOB_TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
 const CANCEL_CACHE_BASE_URL = "https://sandy-cancel-cache.internal/v1/video/jobs/";
+const VIDEO_JOB_KV_PREFIX = "video_job:";
+
+interface VideoJobTokenPayload {
+  v: 1;
+  jobId: string;
+  provider: VideoProviderId | "carbon_storyboard";
+  modelId: string;
+  providerJobId?: string;
+  draftId?: string;
+  interactionId?: string;
+  mode: VideoExecutionMode;
+  status?: NormalizedVideoJobStatus;
+  resolution: VideoResolutionTier;
+  durationSec: number;
+  aspectRatio: VideoAspectRatio;
+  estimatedCostUsd: number;
+  videoUrl?: string;
+  expiresAt?: string;
+  isDraft?: boolean;
+  createdAt: string;
+  expMs: number;
+}
 
 interface EdgeCancelCache {
   match(request: Request | string): Promise<Response | undefined>;
@@ -72,6 +106,198 @@ interface EdgeCancelCache {
 
 const inIsolateJobStore = new Map<string, CarbonVideoJob>();
 let cancelCacheOverrideForTest: EdgeCancelCache | null | undefined = undefined;
+
+function encodeB64Url(bytes: Uint8Array): string {
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+}
+
+function decodeB64UrlToBytes(seg: string): Uint8Array | null {
+  if (!/^[A-Za-z0-9\-_]+$/.test(seg)) return null;
+  const padded = seg.replace(/-/g, "+").replace(/_/g, "/");
+  const mod = padded.length % 4;
+  const norm = mod === 0 ? padded : padded + "=".repeat(4 - mod);
+  try {
+    const bin = atob(norm);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes;
+  } catch {
+    return null;
+  }
+}
+
+async function getVideoTokenHmacKey(env: GatewayEnv, usage: "sign" | "verify"): Promise<CryptoKey | null> {
+  if (typeof crypto === "undefined" || !crypto.subtle) return null;
+  const secretMaterial =
+    env.GATEWAY_CLIENT_TOKEN?.trim() ||
+    `${env.FIREBASE_PROJECT_ID?.trim() || "sandy"}:video-job-hmac-v1`;
+  const keyBytes = new TextEncoder().encode(`sandy-video-job-token:${secretMaterial}`);
+  return crypto.subtle.importKey(
+    "raw",
+    keyBytes,
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    [usage]
+  );
+}
+
+async function issueSignedVideoJobToken(
+  env: GatewayEnv,
+  job: CarbonVideoJob,
+  nowMs: number,
+  isDraft?: boolean
+): Promise<string | undefined> {
+  try {
+    const key = await getVideoTokenHmacKey(env, "sign");
+    if (!key) return undefined;
+    const payload: VideoJobTokenPayload = {
+      v: 1,
+      jobId: job.job_id,
+      provider: job.provider,
+      modelId: job.model_id,
+      providerJobId: job.upstream_id,
+      draftId: job.draft_id,
+      interactionId: job.interaction_id,
+      mode: job.mode,
+      status: job.status,
+      resolution: job.resolution,
+      durationSec: job.duration_sec,
+      aspectRatio: job.aspect_ratio,
+      estimatedCostUsd: job.estimated_cost_usd,
+      videoUrl: job.video_url,
+      expiresAt: job.expires_at,
+      isDraft: isDraft ?? job.status === "RENDERING_DRAFT",
+      createdAt: job.created_at,
+      expMs: nowMs + VIDEO_JOB_TOKEN_TTL_MS
+    };
+    const payloadB64 = encodeB64Url(new TextEncoder().encode(JSON.stringify(payload)));
+    const sigBuf = await crypto.subtle.sign(
+      "HMAC",
+      key,
+      new TextEncoder().encode(payloadB64)
+    );
+    const sigB64 = encodeB64Url(new Uint8Array(sigBuf));
+    return `vjt1_${payloadB64}.${sigB64}`;
+  } catch {
+    return undefined;
+  }
+}
+
+async function verifySignedVideoJobToken(
+  env: GatewayEnv,
+  token: string,
+  expectedJobId: string,
+  nowMs: number
+): Promise<VideoJobTokenPayload | null> {
+  const trimmed = token.trim();
+  if (!trimmed.startsWith("vjt1_")) return null;
+  const body = trimmed.slice(5);
+  const dotIdx = body.indexOf(".");
+  if (dotIdx <= 0 || dotIdx >= body.length - 1) return null;
+  const payloadB64 = body.slice(0, dotIdx);
+  const sigB64 = body.slice(dotIdx + 1);
+  const sigBytes = decodeB64UrlToBytes(sigB64);
+  const payloadBytes = decodeB64UrlToBytes(payloadB64);
+  if (!sigBytes || !payloadBytes) return null;
+  try {
+    const key = await getVideoTokenHmacKey(env, "verify");
+    if (!key) return null;
+    const sigArrayBuffer = sigBytes.slice().buffer as ArrayBuffer;
+    const ok = await crypto.subtle.verify(
+      "HMAC",
+      key,
+      sigArrayBuffer,
+      new TextEncoder().encode(payloadB64)
+    );
+    if (!ok) return null;
+    const parsed = JSON.parse(new TextDecoder().decode(payloadBytes)) as VideoJobTokenPayload;
+    if (!parsed || parsed.v !== 1 || parsed.jobId !== expectedJobId || parsed.expMs <= nowMs) {
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function reconstructJobFromToken(
+  tokenPayload: VideoJobTokenPayload,
+  nowIso: string
+): CarbonVideoJob {
+  return {
+    job_id: tokenPayload.jobId,
+    provider: tokenPayload.provider,
+    model_id: tokenPayload.modelId,
+    mode: tokenPayload.mode,
+    engine_tier:
+      tokenPayload.mode === "FREE_DIRECTOR_STORYBOARD_MODE"
+        ? "STORYBOARD_CINEMA_FALLBACK"
+        : "NEURAL_VIDEO_TRUE_MOTION",
+    status: tokenPayload.status ?? "QUEUED",
+    upstream_id: tokenPayload.providerJobId,
+    draft_id: tokenPayload.draftId,
+    interaction_id: tokenPayload.interactionId,
+    video_url: tokenPayload.videoUrl,
+    expires_at: tokenPayload.expiresAt,
+    estimated_cost_usd: tokenPayload.estimatedCostUsd,
+    resolution: tokenPayload.resolution,
+    duration_sec: tokenPayload.durationSec,
+    aspect_ratio: tokenPayload.aspectRatio,
+    created_at: tokenPayload.createdAt,
+    updated_at: nowIso,
+    metadata: { recovered_from_job_token: true }
+  };
+}
+
+async function readJobFromKv(env: GatewayEnv, jobId: string): Promise<CarbonVideoJob | null> {
+  const kv = env.VIDEO_JOBS_KV;
+  if (!kv || typeof kv.get !== "function") return null;
+  try {
+    const raw = await kv.get(`${VIDEO_JOB_KV_PREFIX}${jobId}`, "text");
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as CarbonVideoJob;
+    if (parsed && parsed.job_id === jobId) return parsed;
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function writeJobToKv(env: GatewayEnv, job: CarbonVideoJob): Promise<void> {
+  const kv = env.VIDEO_JOBS_KV;
+  if (!kv || typeof kv.put !== "function") return;
+  try {
+    await kv.put(`${VIDEO_JOB_KV_PREFIX}${job.job_id}`, JSON.stringify(job), {
+      expirationTtl: VIDEO_JOB_KV_TTL_SEC
+    });
+  } catch {
+    // Ignore transient KV write errors; RAM + signed job_token remain intact.
+  }
+}
+
+function jobStateUnavailableResponse(
+  jobId: string,
+  authHeaders: Record<string, string>,
+  reason?: string
+): Response {
+  return jsonResponse(
+    {
+      status: "JOB_STATE_UNAVAILABLE",
+      job_id: jobId,
+      error: {
+        code: "JOB_STATE_UNAVAILABLE",
+        type: "job_state_unavailable",
+        message:
+          reason ??
+          `Video job '${jobId}' state is unavailable (missing from isolate store, KV, and valid signed job_token).`
+      }
+    },
+    410,
+    authHeaders
+  );
+}
 
 function getEdgeCancelCache(): EdgeCancelCache | null {
   if (cancelCacheOverrideForTest !== undefined) {
@@ -173,23 +399,16 @@ function buildCancelledFallbackJob(
 
 function encodeJobHandle(env: StatelessJobEnvelope): string {
   const bytes = new TextEncoder().encode(JSON.stringify(env));
-  let bin = "";
-  for (const b of bytes) bin += String.fromCharCode(b);
-  const b64url = btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  const b64url = encodeB64Url(bytes);
   return `cfj1_${b64url}`;
 }
 
 function decodeJobHandle(jobId: string): StatelessJobEnvelope | null {
   if (!jobId.startsWith("cfj1_")) return null;
   const seg = jobId.slice(5);
-  if (!/^[A-Za-z0-9\-_]+$/.test(seg)) return null;
-  const padded = seg.replace(/-/g, "+").replace(/_/g, "/");
-  const mod = padded.length % 4;
-  const norm = mod === 0 ? padded : padded + "=".repeat(4 - mod);
+  const bytes = decodeB64UrlToBytes(seg);
+  if (!bytes) return null;
   try {
-    const bin = atob(norm);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
     const parsed = JSON.parse(new TextDecoder().decode(bytes)) as StatelessJobEnvelope;
     if (parsed && parsed.v === 1 && parsed.p && parsed.u) return parsed;
     return null;
@@ -430,10 +649,31 @@ export async function handlePostVideoJob(
       }
     };
     setJobInStore(freeJobId, freeJob);
-    return jsonResponse(freeJob, 200, authHeaders);
+    const jobToken = await issueSignedVideoJobToken(env, freeJob, nowFn(), false);
+    const freeJobWithToken: CarbonVideoJob = jobToken ? { ...freeJob, job_token: jobToken } : freeJob;
+    setJobInStore(freeJobId, freeJobWithToken);
+    await writeJobToKv(env, freeJobWithToken);
+    return jsonResponse(freeJobWithToken, 200, authHeaders);
   }
 
   const preferred = (body.provider ?? body.preferred_provider)?.trim().toLowerCase() as VideoProviderId | undefined;
+  if (preferred === "huggingface" && !env.HF_TOKEN?.trim()) {
+    return jsonResponse(
+      {
+        error: {
+          code: UPSTREAM_MODEL_UNAVAILABLE_CODE,
+          message: "HF_TOKEN is not configured on Cloudflare Worker.",
+          type: "upstream_model_unavailable",
+          provider: "huggingface",
+          model_id: body.model_id?.trim() || "Lightricks/LTX-2.5",
+          upstream_status: 503,
+          fallback_recommended: "free_storyboard"
+        }
+      },
+      502,
+      authHeaders
+    );
+  }
   const ranked = scoreVideoProviders({
     env,
     intent: blueprint.intent,
@@ -458,6 +698,7 @@ export async function handlePostVideoJob(
             chosenScore?.ineligible_reason ||
             "No configured paid video provider matched duration/aspect/reference constraints.",
           type: "video_validation_error",
+          fallback_recommended: "free_storyboard",
           ranked_providers: ranked
         }
       },
@@ -563,7 +804,8 @@ export async function handlePostVideoJob(
 
     const hfInlineB64 =
       typeof submitted.metadata?.video_base64 === "string" ? submitted.metadata.video_base64 : undefined;
-    const job: CarbonVideoJob = {
+    const hfBinaryCached = submitted.metadata?.binary_cached === true;
+    const baseJob: CarbonVideoJob = {
       job_id: jobId,
       provider,
       model_id: submitted.model_id,
@@ -577,7 +819,7 @@ export async function handlePostVideoJob(
       video_url: submitted.video_url,
       video_base64: hfInlineB64,
       download_proxy_path:
-        (provider === "meta_muse" || provider === "sora" || (provider === "huggingface" && hfInlineB64))
+        (provider === "meta_muse" || provider === "sora" || (provider === "huggingface" && (hfInlineB64 || hfBinaryCached)))
           ? `/v1/video/jobs/${encodeURIComponent(jobId)}/content`
           : undefined,
       expires_at: submitted.expires_at,
@@ -591,7 +833,10 @@ export async function handlePostVideoJob(
       updated_at: nowIso,
       metadata: submitted.metadata
     };
+    const jobToken = await issueSignedVideoJobToken(env, baseJob, nowFn(), isDraft);
+    const job: CarbonVideoJob = jobToken ? { ...baseJob, job_token: jobToken } : baseJob;
     setJobInStore(jobId, job);
+    await writeJobToKv(env, job);
     return jsonResponse(job, 202, authHeaders);
   } catch (err) {
     if (err instanceof UpstreamVideoModelError) {
@@ -637,72 +882,103 @@ export async function handleGetVideoJob(
   jobId: string,
   env: GatewayEnv,
   authHeaders: Record<string, string>,
-  runtime: FailoverRuntimeOptions = {}
+  runtime: VideoJobRuntimeOptions = {}
 ): Promise<Response> {
   const fetchImpl = runtime.fetchFn ?? fetch;
   const nowFn = runtime.nowFn ?? Date.now;
+  const nowMs = nowFn();
+  const nowIso = new Date(nowMs).toISOString();
+
+  let tokenPayload: VideoJobTokenPayload | null = null;
+  if (runtime.videoJobToken && runtime.videoJobToken.trim().length > 0) {
+    tokenPayload = await verifySignedVideoJobToken(env, runtime.videoJobToken, jobId, nowMs);
+    if (!tokenPayload) {
+      return jobStateUnavailableResponse(jobId, authHeaders, "Invalid, expired, or tampered video job_token.");
+    }
+  }
+
   const cached = getJobFromStore(jobId);
 
   if (cached && (cached.mode === "FREE_DIRECTOR_STORYBOARD_MODE" || cached.status === "CANCELLED")) {
     return jsonResponse(cached, 200, authHeaders);
   }
 
-  const envelope = decodeJobHandle(jobId);
   const edgeCancelled = await readCancellationMarker(jobId);
   if (edgeCancelled) {
     setJobInStore(jobId, edgeCancelled);
     return jsonResponse(edgeCancelled, 200, authHeaders);
   }
-  const provider =
-    (cached && cached.provider !== "carbon_storyboard" ? cached.provider : undefined) ??
-    envelope?.p;
-  const upstreamId = cached?.upstream_id ?? envelope?.u;
 
-  if (!provider || !upstreamId) {
-    return jsonResponse(
-      { error: { message: `Video job '${jobId}' not found.`, type: "not_found" } },
-      404,
-      authHeaders
-    );
+  const kvJob = cached ? null : await readJobFromKv(env, jobId);
+  const effectiveCached =
+    cached ?? kvJob ?? (tokenPayload ? reconstructJobFromToken(tokenPayload, nowIso) : undefined);
+
+  if (
+    effectiveCached &&
+    (effectiveCached.mode === "FREE_DIRECTOR_STORYBOARD_MODE" || effectiveCached.status === "CANCELLED")
+  ) {
+    setJobInStore(jobId, effectiveCached);
+    return jsonResponse(effectiveCached, 200, authHeaders);
   }
 
-  const isDraft = envelope?.d ?? (cached?.status === "RENDERING_DRAFT");
+  const envelope = decodeJobHandle(jobId);
+  const provider =
+    (effectiveCached && effectiveCached.provider !== "carbon_storyboard" ? effectiveCached.provider : undefined) ??
+    (tokenPayload && tokenPayload.provider !== "carbon_storyboard" ? tokenPayload.provider : undefined) ??
+    envelope?.p;
+  const upstreamId = effectiveCached?.upstream_id ?? tokenPayload?.providerJobId ?? envelope?.u;
+
+  if (!provider || !upstreamId) {
+    return jobStateUnavailableResponse(jobId, authHeaders);
+  }
+
+  const isDraft =
+    envelope?.d ?? tokenPayload?.isDraft ?? (effectiveCached?.status === "RENDERING_DRAFT");
 
   try {
     const polled = await dispatchPoll(provider, env, upstreamId, isDraft, fetchImpl);
-    const updated: CarbonVideoJob = {
+    const updatedBase: CarbonVideoJob = {
       job_id: jobId,
       provider,
-      model_id: cached?.model_id ?? envelope?.m ?? provider,
+      model_id: effectiveCached?.model_id ?? envelope?.m ?? provider,
       mode: "LIVE_VIDEO_RENDER",
       engine_tier: "NEURAL_VIDEO_TRUE_MOTION",
       status: polled.status,
       upstream_id: polled.upstream_id,
-      draft_id: polled.draft_id ?? cached?.draft_id ?? envelope?.dr,
-      interaction_id: polled.interaction_id ?? cached?.interaction_id ?? envelope?.i,
-      video_url: polled.video_url ?? cached?.video_url,
-      video_base64: cached?.video_base64,
+      draft_id: polled.draft_id ?? effectiveCached?.draft_id ?? envelope?.dr,
+      interaction_id: polled.interaction_id ?? effectiveCached?.interaction_id ?? envelope?.i,
+      video_url: polled.video_url ?? effectiveCached?.video_url,
+      video_base64: effectiveCached?.video_base64,
       download_proxy_path:
-        ((provider === "meta_muse" || provider === "sora") && (polled.video_url ?? cached?.video_url)) ||
-        (provider === "huggingface" && cached?.video_base64)
+        ((provider === "meta_muse" || provider === "sora") && (polled.video_url ?? effectiveCached?.video_url)) ||
+        (provider === "huggingface" &&
+          (effectiveCached?.video_base64 ||
+            effectiveCached?.metadata?.binary_cached === true ||
+            polled.metadata?.binary_cached === true))
           ? `/v1/video/jobs/${encodeURIComponent(jobId)}/content`
           : undefined,
-      expires_at: polled.expires_at ?? cached?.expires_at ?? envelope?.exp,
-      estimated_cost_usd: cached?.estimated_cost_usd ?? envelope?.cost ?? 0,
-      resolution: cached?.resolution ?? envelope?.r ?? "720p",
-      duration_sec: cached?.duration_sec ?? envelope?.dur ?? 10,
-      aspect_ratio: cached?.aspect_ratio ?? envelope?.ar ?? "16:9",
+      expires_at: polled.expires_at ?? effectiveCached?.expires_at ?? envelope?.exp,
+      estimated_cost_usd: effectiveCached?.estimated_cost_usd ?? envelope?.cost ?? 0,
+      resolution: effectiveCached?.resolution ?? envelope?.r ?? "720p",
+      duration_sec: effectiveCached?.duration_sec ?? envelope?.dur ?? 10,
+      aspect_ratio: effectiveCached?.aspect_ratio ?? envelope?.ar ?? "16:9",
       block_reasons: polled.block_reasons,
       error_message: polled.error_message,
-      blueprint: cached?.blueprint,
-      created_at: cached?.created_at ?? envelope?.c ?? new Date(nowFn()).toISOString(),
-      updated_at: new Date(nowFn()).toISOString(),
+      blueprint: effectiveCached?.blueprint,
+      created_at: effectiveCached?.created_at ?? envelope?.c ?? nowIso,
+      updated_at: nowIso,
       metadata: {
-        ...(cached?.metadata ?? {}),
+        ...(effectiveCached?.metadata ?? {}),
+        ...(polled.metadata ?? {}),
         ...(polled.raw_progress !== undefined ? { raw_progress: polled.raw_progress } : {})
       }
     };
+    const refreshedToken = await issueSignedVideoJobToken(env, updatedBase, nowMs, isDraft);
+    const updated: CarbonVideoJob = refreshedToken
+      ? { ...updatedBase, job_token: refreshedToken }
+      : updatedBase;
     setJobInStore(jobId, updated);
+    await writeJobToKv(env, updated);
     return jsonResponse(updated, 200, authHeaders);
   } catch (err) {
     const msg = redactSecrets(err instanceof Error ? err.message : String(err), collectAllConfiguredSecrets(env));
@@ -718,31 +994,54 @@ export async function handleProxyVideoContent(
   jobId: string,
   env: GatewayEnv,
   authHeaders: Record<string, string>,
-  runtime: FailoverRuntimeOptions = {}
+  runtime: VideoJobRuntimeOptions = {}
 ): Promise<Response> {
   const fetchImpl = runtime.fetchFn ?? fetch;
-  const cached = getJobFromStore(jobId);
+  const nowFn = runtime.nowFn ?? Date.now;
+  let tokenPayload: VideoJobTokenPayload | null = null;
+  if (runtime.videoJobToken && runtime.videoJobToken.trim().length > 0) {
+    tokenPayload = await verifySignedVideoJobToken(env, runtime.videoJobToken, jobId, nowFn());
+    if (!tokenPayload) {
+      return jobStateUnavailableResponse(jobId, authHeaders, "Invalid, expired, or tampered video job_token.");
+    }
+  }
+  const cached = getJobFromStore(jobId) ?? (await readJobFromKv(env, jobId));
   const envelope = decodeJobHandle(jobId);
   const provider =
     (cached && cached.provider !== "carbon_storyboard" ? cached.provider : undefined) ??
+    (tokenPayload && tokenPayload.provider !== "carbon_storyboard" ? tokenPayload.provider : undefined) ??
     envelope?.p;
-  const upstreamId = cached?.upstream_id ?? envelope?.u;
+  const upstreamId = cached?.upstream_id ?? tokenPayload?.providerJobId ?? envelope?.u;
 
-  if (provider === "huggingface" && cached?.video_base64) {
-    try {
-      const clean = cached.video_base64.replace(/^data:[^;]+;base64,/, "").replace(/\s+/g, "");
-      const bin = atob(clean);
-      const bytes = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  if (!provider || !upstreamId) {
+    return jobStateUnavailableResponse(jobId, authHeaders);
+  }
+
+  if (provider === "huggingface") {
+    const cachedBinary = await readCachedHfBinaryVideo(upstreamId);
+    if (cachedBinary) {
       const headers = new Headers(authHeaders);
-      headers.set("Content-Type", "video/mp4");
-      return new Response(bytes, { status: 200, headers });
-    } catch {
-      return jsonResponse(
-        { error: { message: "Corrupted inline Hugging Face video payload.", type: "invalid_upstream_media" } },
-        502,
-        authHeaders
-      );
+      headers.set("Content-Type", cachedBinary.headers.get("Content-Type") || "video/mp4");
+      const contentLen = cachedBinary.headers.get("Content-Length");
+      if (contentLen) headers.set("Content-Length", contentLen);
+      return new Response(cachedBinary.body, { status: 200, headers });
+    }
+    if (cached?.video_base64) {
+      try {
+        const clean = cached.video_base64.replace(/^data:[^;]+;base64,/, "").replace(/\s+/g, "");
+        const bin = atob(clean);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        const headers = new Headers(authHeaders);
+        headers.set("Content-Type", "video/mp4");
+        return new Response(bytes, { status: 200, headers });
+      } catch {
+        return jsonResponse(
+          { error: { message: "Corrupted inline Hugging Face video payload.", type: "invalid_upstream_media" } },
+          502,
+          authHeaders
+        );
+      }
     }
   }
 
@@ -801,26 +1100,37 @@ export async function handlePromoteVideoDraft(
     interaction_id?: string;
     duration_sec?: number;
     aspect_ratio?: VideoAspectRatio;
+    job_token?: string;
   },
   env: GatewayEnv,
   authHeaders: Record<string, string>,
-  runtime: FailoverRuntimeOptions = {}
+  runtime: VideoJobRuntimeOptions = {}
 ): Promise<Response> {
-  const cached = getJobFromStore(jobId);
-  const envelope = decodeJobHandle(jobId);
   const fetchImpl = runtime.fetchFn ?? fetch;
   const nowFn = runtime.nowFn ?? Date.now;
-  const nowIso = new Date(nowFn()).toISOString();
+  const nowMs = nowFn();
+  const nowIso = new Date(nowMs).toISOString();
+  const effectiveToken = runtime.videoJobToken || body.job_token;
+  let tokenPayload: VideoJobTokenPayload | null = null;
+  if (effectiveToken && effectiveToken.trim().length > 0) {
+    tokenPayload = await verifySignedVideoJobToken(env, effectiveToken, jobId, nowMs);
+    if (!tokenPayload) {
+      return jobStateUnavailableResponse(jobId, authHeaders, "Invalid, expired, or tampered video job_token.");
+    }
+  }
+  const cached = getJobFromStore(jobId) ?? (await readJobFromKv(env, jobId));
+  const envelope = decodeJobHandle(jobId);
 
   const provider =
     (cached && cached.provider !== "carbon_storyboard" ? cached.provider : undefined) ??
+    (tokenPayload && tokenPayload.provider !== "carbon_storyboard" ? tokenPayload.provider : undefined) ??
     envelope?.p;
   if (!provider) {
-    return jsonResponse({ error: { message: "Draft job not found.", type: "not_found" } }, 404, authHeaders);
+    return jobStateUnavailableResponse(jobId, authHeaders);
   }
 
-  const durationSec = body.duration_sec ?? cached?.duration_sec ?? envelope?.dur ?? 10;
-  const aspectRatio = body.aspect_ratio ?? cached?.aspect_ratio ?? envelope?.ar ?? "16:9";
+  const durationSec = body.duration_sec ?? cached?.duration_sec ?? tokenPayload?.durationSec ?? envelope?.dur ?? 10;
+  const aspectRatio = body.aspect_ratio ?? cached?.aspect_ratio ?? tokenPayload?.aspectRatio ?? envelope?.ar ?? "16:9";
   const targetRes = normalizeResolutionForProvider(provider, body.target_resolution ?? "1080p");
   const cost = estimateVideoCost({
     provider,
@@ -904,7 +1214,7 @@ export async function handlePromoteVideoDraft(
       exp: submitted.expires_at
     });
 
-    const job: CarbonVideoJob = {
+    const promotedBase: CarbonVideoJob = {
       job_id: promotedId,
       provider,
       model_id: submitted.model_id,
@@ -922,7 +1232,10 @@ export async function handlePromoteVideoDraft(
       created_at: nowIso,
       updated_at: nowIso
     };
+    const jobToken = await issueSignedVideoJobToken(env, promotedBase, nowMs, false);
+    const job: CarbonVideoJob = jobToken ? { ...promotedBase, job_token: jobToken } : promotedBase;
     setJobInStore(promotedId, job);
+    await writeJobToKv(env, job);
     return jsonResponse(job, 202, authHeaders);
   } catch (err) {
     const msg = redactSecrets(err instanceof Error ? err.message : String(err), collectAllConfiguredSecrets(env));
@@ -1004,35 +1317,43 @@ export async function handleAuditVideoJob(
 
 export async function handleCancelVideoJob(
   jobId: string,
-  _env: GatewayEnv,
+  env: GatewayEnv,
   authHeaders: Record<string, string>,
-  runtime: FailoverRuntimeOptions = {}
+  runtime: VideoJobRuntimeOptions = {}
 ): Promise<Response> {
   const nowFn = runtime.nowFn ?? Date.now;
-  const nowIso = new Date(nowFn()).toISOString();
-  const cached = getJobFromStore(jobId);
+  const nowMs = nowFn();
+  const nowIso = new Date(nowMs).toISOString();
+
+  let tokenPayload: VideoJobTokenPayload | null = null;
+  if (runtime.videoJobToken && runtime.videoJobToken.trim().length > 0) {
+    tokenPayload = await verifySignedVideoJobToken(env, runtime.videoJobToken, jobId, nowMs);
+    if (!tokenPayload) {
+      return jobStateUnavailableResponse(jobId, authHeaders, "Invalid, expired, or tampered video job_token.");
+    }
+  }
+
+  const cached = getJobFromStore(jobId) ?? (await readJobFromKv(env, jobId));
   const envelope = decodeJobHandle(jobId);
-  if (!cached && !envelope) {
-    return jsonResponse(
-      { error: { message: `Video job '${jobId}' not found.`, type: "not_found" } },
-      404,
-      authHeaders
-    );
+  if (!cached && !envelope && !tokenPayload) {
+    return jobStateUnavailableResponse(jobId, authHeaders);
   }
 
   const cancelledTokenSeed = await sha256Hex(`cancelled:${jobId}:${nowIso}`);
   const cancelledJobToken = `cjtx_${cancelledTokenSeed.slice(0, 24)}`;
 
-  const baseCancelled: CarbonVideoJob = cached
+  const recoveredFromToken = tokenPayload ? reconstructJobFromToken(tokenPayload, nowIso) : undefined;
+  const sourceJob = cached ?? recoveredFromToken;
+  const baseCancelled: CarbonVideoJob = sourceJob
     ? {
-        ...cached,
+        ...sourceJob,
         status: "CANCELLED",
         updated_at: nowIso,
-        metadata: { ...(cached.metadata ?? {}), cancelled_by_user: true }
+        metadata: { ...(sourceJob.metadata ?? {}), cancelled_by_user: true }
       }
     : buildCancelledFallbackJob(jobId, envelope!, nowIso);
 
-  const cancelledJob: CarbonVideoJob = {
+  const cancelledBase: CarbonVideoJob = {
     ...baseCancelled,
     cancelled_job_token: cancelledJobToken,
     metadata: {
@@ -1041,9 +1362,14 @@ export async function handleCancelVideoJob(
       cross_isolate_cache_hit: false
     }
   };
+  const refreshedToken = await issueSignedVideoJobToken(env, cancelledBase, nowMs, false);
+  const cancelledJob: CarbonVideoJob = refreshedToken
+    ? { ...cancelledBase, job_token: refreshedToken }
+    : cancelledBase;
 
   setJobInStore(jobId, cancelledJob);
   await persistCancellationMarker(cancelledJob);
+  await writeJobToKv(env, cancelledJob);
   return jsonResponse(cancelledJob, 200, authHeaders);
 }
 

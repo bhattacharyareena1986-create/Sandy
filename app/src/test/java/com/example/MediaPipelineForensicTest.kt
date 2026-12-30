@@ -89,11 +89,11 @@ class MediaPipelineForensicTest {
         assertArrayEquals(original, ImageProviderRouter.extractGeminiGenerateContentImageBytes(snakeJson))
 
         assertEquals(
-            listOf("gemini-nano-banana-3", "gemini-3-pro-image", "gemini-3.1-flash-image", "gemini-3.1-flash-lite-image", "gemini-2.5-flash-image"),
+            listOf("gemini-3-pro-image", "gemini-3.1-flash-image", "gemini-3.1-flash-lite-image", "gemini-2.5-flash-image"),
             ImageProviderRouter.geminiModelChainFor(ThinkingLevelOption.HIGH)
         )
         assertEquals(
-            listOf("gemini-nano-banana-3", "gemini-3.1-flash-image", "gemini-3.1-flash-lite-image", "gemini-2.5-flash-image"),
+            listOf("gemini-3.1-flash-image", "gemini-3.1-flash-lite-image", "gemini-2.5-flash-image"),
             ImageProviderRouter.geminiModelChainFor(ThinkingLevelOption.NORMAL)
         )
         assertFalse(

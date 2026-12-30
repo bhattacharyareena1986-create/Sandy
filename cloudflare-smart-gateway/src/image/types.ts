@@ -178,6 +178,8 @@ export interface ImageCostBreakdown {
   image_count: number;
   unit_cost_usd: number;
   estimated_cost_usd: number;
+  estimated_neurons?: number;
+  daily_neuron_quota_pct?: number;
   billing_notes: string;
   retention_warning?: string;
 }
@@ -286,6 +288,7 @@ export interface ImageGenerateRequestBody extends ImagePlanRequestBody {
   free_only?: boolean;
   blueprint?: CarbonImageBlueprint;
   compare_models?: string[];
+  compare_mode?: boolean;
 }
 
 export interface ImageEditRequestBody {
