@@ -157,7 +157,91 @@ export async function runImageQaAudit(
     defects.push("Expected RGBA transparency channel, but returned opaque RGB/JPEG raster.");
   }
 
-  // 3. Multimodal Vision evaluation if configured and binary image valid
+  // 3a. Workers AI Moondream 3.1-9B-A2B Vision QA & Pointing (Tier 0 free when available)
+  if (header.valid && body.image_base64 && env.AI && typeof env.AI.run === "function") {
+    try {
+      const cleanB64 = body.image_base64.trim().replace(/^data:[^;]+;base64,/, "");
+      const moondreamRaw = await env.AI.run("@cf/moondream/moondream3.1-9B-A2B", {
+        prompt:
+          `Audit image vs prompt "${body.original_prompt}". ` +
+          (body.exact_text ? `Verify verbatim text "${body.exact_text}". ` : "") +
+          `Output JSON: {"subject_clarity":0-100,"anatomy_accuracy":0-100,"typography_accuracy":0-100,"composition_lighting":0-100,"style_consistency":0-100,"defects":[],"detected_objects":[{"label":"...","box":[0,0,1,1]}],"surgical_correction_prompt":null,"summary":"..."}`,
+        image: cleanB64
+      });
+      const rawText =
+        typeof moondreamRaw === "string"
+          ? moondreamRaw
+          : moondreamRaw && typeof moondreamRaw === "object"
+            ? String(
+                (moondreamRaw as Record<string, unknown>).description ??
+                  (moondreamRaw as Record<string, unknown>).response ??
+                  (moondreamRaw as Record<string, unknown>).answer ??
+                  ""
+              )
+            : "";
+      const s = rawText.indexOf("{");
+      const e = rawText.lastIndexOf("}");
+      if (s >= 0 && e > s) {
+        const parsed = JSON.parse(rawText.slice(s, e + 1)) as Partial<{
+          subject_clarity: number;
+          anatomy_accuracy: number;
+          typography_accuracy: number;
+          composition_lighting: number;
+          style_consistency: number;
+          defects: string[];
+          detected_objects: Array<{ label: string; box?: [number, number, number, number] }>;
+          surgical_correction_prompt: string | null;
+          summary: string;
+        }>;
+        const sc = clamp(parsed.subject_clarity, 88);
+        const aa = clamp(parsed.anatomy_accuracy, 88);
+        const ta = clamp(parsed.typography_accuracy, nonLatinDetected ? 74 : 88);
+        const cl = clamp(parsed.composition_lighting, 87);
+        const st = clamp(parsed.style_consistency, 89);
+        const trans = body.expect_transparent ? (header.hasAlpha ? 95 : 35) : 92;
+        const overall = Math.round((sc + aa + ta + cl + st + trans) / 6);
+        const modelDefects = Array.isArray(parsed.defects)
+          ? parsed.defects.map(String).filter(Boolean).slice(0, 6)
+          : [];
+        const corr =
+          typeof parsed.surgical_correction_prompt === "string" && parsed.surgical_correction_prompt.trim()
+            ? parsed.surgical_correction_prompt.trim()
+            : undefined;
+        return {
+          auditor_mode: "LIVE_MULTIMODAL_VISION",
+          binary_valid: header.valid,
+          mime_type: header.mime,
+          width: header.width,
+          height: header.height,
+          has_alpha_channel: header.hasAlpha,
+          overall_score: overall,
+          sub_scores: {
+            subject_clarity: sc,
+            anatomy_accuracy: aa,
+            typography_accuracy: ta,
+            composition_lighting: cl,
+            style_consistency: st,
+            transparency_or_svg_integrity: trans
+          },
+          non_latin_text_detected: nonLatinDetected,
+          recommend_android_canvas_overlay: nonLatinDetected && ta < 86,
+          defects: [...defects, ...modelDefects],
+          surgical_correction_prompt: overall < 84 ? corr : undefined,
+          recommended_correction_mode:
+            nonLatinDetected && ta < 86 ? "canvas_text_overlay" : corr && overall < 84 ? "inpaint_mask" : undefined,
+          detected_objects: Array.isArray(parsed.detected_objects) ? parsed.detected_objects.slice(0, 12) : undefined,
+          summary:
+            typeof parsed.summary === "string" && parsed.summary.trim()
+              ? parsed.summary.trim()
+              : `Moondream 3.1 Vision QA score ${overall}/100.`
+        };
+      }
+    } catch {
+      // Fall through cleanly to free multimodal chat or deterministic audit
+    }
+  }
+
+  // 3b. Multimodal Vision evaluation if configured and binary image valid
   const configured = listConfiguredProviders(env);
   if (header.valid && body.image_base64 && configured.length > 0) {
     try {

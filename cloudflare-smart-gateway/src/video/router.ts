@@ -16,24 +16,78 @@ import type {
   VideoResolutionTier
 } from "./types.js";
 
+export type VideoCircuitFailureClass = "QUOTA_EXHAUSTED" | "DEPRECATED_OR_GONE" | "TRANSIENT";
+
+export interface VideoCircuitState {
+  count: number;
+  openUntilMs: number;
+  failureClass: VideoCircuitFailureClass;
+  reason?: string;
+}
+
+export function classifyVideoUpstreamFailure(err: unknown, httpStatus?: number): VideoCircuitFailureClass {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  const lower = msg.toLowerCase();
+  if (
+    httpStatus === 429 ||
+    httpStatus === 402 ||
+    /\b(429|402|resource_exhausted|insufficient_quota|credits_depleted|monthly credits exceeded|quota|rate_limit|rate limit|billing|balance)\b/i.test(lower)
+  ) {
+    return "QUOTA_EXHAUSTED";
+  }
+  if (
+    httpStatus === 404 ||
+    httpStatus === 410 ||
+    /\b(404|410|model not found|deprecated|shut down|gone|does not exist|upstream_model_unavailable)\b/i.test(lower)
+  ) {
+    return "DEPRECATED_OR_GONE";
+  }
+  return "TRANSIENT";
+}
+
 class VideoProviderCircuitBreaker {
-  private readonly failures = new Map<VideoProviderId, { count: number; openUntilMs: number }>();
+  private readonly failures = new Map<VideoProviderId, VideoCircuitState>();
+
+  getState(provider: VideoProviderId, nowMs: number): VideoCircuitState | null {
+    const state = this.failures.get(provider);
+    if (!state || state.openUntilMs <= nowMs) return null;
+    return state;
+  }
 
   isOpen(provider: VideoProviderId, nowMs: number): boolean {
-    const state = this.failures.get(provider);
-    if (!state) return false;
-    return state.openUntilMs > nowMs;
+    return this.getState(provider, nowMs) !== null;
+  }
+
+  isQuotaExhausted(provider: VideoProviderId, nowMs: number): boolean {
+    return this.getState(provider, nowMs)?.failureClass === "QUOTA_EXHAUSTED";
   }
 
   recordSuccess(provider: VideoProviderId): void {
     this.failures.delete(provider);
   }
 
-  recordFailure(provider: VideoProviderId, nowMs: number): void {
+  recordFailure(
+    provider: VideoProviderId,
+    nowMs: number,
+    failureClass: VideoCircuitFailureClass = "TRANSIENT",
+    options?: { retryAfterMs?: number | null; reason?: string }
+  ): void {
     const prev = this.failures.get(provider)?.count ?? 0;
     const count = prev + 1;
-    const cooldownMs = count >= 2 ? 120_000 : 15_000;
-    this.failures.set(provider, { count, openUntilMs: nowMs + cooldownMs });
+    let cooldownMs: number;
+    if (failureClass === "QUOTA_EXHAUSTED") {
+      cooldownMs = options?.retryAfterMs ?? (count >= 2 ? 3_600_000 : 900_000);
+    } else if (failureClass === "DEPRECATED_OR_GONE") {
+      cooldownMs = 24 * 3_600_000;
+    } else {
+      cooldownMs = count >= 2 ? 120_000 : 15_000;
+    }
+    this.failures.set(provider, {
+      count,
+      openUntilMs: nowMs + cooldownMs,
+      failureClass,
+      reason: options?.reason
+    });
   }
 
   clear(): void {
@@ -254,7 +308,7 @@ export function buildVideoProviderCatalog(env: GatewayEnv): VideoProviderCatalog
     {
       provider: "runway",
       display_name: "Runway Gen-4.5",
-      model_id: "gen-4.5",
+      model_id: "gen4.5",
       secret_env_name: "RUNWAY_API_KEY",
       configured: hasConfiguredPaidVideoSecret(env, "runway"),
       min_duration_sec: 4,
@@ -291,20 +345,29 @@ export function buildVideoProviderCatalog(env: GatewayEnv): VideoProviderCatalog
     runway: env.RUNWAY_MODEL_ID?.trim()
   };
 
+  const nowMs = Date.now();
   return entries.map((entry) => {
     const override = envModelOverrides[entry.provider];
     const effectiveModelId = override && override.length > 0 ? override : entry.model_id;
     const isSlugVerified = Boolean(override && override.length > 0) || !unverifiedPreviewSlugs.has(effectiveModelId);
+    const quotaOpen = sharedVideoCircuitBreaker.isQuotaExhausted(entry.provider, nowMs);
     const availabilityStatus: VideoProviderCatalogEntry["availability_status"] = !entry.configured
       ? "UNAVAILABLE_UNCONFIGURED"
-      : isSlugVerified
-        ? "CONFIGURED_READY"
-        : "UNVERIFIED_PREVIEW_SLUG";
+      : quotaOpen
+        ? "UNAVAILABLE_UNCONFIGURED"
+        : isSlugVerified
+          ? "CONFIGURED_READY"
+          : "UNVERIFIED_PREVIEW_SLUG";
     return {
       ...entry,
       model_id: effectiveModelId,
       model_slug_verified: isSlugVerified,
-      availability_status: availabilityStatus
+      availability_status: availabilityStatus,
+      readiness_state: quotaOpen
+        ? "QUOTA_EXHAUSTED"
+        : entry.configured
+          ? "CONFIGURED_LIVE"
+          : "BYOK_REQUIRES_KEY"
     };
   });
 }

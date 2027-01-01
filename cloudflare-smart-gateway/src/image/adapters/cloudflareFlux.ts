@@ -12,7 +12,7 @@
 import { buildFlux2MultipartInput, detectImageMimeFromBytes, readImageDimensionsFromBytes, sanitizePromptForModel, toBase64AndBytes } from "../../images.js";
 import type { GatewayEnv } from "../../providers.js";
 import type { GeneratedImageArtifact } from "../types.js";
-import { resolveDimensionsForAspect, stripDataUri, type ImageAdapterGenerateParams, type ImageAdapterResult } from "./adapterTypes.js";
+import { resolveDimensionsForAspect, stripDataUri, type ImageAdapterEditParams, type ImageAdapterGenerateParams, type ImageAdapterResult } from "./adapterTypes.js";
 import { estimateCloudflareImageNeurons } from "../costEstimator.js";
 
 const SCHNELL_FALLBACK_MODEL = "@cf/black-forest-labs/flux-1-schnell";
@@ -91,14 +91,16 @@ function buildPayloadForModel(
       steps
     };
   }
-  // @cf/leonardo/lucid-origin or phoenix-1.0
+  // @cf/leonardo/lucid-origin or phoenix-1.0 (supports negative_prompt)
+  const neg = params.negativePrompt?.trim();
   return {
     prompt: sanitizedPrompt,
     width,
     height,
     guidance: params.guidance ?? 6.5,
     num_steps: Math.max(8, Math.min(35, params.steps ?? 24)),
-    seed: iterSeed
+    seed: iterSeed,
+    ...(neg ? { negative_prompt: neg.slice(0, 600) } : {})
   };
 }
 
@@ -116,7 +118,7 @@ export async function generateWithCloudflareFlux(
   const refs = params.references
     .filter((r) => r.role !== "mask" && r.image_base64)
     .map((r) => stripDataUri(r.image_base64!))
-    .slice(0, 4);
+    .slice(0, 10);
 
   const artifacts: GeneratedImageArtifact[] = [];
   let activeModel = requestedModel;
@@ -201,6 +203,96 @@ export async function generateWithCloudflareFlux(
       used_multipart_formdata: activeModel.includes("flux-2"),
       original_requested_model: requestedModel,
       ...(fallbackModelUsed ? { fallback_model_used: fallbackModelUsed, fallback_reason: fallbackReason } : {})
+    }
+  };
+}
+
+export const DREAMSHAPER_INPAINT_MODEL = "@cf/lykon/dreamshaper-8-lcm";
+
+function decodeMaskBytesToGrayscale(maskB64: string): number[] {
+  const cleaned = stripDataUri(maskB64);
+  if (!cleaned) return [];
+  try {
+    const bin = atob(cleaned);
+    const out = new Array<number>(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i) & 0xff;
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export async function inpaintWithDreamShaperLcm(
+  env: GatewayEnv,
+  params: ImageAdapterEditParams
+): Promise<ImageAdapterResult> {
+  if (!env.AI || typeof env.AI.run !== "function") {
+    throw new Error("Cloudflare Workers AI binding (env.AI) is not attached.");
+  }
+  const baseClean = stripDataUri(params.baseImageBase64);
+  const maskGray =
+    Array.isArray(params.maskGrayscale) && params.maskGrayscale.length > 0
+      ? params.maskGrayscale.map((v) => Math.max(0, Math.min(255, Math.round(v))))
+      : params.maskImageBase64
+        ? decodeMaskBytesToGrayscale(params.maskImageBase64)
+        : [];
+  const strength =
+    typeof params.strength === "number" && Number.isFinite(params.strength)
+      ? Math.max(0.1, Math.min(1.0, params.strength))
+      : 0.78;
+  const neg = params.negativePrompt?.trim();
+  const payload: Record<string, unknown> = {
+    prompt: sanitizePromptForModel(params.prompt, DREAMSHAPER_INPAINT_MODEL),
+    image_b64: baseClean,
+    mask: maskGray,
+    strength,
+    ...(neg ? { negative_prompt: neg.slice(0, 600) } : {})
+  };
+
+  let raw: unknown;
+  try {
+    raw = await env.AI.run(DREAMSHAPER_INPAINT_MODEL, payload);
+  } catch (err) {
+    if (isCloudflareNeuronExhaustionError(err)) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new CloudflareNeuronsExhaustedError(
+        DREAMSHAPER_INPAINT_MODEL,
+        `Cloudflare Workers AI daily 10,000 Neurons quota exhausted (${msg.slice(0, 180)}). Resets at 00:00 UTC.`
+      );
+    }
+    throw err;
+  }
+  const decoded = await extractBytesAndB64(raw);
+  if (!decoded) {
+    throw new Error("Workers AI DreamShaper 8 LCM inpaint returned empty image bytes.");
+  }
+  const neuronEst = estimateCloudflareImageNeurons({
+    modelId: DREAMSHAPER_INPAINT_MODEL,
+    width: decoded.width ?? 1024,
+    height: decoded.height ?? 1024,
+    imageCount: 1,
+    hasInputReferenceImage: true
+  });
+  return {
+    provider: "cloudflare_flux",
+    model_id: DREAMSHAPER_INPAINT_MODEL,
+    artifacts: [
+      {
+        index: 0,
+        mime_type: decoded.mime,
+        b64_json: decoded.b64,
+        width: decoded.width ?? 1024,
+        height: decoded.height ?? 1024
+      }
+    ],
+    request_metadata: {
+      tier: "tier_0_free",
+      cost_usd: 0,
+      estimated_neurons: neuronEst.estimated_neurons,
+      daily_neuron_quota_pct: neuronEst.estimated_daily_quota_pct,
+      inpaint_model: DREAMSHAPER_INPAINT_MODEL,
+      mask_samples: maskGray.length,
+      strength
     }
   };
 }

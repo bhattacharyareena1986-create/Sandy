@@ -211,6 +211,7 @@ fun CarbonImageRoutingBar(
                 CarbonImageRoutingMode.RECRAFT_V4_1 -> "recraft"
                 CarbonImageRoutingMode.META_MUSE_IMAGE_2 -> "meta_muse_image"
                 CarbonImageRoutingMode.KLING_IMAGE_4 -> "kling_image"
+                CarbonImageRoutingMode.SEEDREAM_5_5 -> "seedream"
                 else -> "cloudflare_flux"
             }
             val isReady = configuredMap[providerId] ?: !mode.isPaidTier
@@ -354,6 +355,7 @@ fun CarbonImageReferenceTray(
     references: List<CarbonImageReference>,
     onCycleRole: (String) -> Unit,
     onRemove: (String) -> Unit,
+    maxReferences: Int = 10,
     modifier: Modifier = Modifier
 ) {
     if (references.isEmpty()) return
@@ -361,10 +363,25 @@ fun CarbonImageReferenceTray(
         modifier = modifier
             .fillMaxWidth()
             .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 12.dp, vertical = 2.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
+            .padding(horizontal = 12.dp, vertical = 2.dp)
+            .testTag("carbon_image_reference_tray"),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        references.forEach { ref ->
+        Surface(
+            color = MaterialTheme.colorScheme.secondaryContainer,
+            shape = RoundedCornerShape(999.dp),
+            modifier = Modifier.testTag("carbon_image_ref_count_badge")
+        ) {
+            Text(
+                text = "Refs ${references.size}/$maxReferences",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+            )
+        }
+        references.take(maxReferences).forEach { ref ->
             Surface(
                 color = MaterialTheme.colorScheme.primaryContainer,
                 shape = RoundedCornerShape(999.dp),
@@ -372,14 +389,16 @@ fun CarbonImageReferenceTray(
                     .clip(RoundedCornerShape(999.dp))
                     .clickable { onCycleRole(ref.id) }
                     .minimumInteractiveComponentSize()
+                    .testTag("carbon_image_ref_chip_${ref.id}")
             ) {
                 Row(
                     modifier = Modifier.padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
+                    val subjectTag = if (!ref.subjectId.isNullOrBlank()) " [ID]" else ""
                     Text(
-                        text = "${ref.role.displayLabel}: ${ref.label ?: "Ref"}",
+                        text = "${ref.role.displayLabel}$subjectTag: ${ref.label ?: "Ref"}",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.primary,
                         maxLines = 1,
@@ -543,6 +562,8 @@ fun CarbonImageQaAndHandoffStrip(
     onApplyCanvasTextOverlay: (String) -> Unit,
     onSaveSubjectSheet: () -> Unit,
     onAnimateInVideoStudio: () -> Unit,
+    onInspectQa: () -> Unit = {},
+    onSurgicalRefine: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -551,17 +572,36 @@ fun CarbonImageQaAndHandoffStrip(
     ) {
         if (qa != null) {
             Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(onClick = onInspectQa)
+                    .minimumInteractiveComponentSize()
+                    .padding(vertical = 2.dp)
+                    .testTag("carbon_image_qa_summary_row"),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(Icons.Outlined.Verified, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(14.dp))
+                Icon(Icons.Outlined.Verified, contentDescription = "Inspect Vision QA", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(14.dp))
                 Text(
-                    text = "Vision QA ${qa.overallScore}/100 • ${qa.summary}",
+                    text = "Vision QA ${qa.overallScore}/100 (${qa.detectedObjects.size} boxes) • ${qa.summary}",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary,
                     maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
+            }
+            if (!qa.surgicalCorrectionPrompt.isNullOrBlank()) {
+                OutlinedButton(
+                    onClick = { onSurgicalRefine(qa.surgicalCorrectionPrompt) },
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    modifier = Modifier.minimumInteractiveComponentSize().testTag("carbon_image_surgical_refine_button")
+                ) {
+                    Icon(Icons.Outlined.AutoFixHigh, contentDescription = null, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text(stringResource(R.string.image_surgical_refine_cta), style = MaterialTheme.typography.labelSmall)
+                }
             }
             if ((qa.recommendAndroidCanvasOverlay || qa.nonLatinTextDetected) && exactText.isNotBlank()) {
                 OutlinedButton(

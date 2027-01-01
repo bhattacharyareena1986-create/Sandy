@@ -10,6 +10,7 @@ import { handleChatCompletionsWithFailover, type FailoverRuntimeOptions } from "
 import { listConfiguredProviders, type GatewayEnv } from "../providers.js";
 import { classifyImageIntent } from "./intent.js";
 import { compileProviderPrompts } from "./promptCompiler.js";
+import { detectIndicScript, translateIndicPromptToEnglish } from "./translator.js";
 import { buildTypographyLayoutPlan } from "./typography.js";
 import {
   buildSymmetricThinkingTrace,
@@ -164,20 +165,32 @@ function buildDeterministicBlueprint(body: ImagePlanRequestBody): CarbonImageBlu
     }
   ];
 
+  const negativeList = body.negative_prompt?.trim()
+    ? [
+        ...body.negative_prompt
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean),
+        "deformed hands",
+        "extra limbs",
+        "warped anatomy"
+      ].filter((v, idx, arr) => arr.indexOf(v) === idx)
+    : [
+        "deformed hands",
+        "extra limbs",
+        "warped anatomy",
+        "gibberish watermark text",
+        "muddy over-sharpened halo"
+      ];
+
   const materialLighting: MaterialLightingPlan = {
     materials: isGraphic
       ? ["Crisp vector matte ink", "Subtle tonal gradient", "High-contrast typography edges"]
       : ["Tactile organic micro-grain", "Realistic specular highlights", "Subsurface depth"],
-    lighting_rig: "Sculpted 45deg key light paired with cool atmospheric rim separation",
-    lens_and_sensor: cameraFraming,
+    lighting_rig: body.structured_prompt?.lighting?.trim() || "Sculpted 45deg key light paired with cool atmospheric rim separation",
+    lens_and_sensor: body.structured_prompt?.lens?.trim() || cameraFraming,
     micro_texture_cues: ["Zero plastic smoothing", "Authentic surface pores/weave/grain"],
-    negative_constraints: [
-      "deformed hands",
-      "extra limbs",
-      "warped anatomy",
-      "gibberish watermark text",
-      "muddy over-sharpened halo"
-    ]
+    negative_constraints: negativeList
   };
 
   const masterPromptEn =
@@ -192,7 +205,9 @@ function buildDeterministicBlueprint(body: ImagePlanRequestBody): CarbonImageBlu
     sceneGraph,
     subjects,
     materialLighting,
-    typography
+    typography,
+    brandHexColors: body.brand_hex_colors,
+    structuredPrompt: body.structured_prompt
   });
 
   const directorPlan =
@@ -248,7 +263,31 @@ export async function runVisualThinkingDirector(
   env: GatewayEnv,
   runtime: FailoverRuntimeOptions = {}
 ): Promise<CarbonImageBlueprint> {
-  const baseline = buildDeterministicBlueprint(body);
+  let baseline = buildDeterministicBlueprint(body);
+  const indicDetected = detectIndicScript(body.prompt);
+  if (indicDetected) {
+    const tr = await translateIndicPromptToEnglish(body.prompt, env, {
+      preserveExactText: body.exact_text
+    });
+    if (tr.was_translated && tr.translated_text) {
+      const translatedMaster = `${tr.translated_text}. ${baseline.creative_brief.style_direction}. ${baseline.creative_brief.camera_framing}.`;
+      baseline = {
+        ...baseline,
+        master_prompt_en: translatedMaster,
+        compiled_prompts: compileProviderPrompts({
+          masterPromptEn: translatedMaster,
+          thinkingMode: baseline.thinking_mode,
+          intent: baseline.intent,
+          sceneGraph: baseline.scene_graph,
+          subjects: baseline.subjects,
+          materialLighting: baseline.material_lighting,
+          typography: baseline.typography,
+          brandHexColors: body.brand_hex_colors,
+          structuredPrompt: body.structured_prompt
+        })
+      };
+    }
+  }
   const configured = listConfiguredProviders(env);
   if (configured.length === 0) {
     return baseline;
@@ -338,7 +377,9 @@ export async function runVisualThinkingDirector(
       sceneGraph: baseline.scene_graph,
       subjects: baseline.subjects,
       materialLighting,
-      typography: baseline.typography
+      typography: baseline.typography,
+      brandHexColors: body.brand_hex_colors,
+      structuredPrompt: body.structured_prompt
     });
 
     const resolvedDirectorPlan =

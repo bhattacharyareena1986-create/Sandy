@@ -34,10 +34,15 @@ data class CameraUniformState(
     val shakeIntensity: Float = 0f
 ) {
     companion object {
-        fun forMotion(motion: CameraMotion, progress: Float, audioRms: Float): CameraUniformState {
+        fun forMotion(
+            motion: CameraMotion,
+            progress: Float,
+            audioRms: Float,
+            shakeMultiplier: Float = 1f
+        ): CameraUniformState {
             val t = progress.coerceIn(0f, 1f)
             val smooth = t * t * (3f - 2f * t)
-            return when (motion) {
+            val base = when (motion) {
                 CameraMotion.DOLLY_IN -> CameraUniformState(
                     offsetX = (smooth - 0.5f) * 0.08f,
                     offsetY = sin(t * PI).toFloat() * 0.03f,
@@ -52,14 +57,14 @@ data class CameraUniformState(
                     tilt = (0.5f - smooth) * 0.012f,
                     shakeIntensity = audioRms * 0.1f
                 )
-                CameraMotion.PAN_LEFT -> CameraUniformState(
+                CameraMotion.PAN_LEFT, CameraMotion.TRUCK_LEFT -> CameraUniformState(
                     offsetX = 0.25f - smooth * 0.5f,
                     offsetY = sin(t * PI).toFloat() * 0.02f,
                     zoom = 1.08f,
                     tilt = -0.01f,
                     shakeIntensity = 0.04f
                 )
-                CameraMotion.PAN_RIGHT -> CameraUniformState(
+                CameraMotion.PAN_RIGHT, CameraMotion.TRUCK_RIGHT -> CameraUniformState(
                     offsetX = -0.25f + smooth * 0.5f,
                     offsetY = sin(t * PI).toFloat() * 0.02f,
                     zoom = 1.08f,
@@ -73,7 +78,28 @@ data class CameraUniformState(
                     tilt = sin(t * 2f * PI).toFloat() * 0.02f,
                     shakeIntensity = 0.05f
                 )
-                CameraMotion.HANDHELD_BREATHE -> CameraUniformState(
+                CameraMotion.ORBIT_360 -> CameraUniformState(
+                    offsetX = sin(t * 2f * PI).toFloat() * 0.42f,
+                    offsetY = cos(t * 2f * PI).toFloat() * 0.16f,
+                    zoom = 1.10f + sin(t * 2f * PI).toFloat() * 0.06f,
+                    tilt = sin(t * 2f * PI).toFloat() * 0.045f,
+                    shakeIntensity = 0.06f
+                )
+                CameraMotion.DUTCH_TILT -> CameraUniformState(
+                    offsetX = (smooth - 0.5f) * 0.10f,
+                    offsetY = (smooth - 0.5f) * 0.04f,
+                    zoom = 1.12f,
+                    tilt = -0.11f + smooth * 0.22f,
+                    shakeIntensity = 0.08f + audioRms * 0.12f
+                )
+                CameraMotion.CRANE_UP -> CameraUniformState(
+                    offsetX = 0f,
+                    offsetY = 0.26f - smooth * 0.52f,
+                    zoom = 1.12f - smooth * 0.08f,
+                    tilt = (smooth - 0.5f) * 0.02f,
+                    shakeIntensity = 0.03f
+                )
+                CameraMotion.HANDHELD_BREATHE, CameraMotion.HANDHELD -> CameraUniformState(
                     offsetX = sin(t * 4.5f).toFloat() * 0.12f,
                     offsetY = cos(t * 3.2f).toFloat() * 0.10f,
                     zoom = 1.04f + sin(t * 2.0f).toFloat() * 0.025f,
@@ -88,6 +114,7 @@ data class CameraUniformState(
                     shakeIntensity = 0f
                 )
             }
+            return base.copy(shakeIntensity = (base.shakeIntensity * shakeMultiplier).coerceIn(0f, 1.5f))
         }
     }
 }
@@ -140,6 +167,12 @@ class ChronosEs3VfxRenderer : AutoCloseable {
     private var uChromaticAberration = -1
     private var uVignette = -1
     private var uLutPreset = -1
+    private var uExposure = -1
+    private var uContrast = -1
+    private var uBrushCenter = -1
+    private var uBrushFlow = -1
+    private var uBrushRadius = -1
+    private var uBrushStrength = -1
 
     fun renderStillBitmap(
         colorBitmap: Bitmap,
@@ -149,7 +182,9 @@ class ChronosEs3VfxRenderer : AutoCloseable {
         timeSec: Float = 0f,
         subtitleText: String? = null,
         outWidth: Int = colorBitmap.width,
-        outHeight: Int = colorBitmap.height
+        outHeight: Int = colorBitmap.height,
+        motionBrush: MotionBrushFlow = MotionBrushFlow(),
+        customOverlayBitmap: Bitmap? = null
     ): Bitmap {
         val targetW = outWidth.coerceIn(64, 2560)
         val targetH = outHeight.coerceIn(64, 2560)
@@ -163,7 +198,9 @@ class ChronosEs3VfxRenderer : AutoCloseable {
                 timeSec = timeSec,
                 subtitleText = subtitleText,
                 width = targetW,
-                height = targetH
+                height = targetH,
+                motionBrush = motionBrush,
+                customOverlayBitmap = customOverlayBitmap
             )
             readPixelsBitmap(targetW, targetH)
         }.getOrNull()
@@ -175,7 +212,8 @@ class ChronosEs3VfxRenderer : AutoCloseable {
             cameraState = cameraState,
             subtitleText = subtitleText,
             outWidth = targetW,
-            outHeight = targetH
+            outHeight = targetH,
+            customOverlayBitmap = customOverlayBitmap
         )
     }
 
@@ -212,7 +250,9 @@ class ChronosEs3VfxRenderer : AutoCloseable {
         cameraState: CameraUniformState,
         timeSec: Float,
         presentationTimeNs: Long,
-        subtitleText: String? = null
+        subtitleText: String? = null,
+        motionBrush: MotionBrushFlow = MotionBrushFlow(),
+        customOverlayBitmap: Bitmap? = null
     ) {
         val disp = eglDisplay
         val surf = eglSurface
@@ -225,7 +265,9 @@ class ChronosEs3VfxRenderer : AutoCloseable {
             timeSec = timeSec,
             subtitleText = subtitleText,
             width = currentWidth,
-            height = currentHeight
+            height = currentHeight,
+            motionBrush = motionBrush,
+            customOverlayBitmap = customOverlayBitmap
         )
         EGLExt.eglPresentationTimeANDROID(disp, surf, presentationTimeNs)
         EGL14.eglSwapBuffers(disp, surf)
@@ -341,6 +383,12 @@ class ChronosEs3VfxRenderer : AutoCloseable {
         uChromaticAberration = GLES30.glGetUniformLocation(prog, "uChromaticAberration")
         uVignette = GLES30.glGetUniformLocation(prog, "uVignette")
         uLutPreset = GLES30.glGetUniformLocation(prog, "uLutPreset")
+        uExposure = GLES30.glGetUniformLocation(prog, "uExposure")
+        uContrast = GLES30.glGetUniformLocation(prog, "uContrast")
+        uBrushCenter = GLES30.glGetUniformLocation(prog, "uBrushCenter")
+        uBrushFlow = GLES30.glGetUniformLocation(prog, "uBrushFlow")
+        uBrushRadius = GLES30.glGetUniformLocation(prog, "uBrushRadius")
+        uBrushStrength = GLES30.glGetUniformLocation(prog, "uBrushStrength")
 
         // Create quad VBO
         val quad = floatArrayOf(
@@ -382,7 +430,9 @@ class ChronosEs3VfxRenderer : AutoCloseable {
         timeSec: Float,
         subtitleText: String?,
         width: Int,
-        height: Int
+        height: Int,
+        motionBrush: MotionBrushFlow = MotionBrushFlow(),
+        customOverlayBitmap: Bitmap? = null
     ) {
         GLES30.glViewport(0, 0, width, height)
         GLES30.glClearColor(0f, 0f, 0f, 1f)
@@ -403,11 +453,14 @@ class ChronosEs3VfxRenderer : AutoCloseable {
         GLES30.glUniform1i(uDepthTex, 1)
         if (depthBitmap == null) safeDepth.recycle()
 
-        // Texture 2: Optional Burned Subtitle Overlay
+        // Texture 2: Custom Karaoke/Lottie/Watermark Overlay or Burned Subtitle Overlay
         val cleanSub = subtitleText?.trim()?.takeIf { it.isNotEmpty() && vfxConfig.burnSubtitles }
         GLES30.glActiveTexture(GLES30.GL_TEXTURE2)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, subtitleTexId)
-        if (cleanSub != null) {
+        if (customOverlayBitmap != null && !customOverlayBitmap.isRecycled) {
+            GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, customOverlayBitmap, 0)
+            GLES30.glUniform1f(uHasSubtitle, 1f)
+        } else if (cleanSub != null) {
             val subBmp = renderSubtitleBannerBitmap(cleanSub, width, height)
             GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, subBmp, 0)
             subBmp.recycle()
@@ -426,7 +479,10 @@ class ChronosEs3VfxRenderer : AutoCloseable {
         GLES30.glUniform2f(uCameraOffset, cameraState.offsetX, cameraState.offsetY)
         GLES30.glUniform1f(uZoom, cameraState.zoom)
         GLES30.glUniform1f(uTilt, cameraState.tilt)
-        GLES30.glUniform1f(uShakeIntensity, cameraState.shakeIntensity)
+        GLES30.glUniform1f(
+            uShakeIntensity,
+            (cameraState.shakeIntensity + vfxConfig.shakeIntensity * 0.5f).coerceIn(0f, 1.5f)
+        )
         GLES30.glUniform1f(uParallaxStrength, vfxConfig.parallaxStrength)
         GLES30.glUniform1f(uFocusDepth, vfxConfig.focusDepth)
         GLES30.glUniform1f(uBokehStrength, vfxConfig.bokehStrength)
@@ -441,6 +497,12 @@ class ChronosEs3VfxRenderer : AutoCloseable {
         GLES30.glUniform1f(uChromaticAberration, vfxConfig.chromaticAberration)
         GLES30.glUniform1f(uVignette, vfxConfig.vignette)
         GLES30.glUniform1i(uLutPreset, vfxConfig.lutPreset.id)
+        GLES30.glUniform1f(uExposure, vfxConfig.exposure)
+        GLES30.glUniform1f(uContrast, vfxConfig.contrast)
+        GLES30.glUniform2f(uBrushCenter, motionBrush.centerX, motionBrush.centerY)
+        GLES30.glUniform2f(uBrushFlow, motionBrush.vectorX, motionBrush.vectorY)
+        GLES30.glUniform1f(uBrushRadius, motionBrush.radius)
+        GLES30.glUniform1f(uBrushStrength, if (motionBrush.enabled && !motionBrush.pinStaticMask) motionBrush.strength else 0f)
 
         // Quad attributes
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vboId)
@@ -555,7 +617,8 @@ class ChronosEs3VfxRenderer : AutoCloseable {
             cameraState: CameraUniformState = CameraUniformState(),
             subtitleText: String? = null,
             outWidth: Int = colorBitmap.width,
-            outHeight: Int = colorBitmap.height
+            outHeight: Int = colorBitmap.height,
+            customOverlayBitmap: Bitmap? = null
         ): Bitmap {
             val w = outWidth.coerceIn(64, 2560)
             val h = outHeight.coerceIn(64, 2560)
@@ -616,11 +679,107 @@ class ChronosEs3VfxRenderer : AutoCloseable {
                 canvas.drawRect(0f, 0f, w.toFloat(), h.toFloat(), vigPaint)
             }
 
-            val cleanSub = subtitleText?.trim()?.takeIf { it.isNotEmpty() && vfxConfig.burnSubtitles }
-            if (cleanSub != null) {
-                val subOverlay = renderSubtitleBannerBitmap(cleanSub, w, h)
-                canvas.drawBitmap(subOverlay, 0f, 0f, null)
-                subOverlay.recycle()
+            if (customOverlayBitmap != null && !customOverlayBitmap.isRecycled) {
+                canvas.drawBitmap(customOverlayBitmap, null, RectF(0f, 0f, w.toFloat(), h.toFloat()), paint)
+            } else {
+                val cleanSub = subtitleText?.trim()?.takeIf { it.isNotEmpty() && vfxConfig.burnSubtitles }
+                if (cleanSub != null) {
+                    val subOverlay = renderSubtitleBannerBitmap(cleanSub, w, h)
+                    canvas.drawBitmap(subOverlay, 0f, 0f, null)
+                    subOverlay.recycle()
+                }
+            }
+            return out
+        }
+
+        /**
+         * **VID-10: 7-Mode Scene Transition Compositor** supporting Dissolve (0), Glitch Cut (1),
+         * Whip Pan (2), Film Burn (3), Ink Bleed (4), Zoom-Through (5), and Cross-Warp (6).
+         */
+        fun applyTransitionFrame(
+            fromBmp: Bitmap,
+            toBmp: Bitmap,
+            transitionModeIndex: Int,
+            progress: Float,
+            width: Int,
+            height: Int
+        ): Bitmap {
+            val t = progress.coerceIn(0f, 1f)
+            val w = width.coerceIn(64, 2560)
+            val h = height.coerceIn(64, 2560)
+            val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(out)
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+            val fullRect = RectF(0f, 0f, w.toFloat(), h.toFloat())
+
+            when (transitionModeIndex) {
+                1 -> { // Glitch Cut
+                    val base = if (t < 0.5f) fromBmp else toBmp
+                    canvas.drawBitmap(base, null, fullRect, paint)
+                    val slices = 6
+                    val sliceH = h / slices.toFloat()
+                    for (i in 0 until slices) {
+                        val shift = sin((t * 32f) + i * 2.1f) * w * 0.14f * (1f - kotlin.math.abs(t - 0.5f) * 2f)
+                        val src = if ((i + (t * 10).toInt()) % 2 == 0) toBmp else fromBmp
+                        canvas.save()
+                        canvas.clipRect(0f, i * sliceH, w.toFloat(), (i + 1) * sliceH)
+                        canvas.drawBitmap(src, null, RectF(shift, 0f, w + shift, h.toFloat()), paint)
+                        canvas.restore()
+                    }
+                }
+                2 -> { // Whip Pan
+                    val shift = t * w
+                    canvas.drawBitmap(fromBmp, null, RectF(-shift, 0f, w - shift, h.toFloat()), paint)
+                    canvas.drawBitmap(toBmp, null, RectF(w - shift, 0f, 2f * w - shift, h.toFloat()), paint)
+                }
+                3 -> { // Film Burn
+                    canvas.drawBitmap(fromBmp, null, fullRect, paint)
+                    paint.alpha = (t * 255).toInt().coerceIn(0, 255)
+                    canvas.drawBitmap(toBmp, null, fullRect, paint)
+                    val glowAlpha = (sin(t * PI).toFloat() * 195).toInt().coerceIn(0, 210)
+                    val burnPaint = Paint().apply {
+                        shader = android.graphics.RadialGradient(
+                            w * (0.25f + t * 0.5f), h * 0.45f, w * 0.85f,
+                            intArrayOf(Color.argb(glowAlpha, 255, 195, 90), Color.TRANSPARENT),
+                            floatArrayOf(0f, 1f),
+                            Shader.TileMode.CLAMP
+                        )
+                    }
+                    canvas.drawRect(fullRect, burnPaint)
+                }
+                4 -> { // Ink Bleed
+                    canvas.drawBitmap(fromBmp, null, fullRect, paint)
+                    val radius = (t * 1.15f) * kotlin.math.hypot(w * 0.5, h * 0.5).toFloat()
+                    val path = android.graphics.Path().apply { addCircle(w * 0.5f, h * 0.5f, radius, android.graphics.Path.Direction.CW) }
+                    canvas.save()
+                    canvas.clipPath(path)
+                    canvas.drawBitmap(toBmp, null, fullRect, paint)
+                    canvas.restore()
+                }
+                5 -> { // Zoom-Through
+                    val sFrom = 1f + t * 0.55f
+                    val dfW = w * sFrom
+                    val dfH = h * sFrom
+                    canvas.drawBitmap(fromBmp, null, RectF((w - dfW) * 0.5f, (h - dfH) * 0.5f, (w + dfW) * 0.5f, (h + dfH) * 0.5f), paint)
+                    paint.alpha = (t * 255).toInt().coerceIn(0, 255)
+                    val sTo = 0.82f + t * 0.18f
+                    val dtW = w * sTo
+                    val dtH = h * sTo
+                    canvas.drawBitmap(toBmp, null, RectF((w - dtW) * 0.5f, (h - dtH) * 0.5f, (w + dtW) * 0.5f, (h + dtH) * 0.5f), paint)
+                }
+                6 -> { // Cross-Warp
+                    val splitY = h * t
+                    canvas.drawBitmap(fromBmp, null, fullRect, paint)
+                    canvas.save()
+                    canvas.clipRect(0f, 0f, w.toFloat(), splitY)
+                    canvas.drawBitmap(toBmp, null, fullRect, paint)
+                    canvas.restore()
+                }
+                else -> { // 0: Dissolve
+                    canvas.drawBitmap(fromBmp, null, fullRect, paint)
+                    paint.alpha = (t * 255).toInt().coerceIn(0, 255)
+                    canvas.drawBitmap(toBmp, null, fullRect, paint)
+                }
             }
             return out
         }
@@ -719,6 +878,12 @@ class ChronosEs3VfxRenderer : AutoCloseable {
             uniform float uChromaticAberration;
             uniform float uVignette;
             uniform int uLutPreset;
+            uniform float uExposure;
+            uniform float uContrast;
+            uniform vec2 uBrushCenter;
+            uniform vec2 uBrushFlow;
+            uniform float uBrushRadius;
+            uniform float uBrushStrength;
 
             float hash12(vec2 p) {
                 vec3 p3 = fract(vec3(p.xyx) * 0.1031);
@@ -776,6 +941,22 @@ class ChronosEs3VfxRenderer : AutoCloseable {
                 } else if (preset == 4) {
                     // Golden Dusk
                     return col * vec3(1.12, 1.02, 0.84);
+                } else if (preset == 5) {
+                    // Natural Balanced
+                    return mix(vec3(luma), col, 1.04);
+                } else if (preset == 6) {
+                    // Cyberpunk Neon
+                    vec3 shadows = col * vec3(0.86, 0.96, 1.22);
+                    vec3 highlights = col * vec3(1.24, 0.88, 1.18);
+                    return mix(shadows, highlights, smoothstep(0.25, 0.85, luma));
+                } else if (preset == 7) {
+                    // Noir B&W High Contrast
+                    float bw = clamp((luma - 0.5) * 1.26 + 0.5, 0.0, 1.0);
+                    return vec3(bw);
+                } else if (preset == 8) {
+                    // Kodak 2383 Film Print
+                    vec3 film = pow(max(col, 0.0), vec3(0.96)) * vec3(1.06, 1.01, 0.93);
+                    return clamp((film - 0.5) * 1.08 + 0.5, 0.0, 1.0);
                 }
                 return col;
             }
@@ -792,6 +973,14 @@ class ChronosEs3VfxRenderer : AutoCloseable {
                 ) * uShakeIntensity;
 
                 vec2 baseUv = (rotated / max(uZoom, 0.5)) + vec2(0.5) + shake;
+
+                // Motion Brush directional local flow distortion (VID-09)
+                if (uBrushStrength > 0.01) {
+                    float distBrush = distance(baseUv, uBrushCenter);
+                    float brushMask = 1.0 - smoothstep(0.0, max(uBrushRadius, 0.05), distBrush);
+                    float flowCycle = fract(uTime * 0.45);
+                    baseUv -= uBrushFlow * (brushMask * uBrushStrength * 0.14 * flowCycle);
+                }
 
                 // 4-step relief / disocclusion depth-parallax raymarch
                 vec2 pUv = baseUv;
@@ -849,6 +1038,10 @@ class ChronosEs3VfxRenderer : AutoCloseable {
                 float highlightMask = smoothstep(0.72, 0.96, dot(rgb, vec3(0.299, 0.587, 0.114)));
                 rgb += rgb * highlightMask * (uEmissiveBoost * 0.25 + uGlowEyeMask * 0.18);
 
+                // Exposure & Contrast grading (VID-14)
+                rgb *= exp2(clamp(uExposure, -1.5, 1.5));
+                rgb = clamp((rgb - 0.5) * clamp(uContrast, 0.5, 1.8) + 0.5, 0.0, 2.0);
+
                 // Cinema LUT + ACES Filmic Tone Mapping
                 rgb = applyCinemaLut(rgb, uLutPreset);
                 rgb = acesFilm(rgb);
@@ -859,7 +1052,7 @@ class ChronosEs3VfxRenderer : AutoCloseable {
                 float vig = 1.0 - smoothstep(0.38, 0.88, length(vUv - vec2(0.5))) * uVignette;
                 rgb *= clamp(vig, 0.2, 1.0);
 
-                // Optional burned-in subtitle texture composite (screen space)
+                // Optional burned-in overlay texture (Karaoke captions + Lottie + Watermark)
                 if (uHasSubtitle > 0.5) {
                     vec4 subSample = texture(uSubtitleTex, vUv);
                     rgb = mix(rgb, subSample.rgb, subSample.a);

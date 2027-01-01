@@ -255,9 +255,9 @@ class ImageProviderRouter(
                 val proxyLadder = when (thinkingLevel) {
                     ThinkingLevelOption.HIGH,
                     ThinkingLevelOption.EXTREME_SUPER_POWERFUL ->
-                        listOf(CF_FLUX_2_DEV, CF_FLUX_KLEIN_9B, CF_LUCID_ORIGIN, CF_FLUX_KLEIN, CF_PHOENIX, CF_FLUX_SCHNELL)
+                        listOf(CF_FLUX_KLEIN_9B, CF_FLUX_2_DEV, CF_LUCID_ORIGIN, CF_FLUX_KLEIN, CF_PHOENIX, CF_FLUX_SCHNELL)
                     else ->
-                        listOf(CF_FLUX_KLEIN, CF_LUCID_ORIGIN, CF_FLUX_2_DEV, CF_FLUX_KLEIN_9B, CF_PHOENIX, CF_FLUX_SCHNELL)
+                        listOf(CF_FLUX_SCHNELL, CF_FLUX_KLEIN, CF_LUCID_ORIGIN, CF_FLUX_2_DEV, CF_FLUX_KLEIN_9B, CF_PHOENIX)
                 }
                 val preferredModel = if (isExplicitCfModel) {
                     normalizedSelection
@@ -324,20 +324,20 @@ class ImageProviderRouter(
                     isExplicitCfModel -> listOf(normalizedSelection)
                     !preferredModelOrder.isNullOrEmpty() -> preferredModelOrder
                     thinkingLevel == ThinkingLevelOption.HIGH || thinkingLevel == ThinkingLevelOption.EXTREME_SUPER_POWERFUL -> listOf(
-                        CF_FLUX_2_DEV,
                         CF_FLUX_KLEIN_9B,
+                        CF_FLUX_2_DEV,
                         CF_FLUX_KLEIN,
                         CF_LUCID_ORIGIN,
                         CF_PHOENIX,
                         CF_FLUX_SCHNELL
                     )
                     else -> listOf(
+                        CF_FLUX_SCHNELL,
                         CF_FLUX_KLEIN,
                         CF_LUCID_ORIGIN,
                         CF_FLUX_2_DEV,
                         CF_FLUX_KLEIN_9B,
-                        CF_PHOENIX,
-                        CF_FLUX_SCHNELL
+                        CF_PHOENIX
                     )
                 }
                 val permanentlySkippedModels = mutableSetOf<String>()
@@ -1050,13 +1050,16 @@ class ImageProviderRouter(
         }
         val payload = JSONObject()
             .put("prompt", blueprint.masterPromptEn)
-            .put("negative_prompt", blueprint.negativePrompt)
             .put("model", preferredModel)
             .put("strict_model", strictModel)
             .put("width", alignedW)
             .put("height", alignedH)
             .put("seed", seed)
             .put("steps", requestedSteps)
+            .put("thinking_level", if (preferredModel == CF_FLUX_KLEIN_9B || preferredModel == CF_FLUX_2_DEV) "high" else "minimal")
+        if (!preferredModel.contains("flux", ignoreCase = true) && blueprint.negativePrompt.isNotBlank()) {
+            payload.put("negative_prompt", blueprint.negativePrompt)
+        }
 
         val encodedRefs = JSONArray()
         referenceImagePaths.take(4).forEach { refPath ->
@@ -1083,6 +1086,9 @@ class ImageProviderRouter(
             .build()
 
         httpClient.newCall(req).execute().use { resp ->
+            runCatching {
+                com.sandyos.studio.core.CloudflareNeuronBudgetGuard.syncFromResponseHeaders(context, resp.headers)
+            }
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
                 val errObj = runCatching { JSONObject(raw).optJSONObject("error") }.getOrNull()
@@ -1173,13 +1179,15 @@ class ImageProviderRouter(
         }
         val payload = JSONObject()
             .put("prompt", blueprint.masterPromptEn)
-            .put("negative_prompt", blueprint.negativePrompt)
             .put("models", JSONArray(models))
             .put("compare_mode", true)
             .put("width", alignedW)
             .put("height", alignedH)
             .put("seed", seed)
             .put("steps", requestedSteps)
+        if (!models.all { it.contains("flux", ignoreCase = true) } && blueprint.negativePrompt.isNotBlank()) {
+            payload.put("negative_prompt", blueprint.negativePrompt)
+        }
 
         val encodedRefs = JSONArray()
         referenceImagePaths.take(4).forEach { refPath ->
@@ -1211,6 +1219,9 @@ class ImageProviderRouter(
             .build()
 
         multiClient.newCall(req).execute().use { resp ->
+            runCatching {
+                com.sandyos.studio.core.CloudflareNeuronBudgetGuard.syncFromResponseHeaders(context, resp.headers)
+            }
             val raw = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) {
                 val errMsg = runCatching {

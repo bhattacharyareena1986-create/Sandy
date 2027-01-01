@@ -82,6 +82,107 @@ class CarbonVideoRepository(
         }.onFailure { if (it is CancellationException) throw it }
     }
 
+    suspend fun fetchQuota(): Result<com.sandyos.studio.core.NeuronBudgetSnapshot> = withContext(Dispatchers.IO) {
+        runCatching {
+            val base = normalizedGatewayBase()
+            require(AppPreferences.isValidGatewayUrl(base)) {
+                "Smart Gateway URL must use https:// (configure in Settings)."
+            }
+            val bodyStr = executeGatewayJson(method = "GET", url = "$base/v1/quota", body = null)
+            com.sandyos.studio.core.CloudflareNeuronBudgetGuard.syncFromQuotaJson(context, JSONObject(bodyStr))
+        }.onFailure { if (it is CancellationException) throw it }
+    }
+
+    suspend fun synthesizeAuraSpeech(
+        text: String,
+        voiceId: String = AuraVoiceOption.ASTERIA_EN_IN.voiceId,
+        languageBcp47: String = "en-IN",
+        format: String = "aac",
+        stylePrompt: String? = null
+    ): Result<File> = withContext(Dispatchers.IO) {
+        runCatching {
+            val base = normalizedGatewayBase()
+            require(AppPreferences.isValidGatewayUrl(base)) { "Smart Gateway URL required." }
+            val payload = JSONObject().apply {
+                put("input", text.trim())
+                put("voice_id", voiceId)
+                put("language", languageBcp47)
+                put("format", format)
+                if (!stylePrompt.isNullOrBlank()) put("style_prompt", stylePrompt.trim())
+            }
+            val raw = executeGatewayJson(method = "POST", url = "$base/v1/audio/speech", body = payload.toString())
+            val root = JSONObject(raw)
+            val b64 = root.optString("audio_b64").trim()
+            require(b64.isNotBlank()) { "Empty audio returned from /v1/audio/speech." }
+            val outFmt = root.optString("format", format).lowercase()
+            val ext = when {
+                outFmt.contains("wav") -> "wav"
+                outFmt.contains("aac") -> "aac"
+                outFmt.contains("ogg") -> "ogg"
+                else -> "mp3"
+            }
+            val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+            val outFile = File(MediaExportHelper.videosDir(context), "chronos_tts_${System.currentTimeMillis()}.$ext")
+            outFile.writeBytes(bytes)
+            outFile
+        }.onFailure { if (it is CancellationException) throw it }
+    }
+
+    suspend fun fetchGatewaySfx(
+        prompt: String,
+        mode: String = "foley",
+        durationSec: Int = 6,
+        bpm: Int = 116,
+        mood: String = "cinematic"
+    ): Result<Pair<JSONObject, ByteArray?>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val base = normalizedGatewayBase()
+            require(AppPreferences.isValidGatewayUrl(base)) { "Smart Gateway URL required." }
+            val payload = JSONObject().apply {
+                put("prompt", prompt.trim())
+                put("mode", mode)
+                put("duration_sec", durationSec.coerceIn(2, 30))
+                put("bpm", bpm.coerceIn(60, 200))
+                put("mood", mood)
+            }
+            val raw = executeGatewayJson(method = "POST", url = "$base/v1/audio/sfx", body = payload.toString())
+            val obj = JSONObject(raw)
+            val b64 = obj.optString("audio_b64").trim()
+            val bytes = if (b64.isNotBlank()) {
+                runCatching { android.util.Base64.decode(b64, android.util.Base64.DEFAULT) }.getOrNull()
+            } else null
+            obj to bytes
+        }.onFailure { if (it is CancellationException) throw it }
+    }
+
+    suspend fun alignCaptions(
+        transcriptHint: String,
+        audioFile: File? = null,
+        durationMs: Long? = null,
+        language: String? = null
+    ): Result<List<WordAlignmentTiming>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val base = normalizedGatewayBase()
+            require(AppPreferences.isValidGatewayUrl(base)) { "Smart Gateway URL required." }
+            val audioB64 = audioFile?.takeIf { it.exists() && it.length() <= 4_500_000L }?.let {
+                android.util.Base64.encodeToString(it.readBytes(), android.util.Base64.NO_WRAP)
+            }
+            val payload = JSONObject().apply {
+                if (transcriptHint.isNotBlank()) put("transcript_hint", transcriptHint.trim())
+                if (!audioB64.isNullOrBlank()) put("audio_b64", audioB64)
+                if (durationMs != null && durationMs > 0L) put("duration_ms", durationMs)
+                if (!language.isNullOrBlank()) put("language", language)
+            }
+            val raw = executeGatewayJson(method = "POST", url = "$base/v1/audio/align", body = payload.toString())
+            val arr = JSONObject(raw).optJSONArray("words") ?: JSONArray()
+            buildList {
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.let { add(WordAlignmentTiming.fromJson(it)) }
+                }
+            }
+        }.onFailure { if (it is CancellationException) throw it }
+    }
+
     suspend fun planVideo(
         prompt: String,
         preferredProvider: String? = null,
@@ -745,6 +846,9 @@ class CarbonVideoRepository(
             }
 
             client.newCall(req).execute().use { resp ->
+                runCatching {
+                    com.sandyos.studio.core.CloudflareNeuronBudgetGuard.syncFromResponseHeaders(context, resp.headers)
+                }
                 val raw = resp.body?.string().orEmpty()
                 if (resp.code == 401 && !retried && cred.authMode == SmartGatewayAdapter.AUTH_MODE_FIREBASE_JWT) {
                     val refreshed = authCredentialProvider(true)

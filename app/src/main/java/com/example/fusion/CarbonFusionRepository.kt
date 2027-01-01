@@ -98,6 +98,8 @@ class CarbonFusionRepository(
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
     private val _unifiedEnginesFlow = MutableStateFlow<List<UnifiedEngineRegistryEntry>>(emptyList())
     val unifiedEnginesFlow: StateFlow<List<UnifiedEngineRegistryEntry>> = _unifiedEnginesFlow.asStateFlow()
+    private val _capabilityRegistryFlow = MutableStateFlow<CapabilityRegistrySnapshot?>(null)
+    val capabilityRegistryFlow: StateFlow<CapabilityRegistrySnapshot?> = _capabilityRegistryFlow.asStateFlow()
 
     private fun normalizedBase(): String = AppPreferences.normalizeGatewayUrl(gatewayBaseUrlProvider())
 
@@ -115,6 +117,17 @@ class CarbonFusionRepository(
             }
             _unifiedEnginesFlow.value = list
             list
+        }.onFailure { if (it is CancellationException) throw it }
+    }
+
+    suspend fun fetchCapabilityRegistry(): Result<CapabilityRegistrySnapshot> = withContext(Dispatchers.IO) {
+        runCatching {
+            val base = normalizedBase()
+            require(AppPreferences.isValidGatewayUrl(base)) { "Smart Gateway URL not configured." }
+            val raw = executeAuthed(method = "GET", url = "$base/v1/fusion/registry", body = null)
+            val snapshot = CapabilityRegistrySnapshot.fromJson(JSONObject(raw))
+            _capabilityRegistryFlow.value = snapshot
+            snapshot
         }.onFailure { if (it is CancellationException) throw it }
     }
 

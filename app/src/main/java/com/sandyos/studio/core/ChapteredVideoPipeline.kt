@@ -3,25 +3,40 @@ package com.sandyos.studio.core
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.net.Uri
+import androidx.annotation.OptIn
+import androidx.media3.common.audio.SpeedProvider
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.effect.StaticOverlaySettings
+import androidx.media3.effect.lottie.LottieOverlay
+import com.airbnb.lottie.LottieCompositionFactory
+import com.airbnb.lottie.LottieDrawable
+import com.example.R
 import com.example.media.MediaExportHelper
+import com.example.multimodal.video.AlignedCaptionSegment
+import com.example.multimodal.video.CarbonVideoRepository
 import com.example.multimodal.video.ChronosAudioMixer
 import com.example.multimodal.video.DecodedPcm
+import com.example.multimodal.video.FoleyAndBgmEngine
+import com.example.multimodal.video.KaraokeCaptionAligner
+import com.example.multimodal.video.SpeedRampKeyframe
+import com.example.multimodal.video.TransitionShaderType
 import com.example.multimodal.video.VideoRenderPipeline
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.io.FileOutputStream
 import java.nio.ByteBuffer
-import kotlin.math.ceil
 import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 data class ChapterCheckpointState(
     val projectId: String,
@@ -124,13 +139,15 @@ object ChapteredVideoPipeline {
         useForegroundService: Boolean = true,
         exportToGallery: Boolean = false,
         depthEstimator: DepthEstimator = DepthEstimator(context),
+        repository: CarbonVideoRepository? = null,
         onProgress: (percent: Int, status: String) -> Unit = { _, _ -> }
     ): Result<ChapterRenderResult> = withContext(Dispatchers.IO) {
         runCatching {
             VideoRenderPipeline.withExclusiveRenderSession {
                 val profile = DeviceCapabilityTier.detectProfile(context)
                 val (targetW, targetH) = profile.resolveVideoDimensions(projectDna.aspectRatio, requestedResolution)
-                val fps = profile.tier.targetFps
+                val fps = projectDna.exportFps.coerceIn(24, profile.tier.targetFps.coerceAtLeast(30))
+                    .let { if (profile.tier == HardwareTier.ENTRY_LOW_RAM) it.coerceAtMost(30) else it }
 
                 val workDir = File(MediaExportHelper.videosDir(context), "proj_${projectDna.projectId}").apply {
                     mkdirs()
@@ -201,7 +218,8 @@ object ChapteredVideoPipeline {
                         width = targetW,
                         height = targetH,
                         fps = fps,
-                        depthEstimator = depthEstimator
+                        depthEstimator = depthEstimator,
+                        repository = repository
                     ) { chFrac ->
                         val overallPct = (((chapterIdx + chFrac) / totalChapters.toFloat()) * 90f).toInt().coerceIn(5, 92)
                         onProgress(overallPct, "$chapterTitle (${(chFrac * 100).toInt()}%)")
@@ -275,6 +293,7 @@ object ChapteredVideoPipeline {
         height: Int,
         fps: Int,
         depthEstimator: DepthEstimator,
+        repository: CarbonVideoRepository? = null,
         onChapterProgress: (Float) -> Unit
     ) {
         // Check if this single-scene chapter is an imported Path 3 highlight clip
@@ -296,48 +315,98 @@ object ChapteredVideoPipeline {
             if (normRes.isSuccess) return
         }
 
-        // 1) Synthesize per-scene narration WAV + sidechain ducked 48kHz stereo track + RMS envelope
+        // 1) Synthesize per-scene Aura-2/Offline narration WAV + BGM/Foley + Karaoke alignment (VID-02..04, VID-13)
         val scenePcms = mutableListOf<DecodedPcm?>()
         val sceneDurationsMs = mutableListOf<Long>()
         val sfxCues = mutableListOf<SfxCue>()
+        val captionSegments = mutableListOf<AlignedCaptionSegment?>()
         val tempWavFiles = mutableListOf<File>()
         try {
+            var timelineCursorMs = 0L
             for ((idx, scene) in scenes.withIndex()) {
-                sceneDurationsMs.add(scene.durationSec.coerceIn(1, 60) * 1000L)
+                val speed = scene.speedFactor.coerceIn(0.25f, 4.0f)
+                val durMs = ((scene.durationSec.coerceIn(1, 60) * 1000L) / speed)
+                    .roundToLong()
+                    .coerceIn(500L, 60_000L)
+                sceneDurationsMs.add(durMs)
                 sfxCues.add(scene.sfxCue)
+                var sceneWavFile: File? = null
+                var decodedScenePcm: DecodedPcm? = null
                 if (scene.narrationText.isNotBlank()) {
                     val wavFile = File(outputMp4.parentFile ?: context.cacheDir, "tts_${scene.sceneId}_$idx.wav")
-                    val ttsOk = ChronosAudioMixer.synthesizeOfflineNarrationWav(
-                        context = context,
+                    val voiceId = scene.speakerVoiceId.ifBlank { projectDna.audioMix.speakerVoiceId }
+                    val gatewaySpeechFile = repository?.synthesizeAuraSpeech(
                         text = scene.narrationText,
-                        languageTag = scene.narrationLanguage,
-                        outWavFile = wavFile
-                    )
-                    if (ttsOk && wavFile.exists()) {
-                        tempWavFiles.add(wavFile)
-                        scenePcms.add(ChronosAudioMixer.decodeWavPcm16(wavFile.readBytes()))
+                        voiceId = voiceId,
+                        languageBcp47 = scene.narrationLanguage,
+                        format = "wav"
+                    )?.getOrNull()
+                    val synthesized = if (gatewaySpeechFile != null && gatewaySpeechFile.exists() && gatewaySpeechFile.length() > 44L) {
+                        gatewaySpeechFile.copyTo(wavFile, overwrite = true)
+                        runCatching { gatewaySpeechFile.delete() }
+                        true
                     } else {
-                        scenePcms.add(null)
+                        ChronosAudioMixer.synthesizeOfflineNarrationWav(
+                            context = context,
+                            text = scene.narrationText,
+                            languageTag = scene.narrationLanguage,
+                            outWavFile = wavFile
+                        )
                     }
-                } else {
-                    scenePcms.add(null)
+                    if (synthesized && wavFile.exists()) {
+                        tempWavFiles.add(wavFile)
+                        sceneWavFile = wavFile
+                        decodedScenePcm = ChronosAudioMixer.decodeWavPcm16(wavFile.readBytes())
+                    }
                 }
+                scenePcms.add(decodedScenePcm)
+
+                val subText = scene.subtitleText.ifBlank { scene.narrationText }.trim()
+                if (subText.isNotEmpty() && projectDna.subtitleConfig.enabled) {
+                    captionSegments.add(
+                        KaraokeCaptionAligner.alignSegment(
+                            repository = repository,
+                            transcript = subText,
+                            audioFile = sceneWavFile,
+                            startMs = timelineCursorMs,
+                            durationMs = durMs,
+                            languageTag = scene.narrationLanguage
+                        )
+                    )
+                } else {
+                    captionSegments.add(null)
+                }
+                timelineCursorMs += durMs
             }
 
-            val hasAnyCue = sfxCues.any { it != SfxCue.NONE }
-            val mixedPcmBytes = if (hasAnyCue) {
-                ChronosAudioMixer.buildStereoTrackWithSidechainDucking(
-                    scenePcmList = scenePcms,
-                    sceneDurationsMs = sceneDurationsMs,
-                    sfxCues = sfxCues
-                )
-            } else {
-                ChronosAudioMixer.buildStandardizedStereoTrack(
-                    scenePcmList = scenePcms,
-                    sceneDurationsMs = sceneDurationsMs,
-                    genre = com.example.multimodal.video.ChronosGenre.AUTO
-                )
-            }
+            // Optional BGM stem via FoleyAndBgmEngine (VID-03)
+            val totalChapterSec = (sceneDurationsMs.sum() / 1000L).toInt().coerceIn(2, 30)
+            val bgmPcm = if (projectDna.audioMix.bgmPrompt.isNotBlank() && projectDna.audioMix.bgmGain > 0.02f) {
+                val res = FoleyAndBgmEngine.generateOrFetchStem(
+                    context = context,
+                    repository = repository,
+                    prompt = projectDna.audioMix.bgmPrompt,
+                    mode = "bgm",
+                    durationSec = totalChapterSec
+                ).getOrNull()
+                res?.localWavFilePath?.let { path ->
+                    runCatching { ChronosAudioMixer.decodeWavPcm16(File(path).readBytes()) }.getOrNull()
+                }
+            } else null
+
+            val mixedPcmBytes = ChronosAudioMixer.buildThreeTrackStudioMix(
+                voicePcmList = scenePcms,
+                sceneDurationsMs = sceneDurationsMs,
+                bgmPcm = bgmPcm,
+                sfxCues = sfxCues,
+                voiceGain = projectDna.audioMix.voiceGain,
+                bgmGain = projectDna.audioMix.bgmGain,
+                foleyGain = projectDna.audioMix.foleyGain,
+                duckingDb = projectDna.audioMix.duckingDb,
+                pitchFactor = projectDna.audioMix.pitchFactor,
+                reverbWet = projectDna.audioMix.reverbWet,
+                normalizeLufs = projectDna.audioMix.normalizeLufs
+            )
             val rmsEnvelope = ChronosAudioMixer.extractFrameRmsEnvelope(mixedPcmBytes, fps)
 
             // 2) Render H.264 video stream via OpenGL ES 3.0 -> MediaCodec Surface
@@ -346,6 +415,8 @@ object ChapteredVideoPipeline {
                 context = context,
                 projectDna = projectDna,
                 scenes = scenes,
+                sceneDurationsMs = sceneDurationsMs,
+                captionSegments = captionSegments,
                 rmsEnvelope = rmsEnvelope,
                 videoOnlyFile = videoOnlyFile,
                 width = width,
@@ -372,6 +443,8 @@ object ChapteredVideoPipeline {
         context: Context,
         projectDna: ProjectDNA,
         scenes: List<SceneSpec>,
+        sceneDurationsMs: List<Long>,
+        captionSegments: List<AlignedCaptionSegment?>,
         rmsEnvelope: FloatArray,
         videoOnlyFile: File,
         width: Int,
@@ -382,24 +455,31 @@ object ChapteredVideoPipeline {
     ) {
         val safeW = ((width + 8) / 16 * 16).coerceIn(256, 1920)
         val safeH = ((height + 8) / 16 * 16).coerceIn(256, 1920)
-        val totalFrames = scenes.sumOf { it.durationSec * fps }.coerceAtLeast(fps)
+        val sceneFrameCounts = sceneDurationsMs.map { durMs ->
+            ((durMs * fps) / 1000L).toInt().coerceAtLeast(1)
+        }
+        val totalFrames = sceneFrameCounts.sum().coerceAtLeast(fps)
 
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, safeW, safeH).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, if (safeW >= 1920) 6_000_000 else 3_200_000)
+            setInteger(
+                MediaFormat.KEY_BIT_RATE,
+                projectDna.targetBitrateBps.coerceIn(1_200_000, if (safeW >= 1920) 8_000_000 else 5_500_000)
+            )
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
         }
 
+        val lottieDrawable = loadBundledLottieDrawable(context, projectDna.lottieOverlay, safeW, safeH)
         val renderer = ChronosEs3VfxRenderer()
         val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
         val muxer = MediaMuxer(videoOnlyFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
         var muxerStarted = false
         var trackIdx = -1
 
-        // 2-bitmap sliding window budget strictly bounded (at most 1 scene color + 1 scene depth active)
         var cachedStill: Bitmap? = null
         var cachedDepth: Bitmap? = null
+        var prevSceneLastFrame: Bitmap? = null
 
         try {
             encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
@@ -411,8 +491,8 @@ object ChapteredVideoPipeline {
             val info = MediaCodec.BufferInfo()
 
             var globalFrame = 0
-            for (scene in scenes) {
-                val sceneFrames = (scene.durationSec * fps).coerceAtLeast(1)
+            for ((sceneIdx, scene) in scenes.withIndex()) {
+                val sceneFrames = sceneFrameCounts.getOrElse(sceneIdx) { scene.durationSec * fps }.coerceAtLeast(1)
                 val useOfflinePuppet = projectDna.renderMode == RenderMode.OFFLINE_SHADOW_PUPPET_VECTOR ||
                     (scene.stillImageUri.isNullOrBlank() && projectDna.renderMode != RenderMode.CLOUD_GPU_CLIP_HYBRID)
 
@@ -441,23 +521,35 @@ object ChapteredVideoPipeline {
                 val eyeHex = projectDna.characterSheets.firstOrNull()?.emissiveEyeColorHex
                 val subText = scene.subtitleText.ifBlank { scene.narrationText }
                 val puppetAction = PuppetAction.detectFromPrompt(scene.prompt)
+                val captionSeg = captionSegments.getOrNull(sceneIdx)
+                val prevScene = scenes.getOrNull(sceneIdx - 1)
+                val transitionType = prevScene?.let { TransitionShaderType.fromWire(it.transitionShader) }
+                val transitionFrames = if (prevScene != null && prevSceneLastFrame != null) {
+                    (prevScene.transitionDurationSec.coerceIn(0.2f, 1.5f) * fps).roundToInt().coerceIn(2, sceneFrames / 2 + 1)
+                } else 0
 
                 for (sf in 0 until sceneFrames) {
                     val ptsUs = (globalFrame.toLong() * 1_000_000L) / fps
+                    val ptsMs = ptsUs / 1_000L
                     val timeSec = ptsUs / 1_000_000f
                     val progress = sf.toFloat() / (sceneFrames - 1).coerceAtLeast(1)
                     val audioRms = rmsEnvelope.getOrElse(globalFrame) { 0.15f }
-                    val cam = CameraUniformState.forMotion(scene.cameraMotion, progress, audioRms)
+                    val cam = CameraUniformState.forMotion(
+                        motion = scene.cameraMotion,
+                        progress = progress,
+                        audioRms = audioRms,
+                        shakeMultiplier = 1f + projectDna.vfxConfig.shakeIntensity
+                    )
                     val frameVfx = projectDna.vfxConfig.copy(
                         candleFlicker = (projectDna.vfxConfig.candleFlicker + audioRms * 0.45f).coerceIn(0f, 1f)
                     )
 
-                    val pairColor: Bitmap
+                    val baseColor: Bitmap
                     val pairDepth: Bitmap?
                     var recyclePerFrame = false
 
                     if (cachedStill != null && !useOfflinePuppet) {
-                        pairColor = cachedStill!!
+                        baseColor = cachedStill!!
                         pairDepth = cachedDepth
                     } else {
                         val layerPair = OfflineShadowCinemaEngine.renderCompositeFrameAndDepth(
@@ -470,10 +562,40 @@ object ChapteredVideoPipeline {
                             eyeColorHex = eyeHex,
                             actionOverride = puppetAction
                         )
-                        pairColor = layerPair.colorBitmap
+                        baseColor = layerPair.colorBitmap
                         pairDepth = layerPair.depthBitmap
                         recyclePerFrame = true
                     }
+
+                    // Transition shader frame blend across adjacent scenes (VID-10)
+                    var pairColor = baseColor
+                    var createdTransitionBmp = false
+                    if (sf < transitionFrames && prevSceneLastFrame != null && transitionType != null) {
+                        val tProg = (sf + 1).toFloat() / transitionFrames.toFloat()
+                        pairColor = ChronosEs3VfxRenderer.applyTransitionFrame(
+                            fromBmp = prevSceneLastFrame!!,
+                            toBmp = baseColor,
+                            transitionModeIndex = transitionType.shaderModeIndex,
+                            progress = tProg,
+                            width = safeW,
+                            height = safeH
+                        )
+                        createdTransitionBmp = true
+                    }
+
+                    // Composite Karaoke Caption + Watermark + Bundled Lottie Overlay (VID-04, VID-05, VID-15)
+                    val customOverlay = buildFrameOverlayBitmap(
+                        context = context,
+                        width = safeW,
+                        height = safeH,
+                        ptsMs = ptsMs,
+                        subText = subText,
+                        captionSegment = captionSeg,
+                        subtitleConfig = projectDna.subtitleConfig,
+                        burnSubtitles = frameVfx.burnSubtitles,
+                        lottieDrawable = lottieDrawable,
+                        progress = progress
+                    )
 
                     try {
                         renderer.renderFrameToAttachedSurface(
@@ -483,11 +605,19 @@ object ChapteredVideoPipeline {
                             cameraState = cam,
                             timeSec = timeSec,
                             presentationTimeNs = ptsUs * 1_000L,
-                            subtitleText = subText
+                            subtitleText = if (customOverlay == null) subText else null,
+                            motionBrush = scene.motionBrush,
+                            customOverlayBitmap = customOverlay
                         )
+                        if (sf == sceneFrames - 1) {
+                            prevSceneLastFrame?.recycle()
+                            prevSceneLastFrame = Bitmap.createScaledBitmap(baseColor, safeW, safeH, true)
+                        }
                     } finally {
+                        customOverlay?.recycle()
+                        if (createdTransitionBmp) pairColor.recycle()
                         if (recyclePerFrame) {
-                            pairColor.recycle()
+                            baseColor.recycle()
                             pairDepth?.recycle()
                         }
                     }
@@ -505,6 +635,7 @@ object ChapteredVideoPipeline {
             val finalSt = drainVideoEncoder(encoder, info, muxer, trackIdx, muxerStarted, eos = true)
             muxerStarted = finalSt.second
         } finally {
+            prevSceneLastFrame?.recycle()
             cachedStill?.recycle()
             cachedDepth?.recycle()
             runCatching { renderer.release() }
@@ -513,6 +644,180 @@ object ChapteredVideoPipeline {
             if (muxerStarted) runCatching { muxer.stop() }
             runCatching { muxer.release() }
         }
+    }
+
+    /**
+     * **VID-11: 1-Tap Re-Render Single Scene & Lossless Splice**
+     * Re-renders ONLY [sceneIndex] and splices surrounding unchanged scenes losslessly into [outputMp4File].
+     */
+    suspend fun rerenderSingleSceneAndSplice(
+        context: Context,
+        projectDna: ProjectDNA,
+        sceneIndex: Int,
+        requestedResolution: String = "720p",
+        depthEstimator: DepthEstimator = DepthEstimator(context),
+        repository: CarbonVideoRepository? = null,
+        onProgress: (percent: Int, status: String) -> Unit = { _, _ -> }
+    ): Result<ChapterRenderResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            val targetScene = projectDna.scenes.getOrNull(sceneIndex)
+                ?: error("Scene index $sceneIndex out of bounds")
+            VideoRenderPipeline.withExclusiveRenderSession {
+                val profile = DeviceCapabilityTier.detectProfile(context)
+                val (targetW, targetH) = profile.resolveVideoDimensions(projectDna.aspectRatio, requestedResolution)
+                val fps = projectDna.exportFps.coerceIn(24, profile.tier.targetFps.coerceAtLeast(30))
+                    .let { if (profile.tier == HardwareTier.ENTRY_LOW_RAM) it.coerceAtMost(30) else it }
+
+                val workDir = File(MediaExportHelper.videosDir(context), "proj_${projectDna.projectId}").apply { mkdirs() }
+                val sliceDir = File(workDir, "scene_slices").apply { mkdirs() }
+
+                val sliceFiles = mutableListOf<File>()
+                val total = projectDna.scenes.size.coerceAtLeast(1)
+                for ((idx, scene) in projectDna.scenes.withIndex()) {
+                    val sliceFile = File(sliceDir, "scene_${scene.sceneId}_$idx.mp4")
+                    if (idx == sceneIndex || !sliceFile.exists() || sliceFile.length() < 4000L) {
+                        onProgress(((idx * 85) / total).coerceIn(5, 85), "Re-rendering Scene ${idx + 1}/$total...")
+                        renderSingleChapter(
+                            context = context,
+                            projectDna = projectDna,
+                            scenes = listOf(if (idx == sceneIndex) targetScene else scene),
+                            outputMp4 = sliceFile,
+                            width = targetW,
+                            height = targetH,
+                            fps = fps,
+                            depthEstimator = depthEstimator,
+                            repository = repository
+                        ) { f ->
+                            onProgress((((idx + f) * 85f) / total).toInt().coerceIn(5, 88), "Scene ${idx + 1} • ${(f * 100).toInt()}%")
+                        }
+                    }
+                    sliceFiles.add(sliceFile)
+                }
+
+                val finalMp4 = File(MediaExportHelper.videosDir(context), "sandy_${projectDna.projectId}.mp4")
+                onProgress(92, "Splicing updated scene cleanly...")
+                if (sliceFiles.size == 1) {
+                    sliceFiles.first().copyTo(finalMp4, overwrite = true)
+                } else {
+                    VideoRenderPipeline.appendMp4FilesSequential(sliceFiles, finalMp4)
+                }
+                val srtOut = File(MediaExportHelper.videosDir(context), "sandy_${projectDna.projectId}.srt")
+                ChronosAudioMixer.writeSrtSubtitles(projectDna.scenes, srtOut)
+                onProgress(100, "Spliced Scene ${sceneIndex + 1}")
+                ChapterRenderResult(
+                    outputMp4File = finalMp4,
+                    srtFile = srtOut,
+                    galleryUri = null,
+                    chaptersCompleted = sliceFiles.size,
+                    durationSec = projectDna.scenes.sumOf { it.durationSec }.coerceAtLeast(1),
+                    pausedByCheckpoint = false
+                )
+            }
+        }
+    }
+
+    /**
+     * **VID-05: Genuine Media3 LottieOverlay Factory** using `androidx.media3.effect.lottie.LottieOverlay`.
+     */
+    @OptIn(UnstableApi::class)
+    fun createLottieMedia3Overlay(context: Context, choice: LottieOverlayChoice): LottieOverlay? {
+        if (choice == LottieOverlayChoice.NONE) return null
+        val rawRes = when (choice) {
+            LottieOverlayChoice.LOWER_THIRD -> R.raw.lottie_lower_third
+            LottieOverlayChoice.CINEMATIC_STING -> R.raw.lottie_cinematic_sting
+            LottieOverlayChoice.NONE -> return null
+        }
+        val comp = LottieCompositionFactory.fromRawResSync(context, rawRes).value ?: return null
+        val provider = object : LottieOverlay.LottieProvider {
+            override fun getLottieComposition() = comp
+            override fun release() {}
+        }
+        return LottieOverlay.Builder(provider)
+            .setOverlaySettings(StaticOverlaySettings.Builder().setAlphaScale(0.92f).build())
+            .setSpeed(1.0f)
+            .build()
+    }
+
+    /**
+     * **VID-06: Genuine Media3 SpeedProvider Factory** driven by [SpeedRampKeyframe]s.
+     */
+    @OptIn(UnstableApi::class)
+    fun createMedia3SpeedProvider(
+        keyframes: List<SpeedRampKeyframe>,
+        totalDurationUs: Long
+    ): SpeedProvider {
+        val safeTotal = totalDurationUs.coerceAtLeast(1_000_000L)
+        return object : SpeedProvider {
+            override fun getSpeed(timeUs: Long): Float {
+                val frac = (timeUs.toFloat() / safeTotal.toFloat()).coerceIn(0f, 1f)
+                val match = keyframes.firstOrNull { frac in it.startFrac..it.endFrac }
+                return (match?.speedMultiplier ?: 1.0f).coerceIn(0.25f, 4.0f)
+            }
+
+            override fun getNextSpeedChangeTimeUs(timeUs: Long): Long {
+                val boundaries = keyframes.flatMap {
+                    listOf((it.startFrac * safeTotal).toLong(), (it.endFrac * safeTotal).toLong())
+                }.distinct().sorted()
+                return boundaries.firstOrNull { it > timeUs } ?: Long.MAX_VALUE
+            }
+        }
+    }
+
+    private fun loadBundledLottieDrawable(
+        context: Context,
+        choice: LottieOverlayChoice,
+        width: Int,
+        height: Int
+    ): LottieDrawable? {
+        val rawRes = when (choice) {
+            LottieOverlayChoice.NONE -> return null
+            LottieOverlayChoice.LOWER_THIRD -> R.raw.lottie_lower_third
+            LottieOverlayChoice.CINEMATIC_STING -> R.raw.lottie_cinematic_sting
+        }
+        val comp = LottieCompositionFactory.fromRawResSync(context, rawRes).value ?: return null
+        return LottieDrawable().apply {
+            composition = comp
+            setBounds(0, 0, width, height)
+        }
+    }
+
+    private fun buildFrameOverlayBitmap(
+        context: Context,
+        width: Int,
+        height: Int,
+        ptsMs: Long,
+        subText: String,
+        captionSegment: AlignedCaptionSegment?,
+        subtitleConfig: SubtitleWatermarkConfig,
+        burnSubtitles: Boolean,
+        lottieDrawable: LottieDrawable?,
+        progress: Float
+    ): Bitmap? {
+        val hasWatermark = subtitleConfig.watermarkText.isNotBlank() && subtitleConfig.watermarkOpacity > 0.02f
+        val hasCaption = burnSubtitles && subtitleConfig.enabled && subText.isNotBlank()
+        val hasLottie = lottieDrawable != null
+        if (!hasWatermark && !hasCaption && !hasLottie) return null
+
+        val out = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(out)
+        if (lottieDrawable != null) {
+            lottieDrawable.progress = progress.coerceIn(0f, 1f)
+            lottieDrawable.draw(canvas)
+        }
+        if (hasCaption || hasWatermark || subtitleConfig.showReelsSafeZoneGuide) {
+            val captionBmp = KaraokeCaptionAligner.renderCaptionAndWatermarkOverlay(
+                context = context,
+                width = width,
+                height = height,
+                text = if (hasCaption) subText else "",
+                currentTimestampMs = ptsMs,
+                wordTimings = captionSegment?.words.orEmpty(),
+                config = subtitleConfig.copy(enabled = hasCaption)
+            )
+            canvas.drawBitmap(captionBmp, 0f, 0f, null)
+            captionBmp.recycle()
+        }
+        return out
     }
 
     private fun drainVideoEncoder(

@@ -5,7 +5,12 @@ import android.net.Uri
 import android.util.Base64
 import com.example.database.MediaJobDao
 import com.example.database.MediaJobEntity
+import com.example.database.StudioDraftEntity
+import com.example.database.StudioPresetPackEntity
+import com.example.database.StudioVaultRepository
+import com.example.database.VisualSimilarityMatch
 import com.example.media.MediaExportHelper
+import com.example.multimodal.image.BokehAndRelightParams
 import com.example.multimodal.image.BoundedBitmapDecoder
 import com.example.multimodal.image.CarbonImageBlueprint
 import com.example.multimodal.image.CarbonImageCostEstimate
@@ -19,16 +24,26 @@ import com.example.multimodal.image.CarbonImageRepository
 import com.example.multimodal.image.CarbonImageRoutingMode
 import com.example.multimodal.image.CarbonImageVersion
 import com.example.multimodal.image.CarbonSubjectSheet
+import com.example.multimodal.image.IndicTranslationResult
 import com.example.multimodal.image.LocalImagePostEnhancer
 import com.example.multimodal.image.LuminaApexXEngine
 import com.example.multimodal.image.LuminaCandidateStore
+import com.example.multimodal.image.PortraitBokehAndRelightProcessor
+import com.example.multimodal.image.ProTuningConfig
+import com.example.multimodal.image.StructuredPromptSpec
+import com.example.multimodal.image.SubjectCutoutProcessor
 import com.example.multimodal.image.SuperMixRenderCandidate
+import com.example.multimodal.image.TiledSuperResolutionEngine
 import com.example.multimodal.image.VisualThinkingMode
 import com.example.data.models.ThinkingLevelOption
+import com.example.di.AppContainer
 import com.example.fusion.CarbonOmniVaultStore
 import com.example.fusion.CarbonThinkingTier
 import com.example.fusion.CarbonThinkingTrace
+import com.example.fusion.ExecutionTraceSummary
 import com.example.fusion.SubjectContinuityRecord
+import com.example.fusion.UnifiedDropdownSlot
+import com.example.fusion.UnifiedStudioDropdown
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -37,6 +52,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.util.UUID
 
@@ -80,7 +97,22 @@ data class CarbonImageUiState(
     val pendingPaidApproval: PendingImagePaidApproval? = null,
     val statusBanner: String? = null,
     val errorBanner: String? = null,
-    val neuronsQuotaFallbackBanner: String? = null
+    val neuronsQuotaFallbackBanner: String? = null,
+    val brandHexColors: List<String> = emptyList(),
+    val structuredPrompt: StructuredPromptSpec = StructuredPromptSpec(),
+    val proTuning: ProTuningConfig = ProTuningConfig(),
+    val latestTranslation: IndicTranslationResult? = null,
+    val semanticSearchResults: List<VisualSimilarityMatch> = emptyList(),
+    val isSemanticSearching: Boolean = false,
+    val semanticMatchingJobIds: Set<String>? = null,
+    val pendingDraftToResume: StudioDraftEntity? = null,
+    val presetPacks: List<StudioPresetPackEntity> = emptyList(),
+    val beforeAfterSourceByJobId: Map<String, String> = emptyMap(),
+    val selectedSlotId: String = "lumina_supermix",
+    val freeOnlyMode: Boolean = false,
+    val imageSixSlotDropdown: UnifiedStudioDropdown = UnifiedStudioDropdown.defaultImageFreeDropdown(),
+    val rescueBanner: String? = null,
+    val latestExecutionTrace: ExecutionTraceSummary? = null
 )
 
 class CarbonImageController(
@@ -88,7 +120,10 @@ class CarbonImageController(
     private val scope: CoroutineScope,
     val repository: CarbonImageRepository,
     private val mediaJobDao: MediaJobDao,
-    private val omniVaultStore: CarbonOmniVaultStore? = null
+    private val omniVaultStore: CarbonOmniVaultStore? = null,
+    private val studioVaultRepository: StudioVaultRepository? = runCatching {
+        AppContainer.getInstance(context).studioVaultRepository
+    }.getOrNull()
 ) {
     private val prefs = context.getSharedPreferences("carbon_image_prefs", Context.MODE_PRIVATE)
 
@@ -111,7 +146,9 @@ class CarbonImageController(
                 outputFormat = prefs.getString("output_format", "png") ?: "png",
                 transparentBg = prefs.getBoolean("transparent_bg", false),
                 enableCompareTwoEngines = prefs.getBoolean("enable_compare_two_engines", false),
-                studioPolishOverride = polishOverride
+                studioPolishOverride = polishOverride,
+                selectedSlotId = prefs.getString("selected_slot_id", "lumina_supermix") ?: "lumina_supermix",
+                freeOnlyMode = prefs.getBoolean("free_only_mode", false)
             )
         }
     )
@@ -122,6 +159,25 @@ class CarbonImageController(
 
     init {
         refreshStoredCandidates()
+        initializeStudioVault()
+    }
+
+    private fun initializeStudioVault() {
+        val vault = studioVaultRepository ?: return
+        scope.launch(Dispatchers.IO) {
+            runCatching { vault.ensureSeededPresetPacks() }
+            runCatching {
+                val draft = vault.loadLatestDraft(StudioVaultRepository.STUDIO_IMAGE)
+                if (draft != null && draft.prompt.isNotBlank()) {
+                    _uiState.update { it.copy(pendingDraftToResume = draft) }
+                }
+            }
+            launch {
+                vault.presetPackDao.observeAll().collect { packs ->
+                    _uiState.update { it.copy(presetPacks = packs) }
+                }
+            }
+        }
     }
 
     fun refreshStoredCandidates() {
@@ -180,6 +236,56 @@ class CarbonImageController(
                     st.copy(providersSnapshot = snap, routingMode = coercedRouting)
                 }
             }
+            runCatching {
+                AppContainer.getInstance(context).carbonFusionRepository.fetchCapabilityRegistry()
+            }.getOrNull()?.onSuccess { reg ->
+                reg.imageDropdown?.let { dd ->
+                    _uiState.update { it.copy(imageSixSlotDropdown = dd) }
+                }
+            }
+        }
+    }
+
+    fun selectUnifiedSlot(slot: UnifiedDropdownSlot) {
+        val mappedMode = when (slot.slotId) {
+            "lumina_supermix", "auto" -> CarbonImageRoutingMode.AUTO
+            "cf_flux_schnell" -> CarbonImageRoutingMode.CF_FLUX_SCHNELL
+            "cf_flux2_klein" -> CarbonImageRoutingMode.CF_FLUX2_KLEIN
+            "cf_flux2_klein_9b" -> CarbonImageRoutingMode.CF_FLUX2_KLEIN_9B
+            "cf_flux2_dev" -> CarbonImageRoutingMode.CF_FLUX2_DEV
+            "cf_lucid_origin" -> CarbonImageRoutingMode.CF_LUCID_ORIGIN
+            "gpt_image_2_6" -> CarbonImageRoutingMode.GPT_IMAGE_2_6
+            "nano_banana_3" -> CarbonImageRoutingMode.NANO_BANANA_3
+            "ideogram_4_6" -> CarbonImageRoutingMode.IDEOGRAM_4_6
+            "flux_3_1" -> CarbonImageRoutingMode.FLUX_3_1
+            "recraft_v4_1" -> CarbonImageRoutingMode.RECRAFT_V4_1
+            "meta_muse_image_2" -> CarbonImageRoutingMode.META_MUSE_IMAGE_2
+            "kling_image_4" -> CarbonImageRoutingMode.KLING_IMAGE_4
+            "seedream_5_5" -> CarbonImageRoutingMode.SEEDREAM_5_5
+            else -> CarbonImageRoutingMode.AUTO
+        }
+        prefs.edit()
+            .putString("selected_slot_id", slot.slotId)
+            .putString("routing_mode", mappedMode.wireName)
+            .apply()
+        _uiState.update {
+            it.copy(
+                selectedSlotId = slot.slotId,
+                routingMode = mappedMode,
+                rescueBanner = null
+            )
+        }
+    }
+
+    fun setFreeOnlyMode(enabled: Boolean) {
+        prefs.edit().putBoolean("free_only_mode", enabled).apply()
+        _uiState.update { st ->
+            val coerceToAuto = enabled && st.routingMode.isPaidTier
+            st.copy(
+                freeOnlyMode = enabled,
+                routingMode = if (coerceToAuto) CarbonImageRoutingMode.AUTO else st.routingMode,
+                selectedSlotId = if (coerceToAuto) "lumina_supermix" else st.selectedSlotId
+            )
         }
     }
 
@@ -192,6 +298,7 @@ class CarbonImageController(
             CarbonImageRoutingMode.RECRAFT_V4_1 -> "recraft"
             CarbonImageRoutingMode.META_MUSE_IMAGE_2 -> "meta_muse_image"
             CarbonImageRoutingMode.KLING_IMAGE_4 -> "kling_image"
+            CarbonImageRoutingMode.SEEDREAM_5_5 -> "seedream"
             else -> return true
         }
         return key in configuredProviders
@@ -284,7 +391,11 @@ class CarbonImageController(
             )
             withContext(Dispatchers.Main) {
                 _uiState.update { st ->
-                    if (st.references.size >= 14) st else st.copy(references = st.references + ref)
+                    if (st.references.size >= 10) {
+                        st.copy(statusBanner = "Reference tray supports up to 10 weighted references.")
+                    } else {
+                        st.copy(references = st.references + ref)
+                    }
                 }
             }
         }
@@ -303,7 +414,150 @@ class CarbonImageController(
                 dataBase64 = b64
             )
             withContext(Dispatchers.Main) {
-                _uiState.update { st -> st.copy(references = st.references + ref) }
+                _uiState.update { st ->
+                    if (st.references.size >= 10) {
+                        st.copy(statusBanner = "Reference tray limit (10) reached.")
+                    } else {
+                        st.copy(references = st.references + ref)
+                    }
+                }
+            }
+        }
+    }
+
+    fun syncLiveQuota() {
+        scope.launch {
+            repository.fetchQuota()
+        }
+    }
+
+    fun setBrandHexColors(hexColors: List<String>) {
+        _uiState.update { it.copy(brandHexColors = hexColors.take(3)) }
+    }
+
+    fun setStructuredPrompt(spec: StructuredPromptSpec) {
+        _uiState.update { it.copy(structuredPrompt = spec) }
+    }
+
+    fun setProTuning(config: ProTuningConfig) {
+        _uiState.update { it.copy(proTuning = config) }
+    }
+
+    fun clearTranslationBanner() {
+        _uiState.update { it.copy(latestTranslation = null) }
+    }
+
+    fun saveDraftSnapshot(
+        prompt: String,
+        aspectSelection: String,
+        stylePresetName: String,
+        selectedModelId: String
+    ) {
+        val vault = studioVaultRepository ?: return
+        val st = _uiState.value
+        if (prompt.isBlank() && st.brandHexColors.isEmpty() && st.structuredPrompt.isEmpty) return
+        val cfg = JSONObject().apply {
+            put("aspect_selection", aspectSelection)
+            put("style_preset", stylePresetName)
+            put("selected_model_id", selectedModelId)
+            put("exact_text", st.exactText)
+            put("brand_hex", JSONArray(st.brandHexColors))
+            put("structured_prompt", st.structuredPrompt.toRequestJson())
+            put("pro_tuning", st.proTuning.toJson())
+        }.toString()
+        scope.launch(Dispatchers.IO) {
+            runCatching { vault.saveLatestDraft(StudioVaultRepository.STUDIO_IMAGE, prompt, cfg) }
+        }
+    }
+
+    fun consumePendingDraft(): Pair<String, JSONObject?>? {
+        val draft = _uiState.value.pendingDraftToResume ?: return null
+        val parsedCfg = runCatching { JSONObject(draft.configJson) }.getOrNull()
+        parsedCfg?.let { cfg ->
+            val hexArr = cfg.optJSONArray("brand_hex")
+            val hexList = buildList {
+                if (hexArr != null) {
+                    for (i in 0 until hexArr.length()) {
+                        hexArr.optString(i).takeIf { it.startsWith("#") }?.let { add(it) }
+                    }
+                }
+            }
+            val struct = StructuredPromptSpec.fromJson(cfg.optJSONObject("structured_prompt"))
+            val tuning = ProTuningConfig.fromJson(cfg.optJSONObject("pro_tuning"))
+            val exactTxt = cfg.optString("exact_text")
+            _uiState.update {
+                it.copy(
+                    exactText = exactTxt.ifBlank { it.exactText },
+                    brandHexColors = hexList,
+                    structuredPrompt = struct,
+                    proTuning = tuning,
+                    pendingDraftToResume = null,
+                    statusBanner = "Resumed saved Image Studio draft."
+                )
+            }
+        } ?: _uiState.update { it.copy(pendingDraftToResume = null) }
+        return draft.prompt to parsedCfg
+    }
+
+    fun discardPendingDraft() {
+        _uiState.update { it.copy(pendingDraftToResume = null) }
+        val vault = studioVaultRepository ?: return
+        scope.launch(Dispatchers.IO) {
+            runCatching { vault.clearLatestDraft(StudioVaultRepository.STUDIO_IMAGE) }
+        }
+    }
+
+    fun applyPresetPack(pack: StudioPresetPackEntity) {
+        val hex = pack.brandHexList()
+        _uiState.update { st ->
+            st.copy(
+                brandHexColors = hex,
+                proTuning = st.proTuning.copy(negativePrompt = pack.negativePrompt),
+                statusBanner = "Applied Preset Pack '${pack.name}'."
+            )
+        }
+    }
+
+    fun saveCurrentAsPresetPack(name: String, category: String, description: String, currentPromptPrefix: String) {
+        val vault = studioVaultRepository ?: return
+        val st = _uiState.value
+        val pack = StudioPresetPackEntity(
+            id = "user_${UUID.randomUUID().toString().take(8)}",
+            name = name,
+            category = category,
+            description = description,
+            promptPrefix = currentPromptPrefix,
+            negativePrompt = st.proTuning.negativePrompt,
+            brandHexCsv = st.brandHexColors.joinToString(","),
+            lutPreset = "NATURAL",
+            cameraRig = "DOLLY_IN",
+            characterSeedNote = st.proTuning.seed?.toString().orEmpty(),
+            isBuiltIn = false,
+            createdAtEpochMs = System.currentTimeMillis()
+        )
+        scope.launch(Dispatchers.IO) {
+            runCatching { vault.savePresetPack(pack) }
+            withContext(Dispatchers.Main) {
+                _uiState.update { it.copy(statusBanner = "Saved Shared Preset Pack '$name'.") }
+            }
+        }
+    }
+
+    fun deletePresetPack(id: String) {
+        val vault = studioVaultRepository ?: return
+        scope.launch(Dispatchers.IO) { runCatching { vault.deleteUserPresetPack(id) } }
+    }
+
+    suspend fun exportPresetPacksJson(): String = withContext(Dispatchers.IO) {
+        studioVaultRepository?.exportPresetPacksJson() ?: "{}"
+    }
+
+    fun importPresetPacksJson(rawJson: String) {
+        val vault = studioVaultRepository ?: return
+        scope.launch(Dispatchers.IO) {
+            val count = runCatching { vault.importPresetPacksJson(rawJson) }.getOrDefault(0)
+            withContext(Dispatchers.Main) {
+                _uiState.update { it.copy(statusBanner = "Imported $count preset pack(s).") }
             }
         }
     }
@@ -376,8 +630,26 @@ class CarbonImageController(
         scope.launch {
             _uiState.update { it.copy(isPlanning = true, errorBanner = null, statusBanner = "Dual-Depth Visual Fusion (L1–L2 || ${autoTier.shortBadge})...") }
 
+            // IMG-04: Pre-translate Bengali/Hindi/Indic prompts to crisp English while preserving exactText
+            var effectivePrompt = clean
+            val hasNonAscii = clean.any { it.code > 127 }
+            if (hasNonAscii) {
+                val tr = repository.translatePromptIndic(
+                    text = clean,
+                    exactText = st.exactText.ifBlank { null }
+                ).getOrNull()
+                if (tr != null) {
+                    _uiState.update { it.copy(latestTranslation = tr) }
+                    if (tr.wasTranslated && tr.translatedText.isNotBlank()) {
+                        effectivePrompt = tr.translatedText
+                    }
+                }
+            } else {
+                _uiState.update { it.copy(latestTranslation = null) }
+            }
+
             val dualPlan = repository.planImageParallelFusion(
-                prompt = clean,
+                prompt = effectivePrompt,
                 routingMode = st.routingMode,
                 aspectRatio = aspectRatio,
                 resolution = st.resolutionTier,
@@ -392,7 +664,7 @@ class CarbonImageController(
             val resolvedTrace = plan.blueprint.thinkingTrace ?: CarbonThinkingTrace.buildLocalDeterministic(
                 tier = autoTier,
                 domain = "image",
-                promptSummary = clean,
+                promptSummary = effectivePrompt,
                 hasReferences = st.references.isNotEmpty()
             )
             _uiState.update {
@@ -411,7 +683,7 @@ class CarbonImageController(
                 val hasConfiguredPaid = snap?.providers?.any { !it.isTier0Free && it.configured } == true
                 if (!hasConfiguredPaid) {
                     _uiState.update { it.copy(isPlanning = false) }
-                    onFallbackLocalWorker(clean, st.references.firstOrNull()?.localPath)
+                    onFallbackLocalWorker(effectivePrompt, st.references.firstOrNull()?.localPath)
                     return@launch
                 }
             }
@@ -426,7 +698,7 @@ class CarbonImageController(
                         isPlanning = false,
                         statusBanner = null,
                         pendingPaidApproval = PendingImagePaidApproval(
-                            prompt = clean,
+                            prompt = effectivePrompt,
                             provider = selectedCost.provider,
                             modelId = selectedCost.modelId,
                             estimatedCostUsd = selectedCost.estimatedCostUsd,
@@ -441,8 +713,11 @@ class CarbonImageController(
             }
 
             onSubmittedClearInput()
+            studioVaultRepository?.let { vault ->
+                launch(Dispatchers.IO) { runCatching { vault.clearLatestDraft(StudioVaultRepository.STUDIO_IMAGE) } }
+            }
             executeGenerate(
-                prompt = clean,
+                prompt = effectivePrompt,
                 aspectRatio = aspectRatio,
                 blueprintRawJson = plan.blueprint.rawJson,
                 confirmPaid = false,
@@ -544,7 +819,10 @@ class CarbonImageController(
                     blueprintRawJson = blueprintRawJson,
                     confirmPaidRender = false,
                     maxApprovedCostUsd = null,
-                    thinkingTier = st.carbonThinkingTier
+                    thinkingTier = st.carbonThinkingTier,
+                    brandHexColors = st.brandHexColors,
+                    structuredPrompt = st.structuredPrompt,
+                    proTuning = st.proTuning
                 )
             }
         } else {
@@ -564,7 +842,10 @@ class CarbonImageController(
                 blueprintRawJson = blueprintRawJson,
                 confirmPaidRender = confirmPaid,
                 maxApprovedCostUsd = maxCostUsd,
-                thinkingTier = st.carbonThinkingTier
+                thinkingTier = st.carbonThinkingTier,
+                brandHexColors = st.brandHexColors,
+                structuredPrompt = st.structuredPrompt,
+                proTuning = st.proTuning
             )
         }
 
@@ -657,6 +938,9 @@ class CarbonImageController(
                     statusBanner = "Generated via ${out.modelId}$dimsSuffix$latencySuffix$fusedSuffix ($${String.format(java.util.Locale.US, "%.2f", out.estimatedCostUsd)})."
                 )
             }
+
+            // Index semantic embedding into StudioVaultDatabase (IMG-05)
+            indexGeneratedEmbedding(jobId = jobId, prompt = prompt, imageFile = polishOutcome.file)
 
             // Automated Vision QA evaluation (auto-retry disabled in NORMAL/AUTO; max 1 retry strictly in EXTREME_SUPER_POWERFUL)
             evaluateAndOptionallyRefine(
@@ -987,6 +1271,311 @@ class CarbonImageController(
         _uiState.update { it.copy(statusBanner = "Saved Subject Sheet '${sheet.name}' (synced across LUMINA Image & CHRONOS Video).") }
     }
 
+    private fun indexGeneratedEmbedding(jobId: String, prompt: String, imageFile: File) {
+        val vault = studioVaultRepository ?: return
+        scope.launch(Dispatchers.IO) {
+            val vec = repository.computeImageEmbedding(prompt, imageFile).getOrNull() ?: return@launch
+            if (vec.isNotEmpty()) {
+                runCatching { vault.saveVisualEmbedding(jobId, prompt, imageFile.absolutePath, vec) }
+            }
+        }
+    }
+
+    fun searchSemanticVault(query: String) {
+        val vault = studioVaultRepository ?: return
+        val clean = query.trim()
+        if (clean.isEmpty()) return
+        scope.launch {
+            _uiState.update { it.copy(isSemanticSearching = true, errorBanner = null) }
+            val matches = withContext(Dispatchers.IO) {
+                val queryVec = repository.computeImageEmbedding(clean, null).getOrNull()
+                if (queryVec != null && queryVec.isNotEmpty()) {
+                    vault.searchSimilarImages(queryVec, topK = 12)
+                } else {
+                    emptyList()
+                }
+            }
+            _uiState.update {
+                it.copy(
+                    isSemanticSearching = false,
+                    semanticSearchResults = matches,
+                    statusBanner = if (matches.isEmpty()) "No semantic matches yet." else "Found ${matches.size} semantic match(es)."
+                )
+            }
+        }
+    }
+
+    fun applySemanticFilter(jobId: String?) {
+        _uiState.update {
+            it.copy(
+                semanticMatchingJobIds = jobId?.let { id -> setOf(id) },
+                statusBanner = if (jobId != null) "Filtered studio feed to semantic match." else null
+            )
+        }
+    }
+
+    fun runLocalCutout(job: MediaJobEntity) {
+        val path = job.outputFilePath ?: return
+        val sourceFile = File(path)
+        if (!sourceFile.exists()) return
+        scope.launch {
+            _uiState.update { it.copy(isGenerating = true, statusBanner = "Running ML Kit Subject Cutout...") }
+            val res = SubjectCutoutProcessor.extractTransparentCutout(
+                context = context,
+                sourceFile = sourceFile,
+                outputDir = repository.projectStore.assetsDir()
+            )
+            res.onSuccess { cutout ->
+                val newId = UUID.randomUUID().toString()
+                withContext(Dispatchers.IO) {
+                    mediaJobDao.upsertJob(
+                        MediaJobEntity(
+                            id = newId,
+                            mediaType = "IMAGE",
+                            engineMode = LuminaApexXEngine.ENGINE_ID,
+                            prompt = "${job.prompt} [Cutout RGBA]",
+                            stylePreset = "ML Kit Cutout",
+                            aspectRatio = job.aspectRatio,
+                            status = "COMPLETED",
+                            statusMessage = if (cutout.usedMlKitSegmentation) "ML Kit Subject Segmentation PNG" else "Foreground Heuristic Alpha Cutout",
+                            progressPercent = 100,
+                            outputFilePath = cutout.outputFile.absolutePath,
+                            thumbnailPath = cutout.outputFile.absolutePath,
+                            modelUsed = "ML Kit Subject Cutout ($0.00)",
+                            createdAtEpochMs = System.currentTimeMillis()
+                        )
+                    )
+                }
+                _uiState.update {
+                    it.copy(
+                        isGenerating = false,
+                        beforeAfterSourceByJobId = it.beforeAfterSourceByJobId + (newId to path),
+                        statusBanner = "Transparent PNG cutout saved (${cutout.width}x${cutout.height})."
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { it.copy(isGenerating = false, errorBanner = err.localizedMessage ?: "Cutout failed.") }
+            }
+        }
+    }
+
+    fun runLocalSuperResolution(job: MediaJobEntity, scale: Int) {
+        val path = job.outputFilePath ?: return
+        val sourceFile = File(path)
+        if (!sourceFile.exists()) return
+        scope.launch {
+            _uiState.update { it.copy(isGenerating = true, statusBanner = "Tiled ${scale}x Super-Resolution...") }
+            val res = TiledSuperResolutionEngine.upscaleImageFile(
+                context = context,
+                sourceFile = sourceFile,
+                outputDir = repository.projectStore.assetsDir(),
+                requestedScale = scale
+            )
+            res.onSuccess { up ->
+                val newId = UUID.randomUUID().toString()
+                withContext(Dispatchers.IO) {
+                    mediaJobDao.upsertJob(
+                        MediaJobEntity(
+                            id = newId,
+                            mediaType = "IMAGE",
+                            engineMode = LuminaApexXEngine.ENGINE_ID,
+                            prompt = "${job.prompt} [${up.scaleFactor}x Upscale]",
+                            stylePreset = "${up.scaleFactor}x Super-Res",
+                            aspectRatio = job.aspectRatio,
+                            status = "COMPLETED",
+                            statusMessage = "${up.backendUsed} • ${up.tilesProcessed} tiles -> ${up.outputWidth}x${up.outputHeight}",
+                            progressPercent = 100,
+                            outputFilePath = up.outputFile.absolutePath,
+                            thumbnailPath = up.outputFile.absolutePath,
+                            modelUsed = "${up.scaleFactor}x Tiled Super-Res ($0.00)",
+                            createdAtEpochMs = System.currentTimeMillis()
+                        )
+                    )
+                }
+                _uiState.update {
+                    it.copy(
+                        isGenerating = false,
+                        beforeAfterSourceByJobId = it.beforeAfterSourceByJobId + (newId to path),
+                        statusBanner = "${up.scaleFactor}x Upscaled to ${up.outputWidth}x${up.outputHeight} (${up.tilesProcessed} tiles)."
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { it.copy(isGenerating = false, errorBanner = err.localizedMessage ?: "Super-resolution failed.") }
+            }
+        }
+    }
+
+    fun runLocalBokehAndRelight(job: MediaJobEntity, params: BokehAndRelightParams) {
+        val path = job.outputFilePath ?: return
+        val sourceFile = File(path)
+        if (!sourceFile.exists()) return
+        scope.launch {
+            _uiState.update { it.copy(isGenerating = true, statusBanner = "Rendering Depth Bokeh & 2.5D Relighting...") }
+            val res = PortraitBokehAndRelightProcessor.applyBokehAndRelight(
+                context = context,
+                sourceFile = sourceFile,
+                outputDir = repository.projectStore.assetsDir(),
+                params = params
+            )
+            res.onSuccess { out ->
+                val newId = UUID.randomUUID().toString()
+                withContext(Dispatchers.IO) {
+                    mediaJobDao.upsertJob(
+                        MediaJobEntity(
+                            id = newId,
+                            mediaType = "IMAGE",
+                            engineMode = LuminaApexXEngine.ENGINE_ID,
+                            prompt = "${job.prompt} [Bokeh/Relight]",
+                            stylePreset = "Depth Bokeh",
+                            aspectRatio = job.aspectRatio,
+                            status = "COMPLETED",
+                            statusMessage = "${out.depthBackend} • Blur ${params.bokehRadiusPx}px",
+                            progressPercent = 100,
+                            outputFilePath = out.outputFile.absolutePath,
+                            thumbnailPath = out.outputFile.absolutePath,
+                            modelUsed = "Depth Bokeh + 2.5D Relight ($0.00)",
+                            createdAtEpochMs = System.currentTimeMillis()
+                        )
+                    )
+                }
+                _uiState.update {
+                    it.copy(
+                        isGenerating = false,
+                        beforeAfterSourceByJobId = it.beforeAfterSourceByJobId + (newId to path),
+                        statusBanner = "Depth bokeh & relight pass saved."
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update { it.copy(isGenerating = false, errorBanner = err.localizedMessage ?: "Depth bokeh failed.") }
+            }
+        }
+    }
+
+    fun submitMaskOrOutpaintEdit(
+        job: MediaJobEntity,
+        operation: String,
+        editPrompt: String,
+        baseFileOverride: File? = null,
+        maskFile: File? = null,
+        maskGrayscale: List<Int>? = null
+    ) {
+        val baseFile = baseFileOverride ?: job.outputFilePath?.let { File(it) } ?: return
+        if (!baseFile.exists()) return
+        val st = _uiState.value
+        scope.launch {
+            _uiState.update { it.copy(isGenerating = true, statusBanner = "Running $operation (DreamShaper-8-LCM)...") }
+            val jobId = UUID.randomUUID().toString()
+            withContext(Dispatchers.IO) {
+                mediaJobDao.upsertJob(
+                    MediaJobEntity(
+                        id = jobId,
+                        mediaType = "IMAGE",
+                        engineMode = LuminaApexXEngine.ENGINE_ID,
+                        prompt = "$operation: $editPrompt",
+                        stylePreset = operation,
+                        aspectRatio = job.aspectRatio,
+                        status = "GENERATING_FRAMES",
+                        statusMessage = "Inpaint / Outpaint via Gateway...",
+                        progressPercent = 55,
+                        createdAtEpochMs = System.currentTimeMillis()
+                    )
+                )
+            }
+            val res = repository.editImage(
+                prompt = editPrompt,
+                operation = operation,
+                provider = "cloudflare_flux",
+                routingMode = st.routingMode,
+                baseImageFile = baseFile,
+                maskImageFile = maskFile,
+                maskGrayscale = maskGrayscale,
+                negativePrompt = st.proTuning.negativePrompt.ifBlank { null },
+                strength = st.proTuning.strength,
+                references = st.references.take(10),
+                outputFormat = st.outputFormat,
+                resolution = st.resolutionTier,
+                background = if (st.transparentBg) "transparent" else "opaque"
+            )
+            res.onSuccess { out ->
+                val primary = out.savedArtifacts.firstOrNull()
+                if (primary != null) {
+                    withContext(Dispatchers.IO) {
+                        mediaJobDao.markCompleted(
+                            id = jobId,
+                            outputPath = primary.localPath,
+                            thumbnailPath = primary.localPath,
+                            modelUsed = "${out.modelId} ($operation)",
+                            message = "$operation complete"
+                        )
+                    }
+                    _uiState.update {
+                        it.copy(
+                            isGenerating = false,
+                            beforeAfterSourceByJobId = job.outputFilePath?.let { orig ->
+                                it.beforeAfterSourceByJobId + (jobId to orig)
+                            } ?: it.beforeAfterSourceByJobId,
+                            statusBanner = "$operation finished."
+                        )
+                    }
+                } else {
+                    withContext(Dispatchers.IO) { mediaJobDao.markFailed(jobId, "Failed", "No edited output returned.") }
+                    _uiState.update { it.copy(isGenerating = false, errorBanner = "No edited artifact returned.") }
+                }
+            }.onFailure { err ->
+                withContext(Dispatchers.IO) { mediaJobDao.markFailed(jobId, "Failed", err.localizedMessage ?: "$operation failed.") }
+                _uiState.update { it.copy(isGenerating = false, errorBanner = err.localizedMessage ?: "$operation failed.") }
+            }
+        }
+    }
+
+    fun applySurgicalRefine(job: MediaJobEntity, correctionPrompt: String) {
+        val cleanFix = correctionPrompt.trim()
+        if (cleanFix.isEmpty()) return
+        val combinedPrompt = "${job.prompt}. Surgical fix: $cleanFix"
+        scope.launch {
+            executeGenerate(
+                prompt = combinedPrompt,
+                aspectRatio = job.aspectRatio,
+                blueprintRawJson = _uiState.value.latestBlueprint?.rawJson,
+                confirmPaid = false,
+                maxCostUsd = null
+            )
+        }
+    }
+
+    fun recordPosterTypographyJob(sourceJob: MediaJobEntity, overlaidFile: File) {
+        val newId = UUID.randomUUID().toString()
+        scope.launch(Dispatchers.IO) {
+            mediaJobDao.upsertJob(
+                MediaJobEntity(
+                    id = newId,
+                    mediaType = "IMAGE",
+                    engineMode = LuminaApexXEngine.ENGINE_ID,
+                    prompt = "${sourceJob.prompt} [Poster Typography]",
+                    stylePreset = "Poster Typography",
+                    aspectRatio = sourceJob.aspectRatio,
+                    status = "COMPLETED",
+                    statusMessage = "Native BN/HI/EN Poster Typography Composite",
+                    progressPercent = 100,
+                    outputFilePath = overlaidFile.absolutePath,
+                    thumbnailPath = overlaidFile.absolutePath,
+                    modelUsed = "Canvas Poster Studio ($0.00)",
+                    createdAtEpochMs = System.currentTimeMillis()
+                )
+            )
+            withContext(Dispatchers.Main) {
+                _uiState.update {
+                    it.copy(
+                        beforeAfterSourceByJobId = sourceJob.outputFilePath?.let { orig ->
+                            it.beforeAfterSourceByJobId + (newId to orig)
+                        } ?: it.beforeAfterSourceByJobId,
+                        statusBanner = "Poster typography baked to image."
+                    )
+                }
+            }
+        }
+    }
+
     fun buildL7VideoHandoff(job: MediaJobEntity): Pair<String, String> {
         val path = job.outputFilePath.orEmpty()
         val bp = _uiState.value.latestBlueprint
@@ -1025,8 +1614,10 @@ class CarbonImageController(
             CarbonImageRoutingMode.RECRAFT_V4_1 -> "recraft"
             CarbonImageRoutingMode.META_MUSE_IMAGE_2 -> "meta_muse_image"
             CarbonImageRoutingMode.KLING_IMAGE_4 -> "kling_image"
+            CarbonImageRoutingMode.SEEDREAM_5_5 -> "seedream"
             CarbonImageRoutingMode.CF_FLUX_SCHNELL,
             CarbonImageRoutingMode.CF_FLUX2_KLEIN,
+            CarbonImageRoutingMode.CF_FLUX2_KLEIN_9B,
             CarbonImageRoutingMode.CF_FLUX2_DEV,
             CarbonImageRoutingMode.CF_LUCID_ORIGIN,
             CarbonImageRoutingMode.PARALLEL_COMPARE -> "cloudflare_flux"

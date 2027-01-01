@@ -11,10 +11,36 @@ import type {
   ImageIntentCategory,
   MaterialLightingPlan,
   SceneGraph,
+  StructuredPromptBuilderInput,
   SubjectContinuitySpec,
   TypographyLayoutPlan,
   VisualThinkingMode
 } from "./types.js";
+
+export function normalizeBrandHexColors(raw?: string[]): string[] {
+  if (!Array.isArray(raw)) return [];
+  const valid: string[] = [];
+  for (const c of raw) {
+    const clean = String(c ?? "").trim().toUpperCase();
+    if (/^#[0-9A-F]{6}$/.test(clean) && !valid.includes(clean)) {
+      valid.push(clean);
+      if (valid.length >= 3) break;
+    }
+  }
+  return valid;
+}
+
+export function formatStructuredPromptClause(sp?: StructuredPromptBuilderInput): string {
+  if (!sp) return "";
+  const parts: string[] = [];
+  if (sp.subject?.trim()) parts.push(`Subject: ${sp.subject.trim()}`);
+  if (sp.pose?.trim()) parts.push(`Pose: ${sp.pose.trim()}`);
+  if (sp.lighting?.trim()) parts.push(`Lighting setup: ${sp.lighting.trim()}`);
+  if (sp.lens?.trim()) parts.push(`Optics: ${sp.lens.trim()}`);
+  if (sp.camera_angle?.trim()) parts.push(`Camera angle: ${sp.camera_angle.trim()}`);
+  if (sp.mood?.trim()) parts.push(`Mood: ${sp.mood.trim()}`);
+  return parts.length > 0 ? ` ${parts.join(", ")}.` : "";
+}
 
 export function compileProviderPrompts(params: {
   masterPromptEn: string;
@@ -24,12 +50,20 @@ export function compileProviderPrompts(params: {
   subjects: SubjectContinuitySpec[];
   materialLighting: MaterialLightingPlan;
   typography: TypographyLayoutPlan;
+  brandHexColors?: string[];
+  structuredPrompt?: StructuredPromptBuilderInput;
   requestedQuality?: "low" | "medium" | "high" | "xhigh" | "max" | "auto";
   requestedComplexity?: "low" | "medium" | "high";
 }): CompiledProviderPrompts {
   const hero = params.sceneGraph.nodes.find((n) => n.role === "hero")?.label ?? params.masterPromptEn;
   const lightingClause = params.materialLighting.lighting_rig;
   const materialClause = params.materialLighting.materials.slice(0, 4).join(", ");
+  const paletteColors = normalizeBrandHexColors(params.brandHexColors);
+  const paletteClause =
+    paletteColors.length > 0
+      ? ` Strict brand color palette lock: primary/accent swatches ${paletteColors.join(", ")} with cohesive color grading.`
+      : "";
+  const structuredClause = formatStructuredPromptClause(params.structuredPrompt);
   const textClause =
     params.typography.blocks.length > 0
       ? ` Render exact literal text verbatim: ${params.typography.blocks.map((b) => `"${b.exact_text}" in ${b.placement_zone}`).join("; ")}.`
@@ -79,21 +113,23 @@ export function compileProviderPrompts(params: {
       })()
     : "";
 
-  const naturalMaster = `${params.masterPromptEn}. Lighting: ${lightingClause}. Materials: ${materialClause}.${pbrMaterialClause}${anatomyClause}${subjectContinuityClause}${textClause}`.trim();
+  const naturalMaster = `${params.masterPromptEn}.${structuredClause} Lighting: ${lightingClause}. Materials: ${materialClause}.${paletteClause}${pbrMaterialClause}${anatomyClause}${subjectContinuityClause}${textClause}`
+    .replace(/\s+/g, " ")
+    .trim();
 
-  const cfFluxPrompt = `${params.masterPromptEn}, ${lightingClause}, ${materialClause},${pbrMaterialClause} crisp micro-detail, coherent spatial depth${anatomyClause}${textClause}`
+  const cfFluxPrompt = `${params.masterPromptEn},${structuredClause} ${lightingClause}, ${materialClause},${paletteClause}${pbrMaterialClause} crisp micro-detail, coherent spatial depth${anatomyClause}${textClause}`
     .replace(/\s+/g, " ")
     .trim()
     .slice(0, 1800);
 
   const recraftPrompt =
     params.intent === "editable_svg" || params.intent === "logo_icon"
-      ? `Clean vector graphic design for ${hero}: crisp mathematical Bezier curves, balanced negative space (${params.sceneGraph.negative_space_zones.join(", ")}), flat geometric precision, zero raster grain.${textClause}`
+      ? `Clean vector graphic design for ${hero}:${structuredClause} crisp mathematical Bezier curves, balanced negative space (${params.sceneGraph.negative_space_zones.join(", ")}), flat geometric precision, zero raster grain.${paletteClause}${textClause}`
       : `${naturalMaster} Commercial editorial studio finish.`;
 
   const klingRefs = params.subjects
     .flatMap((s) => s.reference_image_ids.map((id) => `@${id}`))
-    .slice(0, 6)
+    .slice(0, 10)
     .join(" ");
 
   return {
@@ -113,6 +149,7 @@ export function compileProviderPrompts(params: {
     flux_bfl: `${params.masterPromptEn}. Camera & optic physics: ${params.materialLighting.lens_and_sensor}, ${lightingClause}, tactile surfaces (${materialClause}).${anatomyClause}`,
     recraft: recraftPrompt,
     meta_muse_image: naturalMaster,
-    kling_image: `${klingRefs ? `${klingRefs} ` : ""}${naturalMaster} Grounded contact shadows and multi-panel continuity.`
+    kling_image: `${klingRefs ? `${klingRefs} ` : ""}${naturalMaster} Grounded contact shadows and multi-panel continuity.`,
+    seedream: naturalMaster
   };
 }

@@ -36,6 +36,7 @@ import { runVideoDirectorBrain } from "./directorBrain.js";
 import { runVideoQaAudit, type VideoQaAuditRequest } from "./qaAuditor.js";
 import {
   buildVideoProviderCatalog,
+  classifyVideoUpstreamFailure,
   listConfiguredPaidVideoProviders,
   scoreVideoProviders,
   sharedVideoCircuitBreaker
@@ -656,7 +657,17 @@ export async function handlePostVideoJob(
     return jsonResponse(freeJobWithToken, 200, authHeaders);
   }
 
-  const preferred = (body.provider ?? body.preferred_provider)?.trim().toLowerCase() as VideoProviderId | undefined;
+  const rawPreferred = (body.provider ?? body.preferred_provider)?.trim().toLowerCase();
+  const isSuperMixSlot = rawPreferred === "chronos_supermix" || rawPreferred === "auto";
+  const allowAutoCascade =
+    body.auto_cascade === true ||
+    body.allow_free_fallback === true ||
+    !rawPreferred ||
+    isSuperMixSlot;
+  const preferred =
+    isSuperMixSlot || !rawPreferred ? undefined : (rawPreferred as VideoProviderId);
+  const requestedSlot = rawPreferred || "chronos_supermix";
+
   if (preferred === "huggingface" && !env.HF_TOKEN?.trim()) {
     return jsonResponse(
       {
@@ -724,10 +735,6 @@ export async function handlePostVideoJob(
         ? "DRAFT"
         : "FINAL";
   const isDraft = renderStage === "DRAFT";
-  const effectiveResolution =
-    isDraft && costBreakdown.draft_resolution
-      ? costBreakdown.draft_resolution
-      : normalizeResolutionForProvider(provider, blueprint.resolution_tier);
   const estimatedCost = isDraft ? costBreakdown.draft_cost_usd : costBreakdown.final_cost_usd;
 
   // Enforce Zero-Spend Billing Guard BEFORE dispatching to ANY paid provider (tier_0_free huggingface is $0.00).
@@ -754,128 +761,288 @@ export async function handlePostVideoJob(
     );
   }
 
+  const startSubmitMs = nowFn();
   const safetyIdentifier = (await sha256Hex(`${authUidHash}:${body.safety_seed ?? "sandy"}`)).slice(0, 48);
-  const compiledPrompt = resolveProviderPrompt(provider, body.prompt, blueprint);
 
-  try {
-    if (provider === "meta_muse") {
-      validateMetaMuseReferences({
-        prompt: body.prompt,
-        aspectRatio: blueprint.aspect_ratio,
-        references: refs
+  const cascadeCandidates = allowAutoCascade
+    ? [
+        chosenScore,
+        ...ranked.filter(
+          (r) =>
+            r.provider !== chosenScore.provider &&
+            r.configured &&
+            r.eligible &&
+            r.model_slug_verified !== false
+        )
+      ]
+    : [chosenScore];
+
+  const fallbackHops: Array<{ model_id: string; provider: string; reason: string; status_code?: number }> = [];
+  let lastError: unknown = null;
+  let lastProvider: VideoProviderId = provider;
+
+  for (let idx = 0; idx < cascadeCandidates.length; idx++) {
+    const candidate = cascadeCandidates[idx];
+    const candProvider = candidate.provider;
+    const candModelId = idx === 0 ? modelId : candidate.model_id;
+    const candBreakdown =
+      idx === 0
+        ? costBreakdown
+        : estimateVideoCost({
+            provider: candProvider,
+            modelId: candModelId,
+            durationSec: blueprint.target_duration_sec,
+            finalResolution: blueprint.resolution_tier,
+            includeAudio: blueprint.include_audio
+          });
+    const candRenderStage =
+      body.render_stage === "FINAL"
+        ? "FINAL"
+        : candBreakdown.supports_draft_first
+          ? "DRAFT"
+          : "FINAL";
+    const candIsDraft = candRenderStage === "DRAFT";
+    const candResolution =
+      candIsDraft && candBreakdown.draft_resolution
+        ? candBreakdown.draft_resolution
+        : normalizeResolutionForProvider(candProvider, blueprint.resolution_tier);
+    const candCost = candIsDraft ? candBreakdown.draft_cost_usd : candBreakdown.final_cost_usd;
+    const compiledPrompt = resolveProviderPrompt(candProvider, body.prompt, blueprint);
+    lastProvider = candProvider;
+
+    try {
+      if (candProvider === "meta_muse") {
+        validateMetaMuseReferences({
+          prompt: body.prompt,
+          aspectRatio: blueprint.aspect_ratio,
+          references: refs
+        });
+      }
+      const submitted = await dispatchSubmit(
+        candProvider,
+        env,
+        {
+          prompt: compiledPrompt,
+          modelId: candModelId,
+          durationSec: blueprint.target_duration_sec,
+          aspectRatio: blueprint.aspect_ratio,
+          resolution: candResolution,
+          includeAudio: blueprint.include_audio,
+          isDraft: candIsDraft,
+          references: refs,
+          previousInteractionId: body.previous_interaction_id,
+          safetyIdentifier,
+          seed: body.seed,
+          promptExtend: body.prompt_extend
+        },
+        fetchImpl
+      );
+
+      sharedVideoCircuitBreaker.recordSuccess(candProvider);
+      const latencyMs = Math.max(0, nowFn() - startSubmitMs);
+      const jobId = encodeJobHandle({
+        v: 1,
+        p: candProvider,
+        m: submitted.model_id,
+        u: submitted.upstream_id,
+        d: candIsDraft,
+        dr: submitted.draft_id,
+        i: submitted.interaction_id,
+        r: candResolution,
+        dur: blueprint.target_duration_sec,
+        ar: blueprint.aspect_ratio,
+        cost: candCost,
+        c: nowIso,
+        exp: submitted.expires_at
       });
-    }
-    const submitted = await dispatchSubmit(
-      provider,
-      env,
-      {
-        prompt: compiledPrompt,
-        modelId,
-        durationSec: blueprint.target_duration_sec,
-        aspectRatio: blueprint.aspect_ratio,
-        resolution: effectiveResolution,
-        includeAudio: blueprint.include_audio,
-        isDraft,
-        references: refs,
-        previousInteractionId: body.previous_interaction_id,
-        safetyIdentifier,
-        seed: body.seed,
-        promptExtend: body.prompt_extend
-      },
-      fetchImpl
-    );
 
-    sharedVideoCircuitBreaker.recordSuccess(provider);
-    const jobId = encodeJobHandle({
-      v: 1,
-      p: provider,
-      m: submitted.model_id,
-      u: submitted.upstream_id,
-      d: isDraft,
-      dr: submitted.draft_id,
-      i: submitted.interaction_id,
-      r: effectiveResolution,
-      dur: blueprint.target_duration_sec,
-      ar: blueprint.aspect_ratio,
-      cost: estimatedCost,
-      c: nowIso,
-      exp: submitted.expires_at
-    });
+      const hfInlineB64 =
+        typeof submitted.metadata?.video_base64 === "string" ? submitted.metadata.video_base64 : undefined;
+      const hfBinaryCached = submitted.metadata?.binary_cached === true;
+      const rescued = fallbackHops.length > 0;
+      const firstHop = fallbackHops[0];
+      const rescueBanner = rescued
+        ? `${firstHop.provider} hit ${firstHop.status_code ?? "limit"} — auto-switched seamlessly to ${submitted.model_id}`
+        : null;
+      const executionTrace = {
+        requestedSlot,
+        winningModel: submitted.model_id,
+        tierUsed: candProvider === "huggingface" ? "TIER_4_FREE_CLOUD" : "TIER_1_FRONTIER_PRO",
+        parallelCandidatesEvaluated: idx + 1,
+        fallbackHops,
+        latencyMs,
+        qaScore: null,
+        estimatedCostUsd: candCost
+      };
+      const baseJob: CarbonVideoJob = {
+        job_id: jobId,
+        provider: candProvider,
+        model_id: submitted.model_id,
+        mode: "LIVE_VIDEO_RENDER",
+        engine_tier: "NEURAL_VIDEO_TRUE_MOTION",
+        fallback_reason: rescued ? rescueBanner : null,
+        rescue_banner: rescueBanner,
+        fallback_hops: fallbackHops,
+        execution_trace: executionTrace,
+        status: submitted.status,
+        upstream_id: submitted.upstream_id,
+        draft_id: submitted.draft_id,
+        interaction_id: submitted.interaction_id,
+        video_url: submitted.video_url,
+        video_base64: hfInlineB64,
+        download_proxy_path:
+          (candProvider === "meta_muse" || candProvider === "sora" || (candProvider === "huggingface" && (hfInlineB64 || hfBinaryCached)))
+            ? `/v1/video/jobs/${encodeURIComponent(jobId)}/content`
+            : undefined,
+        expires_at: submitted.expires_at,
+        estimated_cost_usd: candCost,
+        resolution: candResolution,
+        duration_sec: blueprint.target_duration_sec,
+        aspect_ratio: blueprint.aspect_ratio,
+        safety_identifier: safetyIdentifier,
+        blueprint,
+        created_at: nowIso,
+        updated_at: nowIso,
+        metadata: {
+          ...(submitted.metadata ?? {}),
+          execution_trace: executionTrace,
+          ...(rescued ? { fallback_hops: fallbackHops } : {})
+        }
+      };
+      const jobToken = await issueSignedVideoJobToken(env, baseJob, nowFn(), candIsDraft);
+      const job: CarbonVideoJob = jobToken ? { ...baseJob, job_token: jobToken } : baseJob;
+      setJobInStore(jobId, job);
+      await writeJobToKv(env, job);
+      return jsonResponse(job, 202, authHeaders);
+    } catch (err) {
+      lastError = err;
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const httpStatus =
+        err instanceof UpstreamVideoModelError
+          ? err.httpStatus
+          : (() => {
+              const m = rawMsg.match(/\bHTTP\s+([45]\d{2})\b/i);
+              return m ? Number(m[1]) : undefined;
+            })();
+      const isClientValidation =
+        !(err instanceof UpstreamVideoModelError) &&
+        /requires duration <= 10s|invalid_request|forbids combining|deprecated model|must be|allows max/i.test(rawMsg);
+      const isInvalidKey = httpStatus === 401 || /invalid api key|unauthorized/i.test(rawMsg);
+      const safeMsg = redactSecrets(rawMsg, collectAllConfiguredSecrets(env));
 
-    const hfInlineB64 =
-      typeof submitted.metadata?.video_base64 === "string" ? submitted.metadata.video_base64 : undefined;
-    const hfBinaryCached = submitted.metadata?.binary_cached === true;
-    const baseJob: CarbonVideoJob = {
-      job_id: jobId,
-      provider,
-      model_id: submitted.model_id,
-      mode: "LIVE_VIDEO_RENDER",
-      engine_tier: "NEURAL_VIDEO_TRUE_MOTION",
-      fallback_reason: null,
-      status: submitted.status,
-      upstream_id: submitted.upstream_id,
-      draft_id: submitted.draft_id,
-      interaction_id: submitted.interaction_id,
-      video_url: submitted.video_url,
-      video_base64: hfInlineB64,
-      download_proxy_path:
-        (provider === "meta_muse" || provider === "sora" || (provider === "huggingface" && (hfInlineB64 || hfBinaryCached)))
-          ? `/v1/video/jobs/${encodeURIComponent(jobId)}/content`
-          : undefined,
-      expires_at: submitted.expires_at,
-      estimated_cost_usd: estimatedCost,
-      resolution: effectiveResolution,
-      duration_sec: blueprint.target_duration_sec,
-      aspect_ratio: blueprint.aspect_ratio,
-      safety_identifier: safetyIdentifier,
-      blueprint,
-      created_at: nowIso,
-      updated_at: nowIso,
-      metadata: submitted.metadata
-    };
-    const jobToken = await issueSignedVideoJobToken(env, baseJob, nowFn(), isDraft);
-    const job: CarbonVideoJob = jobToken ? { ...baseJob, job_token: jobToken } : baseJob;
-    setJobInStore(jobId, job);
-    await writeJobToKv(env, job);
-    return jsonResponse(job, 202, authHeaders);
-  } catch (err) {
-    if (err instanceof UpstreamVideoModelError) {
-      sharedVideoCircuitBreaker.recordFailure(provider, nowFn());
-      const safeMsg = redactSecrets(err.message, collectAllConfiguredSecrets(env));
+      if (!isClientValidation) {
+        const failureClass =
+          !allowAutoCascade && candProvider === "huggingface"
+            ? "TRANSIENT"
+            : classifyVideoUpstreamFailure(err, httpStatus);
+        sharedVideoCircuitBreaker.recordFailure(candProvider, nowFn(), failureClass, { reason: safeMsg });
+      }
+
+      const canCascade = allowAutoCascade && !isClientValidation && !isInvalidKey;
+      if (canCascade) {
+        fallbackHops.push({
+          model_id: candModelId,
+          provider: candProvider,
+          reason: safeMsg,
+          ...(httpStatus ? { status_code: httpStatus } : {})
+        });
+        if (idx + 1 < cascadeCandidates.length) {
+          continue;
+        }
+        // All cloud video providers exhausted quota/failed in auto/supermix/allow_free_fallback mode -> rescue into $0.00 Free Director Storyboard!
+        const firstHop = fallbackHops[0];
+        const rescueBanner = `${firstHop.provider} hit ${firstHop.status_code ?? "limit"} — auto-switched seamlessly to CHRONOS Free Director & Storyboard ($0.00)`;
+        const freeJobId = `cf_free_${authUidHash.slice(0, 8)}_${nowFn().toString(36)}`;
+        const executionTrace = {
+          requestedSlot,
+          winningModel: "chronos-hybrid-media3-ondevice",
+          tierUsed: "TIER_4_FREE_FLOOR",
+          parallelCandidatesEvaluated: fallbackHops.length + 1,
+          fallbackHops,
+          latencyMs: Math.max(0, nowFn() - startSubmitMs),
+          qaScore: null,
+          estimatedCostUsd: 0
+        };
+        const freeJob: CarbonVideoJob = {
+          job_id: freeJobId,
+          provider: "carbon_storyboard",
+          model_id: "chronos-hybrid-media3-ondevice",
+          mode: "FREE_DIRECTOR_STORYBOARD_MODE",
+          engine_tier: "STORYBOARD_CINEMA_FALLBACK",
+          fallback_reason: rescueBanner,
+          rescue_banner: rescueBanner,
+          fallback_hops: fallbackHops,
+          execution_trace: executionTrace,
+          status: "COMPLETED",
+          estimated_cost_usd: 0,
+          resolution: blueprint.resolution_tier,
+          duration_sec: blueprint.target_duration_sec,
+          aspect_ratio: blueprint.aspect_ratio,
+          blueprint,
+          created_at: nowIso,
+          updated_at: nowIso,
+          metadata: {
+            storyboard_only: true,
+            auto_rescued: true,
+            fallback_hops: fallbackHops,
+            execution_trace: executionTrace
+          }
+        };
+        setJobInStore(freeJobId, freeJob);
+        const jobToken = await issueSignedVideoJobToken(env, freeJob, nowFn(), false);
+        const freeJobWithToken: CarbonVideoJob = jobToken ? { ...freeJob, job_token: jobToken } : freeJob;
+        setJobInStore(freeJobId, freeJobWithToken);
+        await writeJobToKv(env, freeJobWithToken);
+        return jsonResponse(freeJobWithToken, 200, authHeaders);
+      }
+
+      if (err instanceof UpstreamVideoModelError) {
+        return jsonResponse(
+          {
+            error: {
+              code: UPSTREAM_MODEL_UNAVAILABLE_CODE,
+              message: safeMsg,
+              type: "upstream_model_unavailable",
+              provider: err.provider,
+              model_id: err.modelId,
+              upstream_status: err.httpStatus,
+              fallback_recommended: "free_storyboard"
+            }
+          },
+          502,
+          authHeaders
+        );
+      }
       return jsonResponse(
         {
           error: {
-            code: UPSTREAM_MODEL_UNAVAILABLE_CODE,
             message: safeMsg,
-            type: "upstream_model_unavailable",
-            provider: err.provider,
-            model_id: err.modelId,
-            upstream_status: err.httpStatus,
-            fallback_recommended: "free_storyboard"
+            type: isClientValidation ? "invalid_request_error" : "upstream_video_error",
+            provider: candProvider
           }
         },
-        502,
+        isClientValidation ? 400 : 502,
         authHeaders
       );
     }
-    const rawMsg = err instanceof Error ? err.message : String(err);
-    const isClientValidation =
-      /requires duration <= 10s|invalid_request|forbids combining|deprecated model|must be|allows max/i.test(rawMsg);
-    if (!isClientValidation) {
-      sharedVideoCircuitBreaker.recordFailure(provider, nowFn());
-    }
-    const safeMsg = redactSecrets(rawMsg, collectAllConfiguredSecrets(env));
-    return jsonResponse(
-      {
-        error: {
-          message: safeMsg,
-          type: isClientValidation ? "invalid_request_error" : "upstream_video_error"
-        }
-      },
-      isClientValidation ? 400 : 502,
-      authHeaders
-    );
   }
+
+  const safeMsg = redactSecrets(
+    lastError instanceof Error ? lastError.message : String(lastError ?? "All video providers failed."),
+    collectAllConfiguredSecrets(env)
+  );
+  return jsonResponse(
+    {
+      error: {
+        message: safeMsg,
+        type: "upstream_video_error",
+        provider: lastProvider,
+        fallback_hops: fallbackHops
+      }
+    },
+    502,
+    authHeaders
+  );
 }
 
 export async function handleGetVideoJob(

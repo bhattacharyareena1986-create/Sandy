@@ -3,6 +3,17 @@
  * Update broken or retired free model IDs here and redeploy in seconds—no Android APK rebuild required.
  */
 
+export {
+  buildUnifiedCapabilityRegistry,
+  type CarbonCapabilityEntry,
+  type CarbonCostTier,
+  type CarbonDeprecationStatus,
+  type CarbonModelModality,
+  type CarbonReadinessState,
+  type UnifiedDropdownSlot,
+  type UnifiedStudioDropdown
+} from "./fusion/capabilityRegistry.js";
+
 export type ProviderKey =
   | "groq"
   | "gemini"

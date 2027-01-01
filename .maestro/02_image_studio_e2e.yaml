@@ -1,0 +1,70 @@
+appId: com.sandyos.supermixed.app
+name: 02 — Image Studio (LUMINA APEX-X) E2E
+tags:
+  - studio
+  - full
+---
+- extendedWaitUntil:
+    visible:
+      id: "studio_hamburger_button"
+    timeout: 10000
+
+# Navigate via drawer to Image Studio
+- tapOn:
+    id: "studio_hamburger_button"
+- extendedWaitUntil:
+    visible:
+      id: "nav_tab_image_studio"
+    timeout: 6000
+- tapOn:
+    id: "nav_tab_image_studio"
+
+- extendedWaitUntil:
+    visible:
+      id: "image_studio_screen"
+    timeout: 15000
+- takeScreenshot: "02_image_studio_loaded"
+
+- assertNotVisible:
+    id: "image_error_banner"
+- assertVisible:
+    id: "image_active_status_pill"
+- assertVisible:
+    id: "carbon_image_projects_button"
+- assertVisible:
+    id: "image_attach_ref_button"
+
+# Verify Image Settings & 6-Slot Model Selector open cleanly
+- tapOn:
+    id: "image_settings_button"
+- extendedWaitUntil:
+    visible:
+      id: "image_settings_sheet"
+    timeout: 8000
+- scrollUntilVisible:
+    element:
+      id: "image_six_slot_selector"
+    direction: DOWN
+    timeout: 12000
+- takeScreenshot: "03_image_settings_models"
+- scrollUntilVisible:
+    element:
+      id: "image_settings_done"
+    direction: DOWN
+    timeout: 10000
+- tapOn:
+    id: "image_settings_done"
+- extendedWaitUntil:
+    notVisible:
+      id: "image_settings_sheet"
+    timeout: 6000
+
+# Enter prompt and verify Generate readiness without burning paid/free quota
+- tapOn:
+    id: "image_prompt_input"
+- inputText: "A glowing neon lotus floating over calm water at dusk"
+- hideKeyboard
+- assertVisible:
+    id: "image_generate_button"
+    enabled: true
+- takeScreenshot: "04_image_prompt_ready"

@@ -63,6 +63,7 @@ enum class CarbonImageRoutingMode(
     AUTO("auto", "Auto Carbon Fusion", false),
     CF_FLUX_SCHNELL("cf_flux_schnell", "FLUX 1 Schnell (Free)", false),
     CF_FLUX2_KLEIN("cf_flux2_klein", "FLUX.2 Klein (Free)", false),
+    CF_FLUX2_KLEIN_9B("cf_flux2_klein_9b", "FLUX.2 Klein 9B (Deep)", false),
     CF_FLUX2_DEV("cf_flux2_dev", "FLUX.2 Dev (Free)", false),
     CF_LUCID_ORIGIN("cf_lucid_origin", "Lucid Origin (Free)", false),
     GPT_IMAGE_2_6("gpt_image_2_6", "GPT Image 2.6", true),
@@ -72,6 +73,7 @@ enum class CarbonImageRoutingMode(
     RECRAFT_V4_1("recraft_v4_1", "Recraft V4.1 Vector", true),
     META_MUSE_IMAGE_2("meta_muse_image_2", "Meta Muse 2", true),
     KLING_IMAGE_4("kling_image_4", "Kling Image 4.0", true),
+    SEEDREAM_5_5("seedream_5_5", "Seedream 5.5", true),
     PARALLEL_COMPARE("parallel_compare", "Compare Free 2x/3x", false);
 
     companion object {
@@ -82,9 +84,14 @@ enum class CarbonImageRoutingMode(
 
 enum class CarbonImageReferenceRole(val wireName: String, val displayLabel: String) {
     SUBJECT("subject", "Subject"),
+    FACE("face", "Face"),
+    GARMENT("garment", "Garment"),
     STYLE("style", "Style"),
     POSE("pose", "Pose"),
     COMPOSITION("composition", "Composition"),
+    TEXTURE("texture", "Texture"),
+    LIGHTING("lighting", "Lighting"),
+    BACKGROUND("background", "Background"),
     PRODUCT("product", "Product"),
     MASK("mask", "Mask");
 
@@ -92,6 +99,120 @@ enum class CarbonImageReferenceRole(val wireName: String, val displayLabel: Stri
         fun fromWire(raw: String?): CarbonImageReferenceRole =
             entries.firstOrNull { it.wireName.equals(raw?.trim(), ignoreCase = true) } ?: SUBJECT
     }
+}
+
+data class StructuredPromptSpec(
+    val subject: String = "",
+    val pose: String = "",
+    val lighting: String = "",
+    val lens: String = "",
+    val cameraAngle: String = "",
+    val mood: String = ""
+) {
+    val isEmpty: Boolean
+        get() = subject.isBlank() && pose.isBlank() && lighting.isBlank() &&
+            lens.isBlank() && cameraAngle.isBlank() && mood.isBlank()
+
+    fun toRequestJson(): JSONObject = JSONObject().apply {
+        if (subject.isNotBlank()) put("subject", subject.trim())
+        if (pose.isNotBlank()) put("pose", pose.trim())
+        if (lighting.isNotBlank()) put("lighting", lighting.trim())
+        if (lens.isNotBlank()) put("lens", lens.trim())
+        if (cameraAngle.isNotBlank()) put("camera_angle", cameraAngle.trim())
+        if (mood.isNotBlank()) put("mood", mood.trim())
+    }
+
+    fun toComposerPrompt(): String = listOfNotNull(
+        subject.trim().takeIf { it.isNotEmpty() },
+        pose.trim().takeIf { it.isNotEmpty() }?.let { "pose: $it" },
+        lighting.trim().takeIf { it.isNotEmpty() }?.let { "lighting: $it" },
+        lens.trim().takeIf { it.isNotEmpty() }?.let { "lens: $it" },
+        cameraAngle.trim().takeIf { it.isNotEmpty() }?.let { "camera angle: $it" },
+        mood.trim().takeIf { it.isNotEmpty() }?.let { "mood: $it" }
+    ).joinToString(", ")
+
+    companion object {
+        fun fromJson(obj: JSONObject?): StructuredPromptSpec = if (obj == null) {
+            StructuredPromptSpec()
+        } else {
+            StructuredPromptSpec(
+                subject = obj.optString("subject"),
+                pose = obj.optString("pose"),
+                lighting = obj.optString("lighting"),
+                lens = obj.optString("lens"),
+                cameraAngle = obj.optString("camera_angle"),
+                mood = obj.optString("mood")
+            )
+        }
+    }
+}
+
+data class ProTuningConfig(
+    val seed: Long? = null,
+    val seedLocked: Boolean = false,
+    val steps: Int = 8,
+    val guidance: Float = 4.5f,
+    val strength: Float = 0.72f,
+    val negativePrompt: String = ""
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        if (seed != null) put("seed", seed)
+        put("seed_locked", seedLocked)
+        put("steps", steps)
+        put("guidance", guidance.toDouble())
+        put("strength", strength.toDouble())
+        put("negative_prompt", negativePrompt)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject?): ProTuningConfig = if (obj == null) {
+            ProTuningConfig()
+        } else {
+            ProTuningConfig(
+                seed = if (obj.has("seed") && !obj.isNull("seed")) obj.optLong("seed") else null,
+                seedLocked = obj.optBoolean("seed_locked", false),
+                steps = obj.optInt("steps", 8).coerceIn(1, 50),
+                guidance = obj.optDouble("guidance", 4.5).toFloat().coerceIn(1f, 20f),
+                strength = obj.optDouble("strength", 0.72).toFloat().coerceIn(0.05f, 1f),
+                negativePrompt = obj.optString("negative_prompt")
+            )
+        }
+    }
+}
+
+data class IndicTranslationResult(
+    val originalText: String,
+    val translatedText: String,
+    val sourceLanguage: String,
+    val sourceCode: String,
+    val targetLanguage: String,
+    val wasTranslated: Boolean,
+    val preservedExactTexts: List<String>,
+    val modelUsed: String
+) {
+    companion object {
+        fun fromJson(obj: JSONObject): IndicTranslationResult = IndicTranslationResult(
+            originalText = obj.optString("original_text"),
+            translatedText = obj.optString("translated_text"),
+            sourceLanguage = obj.optString("source_language", "English"),
+            sourceCode = obj.optString("source_code", "eng_Latn"),
+            targetLanguage = obj.optString("target_language", "English"),
+            wasTranslated = obj.optBoolean("was_translated", false),
+            preservedExactTexts = obj.optJSONArray("preserved_exact_texts").toStrings(),
+            modelUsed = obj.optString("model_used", "passthrough")
+        )
+    }
+}
+
+data class DetectedObjectBox(
+    val label: String,
+    val xMin: Float,
+    val yMin: Float,
+    val xMax: Float,
+    val yMax: Float
+) {
+    val centerX: Float get() = ((xMin + xMax) * 0.5f).coerceIn(0f, 1f)
+    val centerY: Float get() = ((yMin + yMax) * 0.5f).coerceIn(0f, 1f)
 }
 
 data class CarbonImageReference(
@@ -284,11 +405,25 @@ data class CarbonImageQaReport(
     val defects: List<String>,
     val surgicalCorrectionPrompt: String? = null,
     val recommendedCorrectionMode: String? = null,
+    val detectedObjects: List<DetectedObjectBox> = emptyList(),
     val summary: String
 ) {
     companion object {
         fun fromJson(obj: JSONObject): CarbonImageQaReport {
             val sub = obj.optJSONObject("sub_scores") ?: JSONObject()
+            val objArr = obj.optJSONArray("detected_objects") ?: JSONArray()
+            val detected = buildList {
+                for (i in 0 until objArr.length()) {
+                    val item = objArr.optJSONObject(i) ?: continue
+                    val label = item.optString("label").trim().ifBlank { continue }
+                    val box = item.optJSONArray("box")
+                    val x0 = box?.optDouble(0, 0.2)?.toFloat()?.coerceIn(0f, 1f) ?: 0.2f
+                    val y0 = box?.optDouble(1, 0.2)?.toFloat()?.coerceIn(0f, 1f) ?: 0.2f
+                    val x1 = box?.optDouble(2, 0.8)?.toFloat()?.coerceIn(0f, 1f) ?: 0.8f
+                    val y1 = box?.optDouble(3, 0.8)?.toFloat()?.coerceIn(0f, 1f) ?: 0.8f
+                    add(DetectedObjectBox(label = label, xMin = x0, yMin = y0, xMax = x1, yMax = y1))
+                }
+            }
             return CarbonImageQaReport(
                 auditorMode = obj.optString("auditor_mode", "DETERMINISTIC_BINARY_AUDIT"),
                 binaryValid = obj.optBoolean("binary_valid", true),
@@ -303,6 +438,7 @@ data class CarbonImageQaReport(
                 defects = obj.optJSONArray("defects").toStrings(),
                 surgicalCorrectionPrompt = obj.optString("surgical_correction_prompt").ifBlank { null },
                 recommendedCorrectionMode = obj.optString("recommended_correction_mode").ifBlank { null },
+                detectedObjects = detected,
                 summary = obj.optString("summary")
             )
         }

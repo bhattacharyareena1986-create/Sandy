@@ -67,11 +67,14 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -200,11 +203,13 @@ fun StudioNavigationShell(
         drawerState = drawerState,
         scrimColor = Color(0x441F1F1F),
         drawerContent = {
+            @OptIn(ExperimentalComposeUiApi::class)
             ModalDrawerSheet(
                 drawerContainerColor = MaterialTheme.colorScheme.background,
                 modifier = Modifier
                     .width(280.dp)
                     .fillMaxHeight()
+                    .semantics { testTagsAsResourceId = true }
                     .testTag("studio_navigation_drawer")
             ) {
                 Column(
@@ -249,6 +254,12 @@ fun StudioNavigationShell(
 
                     StudioMode.entries.forEach { mode ->
                         val isSelected = activeMode == mode
+                        val navAliasTag = when (mode) {
+                            StudioMode.PLAYGROUND -> "nav_tab_home"
+                            StudioMode.IMAGES -> "nav_tab_image_studio"
+                            StudioMode.VIDEO -> "nav_tab_video_studio"
+                            else -> null
+                        }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -276,7 +287,10 @@ fun StudioNavigationShell(
                                 text = mode.label,
                                 style = MaterialTheme.typography.bodyLarge,
                                 fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                                color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onBackground
+                                color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onBackground,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .then(if (navAliasTag != null) Modifier.testTag(navAliasTag) else Modifier)
                             )
                         }
                     }

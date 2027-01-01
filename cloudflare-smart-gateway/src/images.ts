@@ -275,7 +275,7 @@ function collectReferenceImages(body: ImageGenerationRequestBody): string[] {
       if (typeof item === "string" && item.trim().length > 0) list.push(item.trim());
     }
   }
-  return list.slice(0, 4);
+  return list.slice(0, 10);
 }
 
 const FLUX_SCHNELL_MAX_PROMPT_CHARS = 2000;
@@ -334,7 +334,7 @@ export function buildFlux2MultipartInput(params: {
   if (params.includeSteps) {
     form.set("steps", String(Math.max(1, Math.min(Math.floor(params.steps), 28))));
   }
-  params.refImagesB64.slice(0, 4).forEach((b64, idx) => {
+  params.refImagesB64.slice(0, 10).forEach((b64, idx) => {
     const bytes = base64ToBytes(b64);
     if (bytes && bytes.byteLength > 0) {
       const mime = detectImageMimeFromBytes(bytes);

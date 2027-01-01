@@ -25,7 +25,6 @@ import androidx.media3.transformer.EditedMediaItemSequence
 import androidx.media3.transformer.Effects
 import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
-import androidx.media3.transformer.TransformationRequest
 import androidx.media3.transformer.Transformer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -117,14 +116,11 @@ object VideoRenderPipeline {
         val encoderFactory = DefaultEncoderFactory.Builder(context)
             .setEnableFallback(true)
             .build()
-        val request = TransformationRequest.Builder()
-            .setVideoMimeType(MimeTypes.VIDEO_H264)
-            .setAudioMimeType(MimeTypes.AUDIO_AAC)
-            .build()
         return Transformer.Builder(context)
             .setLooper(looper)
             .setEncoderFactory(encoderFactory)
-            .setTransformationRequest(request)
+            .setVideoMimeType(MimeTypes.VIDEO_H264)
+            .setAudioMimeType(MimeTypes.AUDIO_AAC)
             .experimentalSetMaxFramesInEncoder(safeFrames)
             .build()
     }
@@ -270,7 +266,8 @@ object VideoRenderPipeline {
         transmuxVideo: Boolean,
         transmuxAudio: Boolean,
         timeoutMs: Long,
-        tag: String
+        tag: String,
+        frameRateCap: Int? = 30
     ): Boolean {
         val result = withTimeoutOrNull(timeoutMs) {
             withContext(Dispatchers.Main) {
@@ -279,6 +276,9 @@ object VideoRenderPipeline {
                         val transformer = buildHardenedTransformer(context, MAX_FRAMES_IN_ENCODER, Looper.getMainLooper())
                         val editedItems = inputs.map { file ->
                             val itemBuilder = EditedMediaItem.Builder(MediaItem.fromUri(Uri.fromFile(file)))
+                            if (!transmuxVideo && frameRateCap != null && frameRateCap > 0) {
+                                itemBuilder.setFrameRate(frameRateCap)
+                            }
                             if (videoEffects.isNotEmpty()) {
                                 itemBuilder.setEffects(Effects(emptyList(), videoEffects))
                             }

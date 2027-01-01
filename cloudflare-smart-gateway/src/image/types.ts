@@ -30,6 +30,7 @@ export type ImageRoutingMode =
   | "auto"
   | "cf_flux_schnell"
   | "cf_flux2_klein"
+  | "cf_flux2_klein_9b"
   | "cf_flux2_dev"
   | "cf_lucid_origin"
   | "gpt_image_2_6"
@@ -39,8 +40,10 @@ export type ImageRoutingMode =
   | "recraft_v4_1"
   | "meta_muse_image_2"
   | "kling_image_4"
+  | "seedream_5_5"
   | "parallel_compare"
-  | "super_mix_parallel";
+  | "super_mix_parallel"
+  | "lumina_supermix";
 
 export type ImageProviderId =
   | "cloudflare_flux"
@@ -50,18 +53,33 @@ export type ImageProviderId =
   | "flux_bfl"
   | "recraft"
   | "meta_muse_image"
-  | "kling_image";
+  | "kling_image"
+  | "seedream";
 
 export type ImageResolutionTier = "1K" | "2K" | "4K" | "8K";
 export type ImageOutputFormat = "webp" | "png" | "jpeg" | "gif" | "svg";
 export type ImageBackgroundMode = "opaque" | "transparent";
 export type ImageReferenceRole =
   | "subject"
+  | "face"
   | "style"
   | "pose"
   | "composition"
   | "product"
+  | "garment"
+  | "texture"
+  | "lighting"
+  | "background"
   | "mask";
+
+export interface StructuredPromptBuilderInput {
+  subject?: string;
+  pose?: string;
+  lighting?: string;
+  lens?: string;
+  camera_angle?: string;
+  mood?: string;
+}
 
 export interface ImageReferenceInput {
   id: string;
@@ -143,6 +161,7 @@ export interface CompiledProviderPrompts {
   recraft: string;
   meta_muse_image: string;
   kling_image: string;
+  seedream?: string;
 }
 
 export interface CarbonImageBlueprint {
@@ -202,6 +221,7 @@ export interface ImageProviderCatalogEntry {
   supports_upscale: boolean;
   supports_multi_image: boolean;
   retention_hours?: number;
+  readiness_state?: "FREE_ZERO_COST_ACTIVE" | "CONFIGURED_LIVE" | "BYOK_REQUIRES_KEY" | "QUOTA_EXHAUSTED";
   notes: string;
 }
 
@@ -241,6 +261,7 @@ export interface ImageQaReport {
   defects: string[];
   surgical_correction_prompt?: string;
   recommended_correction_mode?: "edit_prompt" | "inpaint_mask" | "canvas_text_overlay";
+  detected_objects?: Array<{ label: string; box?: [number, number, number, number] }>;
   summary: string;
 }
 
@@ -270,6 +291,9 @@ export interface ImagePlanRequestBody {
   exact_text?: string;
   references?: ImageReferenceInput[];
   subject_id?: string;
+  brand_hex_colors?: string[];
+  structured_prompt?: StructuredPromptBuilderInput;
+  negative_prompt?: string;
 }
 
 export interface ImageGenerateRequestBody extends ImagePlanRequestBody {
@@ -280,12 +304,15 @@ export interface ImageGenerateRequestBody extends ImagePlanRequestBody {
   steps?: number;
   guidance?: number;
   seed?: number;
+  strength?: number;
   magic_prompt?: boolean;
   use_search_grounding?: boolean;
   thinking_level?: "minimal" | "medium" | "high";
   confirmPaidRender?: boolean;
   maxApprovedCostUsd?: number;
   free_only?: boolean;
+  allow_free_fallback?: boolean;
+  auto_cascade?: boolean;
   blueprint?: CarbonImageBlueprint;
   compare_models?: string[];
   compare_mode?: boolean;
@@ -299,6 +326,9 @@ export interface ImageEditRequestBody {
   model_id?: string;
   base_image_base64: string;
   mask_image_base64?: string;
+  mask_grayscale?: number[];
+  negative_prompt?: string;
+  strength?: number;
   references?: ImageReferenceInput[];
   output_format?: ImageOutputFormat;
   resolution?: ImageResolutionTier;

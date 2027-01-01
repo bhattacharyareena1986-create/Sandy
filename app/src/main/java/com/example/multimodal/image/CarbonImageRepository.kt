@@ -65,6 +65,13 @@ class CarbonImageRepository(
         }.onFailure { if (it is CancellationException) throw it }
     }
 
+    suspend fun fetchQuota(): Result<com.sandyos.studio.core.NeuronBudgetSnapshot> = withContext(Dispatchers.IO) {
+        runCatching {
+            val raw = executeAuthedRequest(method = "GET", path = "/v1/quota", body = null)
+            com.sandyos.studio.core.CloudflareNeuronBudgetGuard.syncFromQuotaJson(context, JSONObject(raw))
+        }.onFailure { if (it is CancellationException) throw it }
+    }
+
     suspend fun planImage(
         prompt: String,
         thinkingMode: VisualThinkingMode,
@@ -340,15 +347,41 @@ class CarbonImageRepository(
         blueprintRawJson: String? = null,
         confirmPaidRender: Boolean = false,
         maxApprovedCostUsd: Double? = null,
-        thinkingTier: CarbonThinkingTier? = null
+        thinkingTier: CarbonThinkingTier? = null,
+        thinkingLevel: String? = null,
+        brandHexColors: List<String> = emptyList(),
+        structuredPrompt: StructuredPromptSpec? = null,
+        proTuning: ProTuningConfig? = null
     ): Result<CarbonImageGenerateResult> = withContext(Dispatchers.IO) {
         runCatching {
             val resolvedTier = thinkingTier ?: CarbonThinkingTier.fromLegacyVisualMode(thinkingMode)
+            val resolvedLevel = thinkingLevel ?: when {
+                resolvedTier.ordinal >= CarbonThinkingTier.L3_CRITICAL_THINK.ordinal -> "high"
+                resolvedTier == CarbonThinkingTier.L2_HIGH_THINK -> "medium"
+                else -> "minimal"
+            }
+            val effectiveRouting = if (
+                routingMode == CarbonImageRoutingMode.AUTO &&
+                resolvedLevel == "high"
+            ) {
+                CarbonImageRoutingMode.CF_FLUX2_KLEIN_9B
+            } else {
+                routingMode
+            }
+            val isFluxRoute = effectiveRouting in setOf(
+                CarbonImageRoutingMode.AUTO,
+                CarbonImageRoutingMode.CF_FLUX_SCHNELL,
+                CarbonImageRoutingMode.CF_FLUX2_KLEIN,
+                CarbonImageRoutingMode.CF_FLUX2_KLEIN_9B,
+                CarbonImageRoutingMode.CF_FLUX2_DEV,
+                CarbonImageRoutingMode.FLUX_3_1
+            )
             val payload = JSONObject().apply {
                 put("prompt", prompt)
                 put("thinking_mode", thinkingMode.wireName)
                 put("thinking_tier", resolvedTier.wireId)
-                put("routing_mode", routingMode.wireName)
+                put("thinking_level", resolvedLevel)
+                put("routing_mode", effectiveRouting.wireName)
                 put("aspect_ratio", aspectRatio)
                 put("resolution", resolution)
                 put("output_format", outputFormat)
@@ -359,8 +392,24 @@ class CarbonImageRepository(
                 if (!exactText.isNullOrBlank()) put("exact_text", exactText)
                 if (confirmPaidRender) put("confirmPaidRender", true)
                 if (maxApprovedCostUsd != null) put("maxApprovedCostUsd", maxApprovedCostUsd)
+                if (brandHexColors.isNotEmpty()) {
+                    put("brand_hex_colors", JSONArray(brandHexColors.filter { it.startsWith("#") }.take(3)))
+                }
+                if (structuredPrompt != null && !structuredPrompt.isEmpty) {
+                    put("structured_prompt", structuredPrompt.toRequestJson())
+                }
+                if (proTuning != null) {
+                    proTuning.seed?.let { put("seed", it) }
+                    put("steps", proTuning.steps)
+                    put("guidance", proTuning.guidance.toDouble())
+                    put("strength", proTuning.strength.toDouble())
+                    // IMG-13: Omit negative_prompt automatically on FLUX models
+                    if (!isFluxRoute && proTuning.negativePrompt.isNotBlank()) {
+                        put("negative_prompt", proTuning.negativePrompt.trim())
+                    }
+                }
                 if (references.isNotEmpty()) {
-                    put("references", JSONArray().apply { references.forEach { put(it.toRequestJson()) } })
+                    put("references", JSONArray().apply { references.take(10).forEach { put(it.toRequestJson()) } })
                 }
                 if (!blueprintRawJson.isNullOrBlank()) {
                     runCatching { JSONObject(blueprintRawJson) }.getOrNull()?.let { put("blueprint", it) }
@@ -521,6 +570,10 @@ class CarbonImageRepository(
         routingMode: CarbonImageRoutingMode,
         baseImageFile: File,
         maskImageFile: File? = null,
+        maskGrayscale: List<Int>? = null,
+        negativePrompt: String? = null,
+        strength: Float? = null,
+        references: List<CarbonImageReference> = emptyList(),
         outputFormat: String = "png",
         resolution: String = "1K",
         background: String = "opaque",
@@ -538,6 +591,16 @@ class CarbonImageRepository(
                 put("routing_mode", routingMode.wireName)
                 put("base_image_base64", baseB64)
                 if (!maskB64.isNullOrBlank()) put("mask_image_base64", maskB64)
+                if (!maskGrayscale.isNullOrEmpty()) {
+                    put("mask_grayscale", JSONArray(maskGrayscale))
+                }
+                if (!negativePrompt.isNullOrBlank() && operation == "inpaint") {
+                    put("negative_prompt", negativePrompt.trim())
+                }
+                if (strength != null) put("strength", strength.toDouble())
+                if (references.isNotEmpty()) {
+                    put("references", JSONArray().apply { references.take(10).forEach { put(it.toRequestJson()) } })
+                }
                 put("output_format", outputFormat)
                 put("resolution", resolution)
                 put("background", background)
@@ -567,6 +630,40 @@ class CarbonImageRepository(
             }
             val raw = executeAuthedRequest(method = "POST", path = "/v1/image/evaluate", body = payload)
             CarbonImageQaReport.fromJson(JSONObject(raw))
+        }.onFailure { if (it is CancellationException) throw it }
+    }
+
+    suspend fun translatePromptIndic(
+        text: String,
+        sourceLanguageCode: String? = null,
+        targetLanguageCode: String = "eng_Latn",
+        exactText: String? = null
+    ): Result<IndicTranslationResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = JSONObject().apply {
+                put("text", text)
+                if (!sourceLanguageCode.isNullOrBlank()) put("source_language", sourceLanguageCode)
+                put("target_language", targetLanguageCode)
+                if (!exactText.isNullOrBlank()) put("exact_text", exactText)
+            }
+            val raw = executeAuthedRequest(method = "POST", path = "/v1/image/translate", body = payload)
+            IndicTranslationResult.fromJson(JSONObject(raw))
+        }.onFailure { if (it is CancellationException) throw it }
+    }
+
+    suspend fun computeImageEmbedding(
+        text: String,
+        imageFile: File? = null
+    ): Result<FloatArray> = withContext(Dispatchers.IO) {
+        runCatching {
+            val b64 = imageFile?.takeIf { it.exists() }?.let { encodeScaledBase64(it, 512) }
+            val payload = JSONObject().apply {
+                put("text", text.ifBlank { "visual search query" })
+                if (!b64.isNullOrBlank()) put("image_base64", b64)
+            }
+            val raw = executeAuthedRequest(method = "POST", path = "/v1/image/embed", body = payload)
+            val arr = JSONObject(raw).optJSONArray("embedding") ?: JSONArray()
+            FloatArray(arr.length()) { idx -> arr.optDouble(idx, 0.0).toFloat() }
         }.onFailure { if (it is CancellationException) throw it }
     }
 
@@ -765,6 +862,9 @@ class CarbonImageRepository(
                 reqBuilder.post((body?.toString() ?: "{}").toRequestBody(jsonMedia))
             }
             httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                runCatching {
+                    com.sandyos.studio.core.CloudflareNeuronBudgetGuard.syncFromResponseHeaders(context, resp.headers)
+                }
                 val text = resp.body?.string().orEmpty()
                 if (resp.code == 401 && attempt == 0) {
                     token = authCredentialProvider(true) ?: break

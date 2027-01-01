@@ -1,0 +1,244 @@
+name: Auto QA — Cloud Android Emulator + Deep X-Ray
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - '.gitignore'
+  pull_request:
+    branches:
+      - main
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - '.gitignore'
+  workflow_dispatch:
+    inputs:
+      test_suite:
+        description: 'Maestro QA flow suite to execute on Android 14 KVM emulator'
+        required: false
+        default: 'full'
+        type: choice
+        options:
+          - full
+          - smoke
+          - recorded
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qa-emulator-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  emulator-ui-qa:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Checkout Sandy Repo (Full History for Day-1 Deep X-Ray)
+        timeout-minutes: 5
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up JDK 17
+        timeout-minutes: 5
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Gradle 9.3.1
+        timeout-minutes: 5
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '9.3.1'
+          cache-disabled: false
+          cache-cleanup: 'on-success'
+          add-job-summary: 'never'
+
+      - name: Enable KVM and Prepare AVD Directory
+        run: |
+          set -euo pipefail
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          mkdir -p "$HOME/.android/avd"
+          ls -la /dev/kvm
+          [ -r /dev/kvm ] && [ -w /dev/kvm ]
+
+      - name: Free Runner Disk Space (Disk-Space Exhaustion Guard)
+        run: |
+          set -euo pipefail
+          echo "=== Disk usage BEFORE cleanup ==="
+          df -h /
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          echo "=== Disk usage AFTER cleanup ==="
+          df -h /
+
+      - name: Restore or generate debug keystore
+        id: keystore
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          EXPECTED_SHA1="d69b801dff34c16ca344384542fde349c756a811"
+          if [ -n "${DEBUG_KEYSTORE_BASE64:-}" ]; then
+            if ! printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '\r\n\t ' | base64 --decode > ./debug.keystore; then
+              echo "::error::Failed to decode DEBUG_KEYSTORE_BASE64 secret into ./debug.keystore."
+              exit 1
+            fi
+            echo "keystore_source=secret" >> "$GITHUB_OUTPUT"
+          elif [ ! -f "./debug.keystore" ]; then
+            keytool -genkey -v \
+              -keystore ./debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+            echo "keystore_source=ephemeral" >> "$GITHUB_OUTPUT"
+          else
+            echo "keystore_source=repo" >> "$GITHUB_OUTPUT"
+          fi
+          ACTUAL_SHA1=$(keytool -list -v -keystore ./debug.keystore -storepass android -alias androiddebugkey | grep -m1 "SHA1:" | sed 's/.*SHA1:[[:space:]]*//' | tr -d ':' | tr '[:upper:]' '[:lower:]')
+          if [ "$ACTUAL_SHA1" = "$EXPECTED_SHA1" ]; then
+            echo "Debug keystore SHA-1 verified against canonical baseline."
+          fi
+
+      - name: Restore google-services.json if provided
+        id: google-services
+        env:
+          GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+          GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ -n "${GOOGLE_SERVICES_JSON_BASE64:-}" ]; then
+            python3 -c '
+          import base64, os
+          cleaned = "".join(os.environ["GOOGLE_SERVICES_JSON_BASE64"].lstrip("\ufeff").split())
+          text = base64.b64decode(cleaned, validate=True).decode("utf-8-sig")
+          with open("app/google-services.json", "w", encoding="utf-8") as fh:
+              fh.write(text)
+          '
+            echo "gs_source=secret" >> "$GITHUB_OUTPUT"
+          elif [ -n "${GOOGLE_SERVICES_JSON:-}" ]; then
+            python3 -c '
+          import os
+          text = os.environ["GOOGLE_SERVICES_JSON"].lstrip("\ufeff")
+          with open("app/google-services.json", "w", encoding="utf-8") as fh:
+              fh.write(text)
+          '
+            echo "gs_source=secret" >> "$GITHUB_OUTPUT"
+          elif [ -f "app/google-services.json" ]; then
+            echo "gs_source=repo" >> "$GITHUB_OUTPUT"
+          else
+            echo "gs_source=missing" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run Sandy OS Forensic Guard
+        timeout-minutes: 5
+        env:
+          GS_SOURCE: ${{ steps.google-services.outputs.gs_source }}
+        run: |
+          set -euo pipefail
+          if [ "${GS_SOURCE:-missing}" = "missing" ]; then
+            python3 scripts/sandy_forensic_guard.py . --allow-missing-google-services
+          else
+            python3 scripts/sandy_forensic_guard.py .
+          fi
+
+      - name: Build Debug APK
+        timeout-minutes: 20
+        env:
+          GRADLE_OPTS: "-Dorg.gradle.internal.http.connectionTimeout=60000 -Dorg.gradle.internal.http.socketTimeout=120000 -Dorg.gradle.internal.repository.max.retries=5 -Dorg.gradle.internal.repository.initial.backoff=500"
+        run: |
+          set -euo pipefail
+          if [ -f "./gradlew" ]; then
+            chmod +x ./gradlew
+            GRADLE_CMD="./gradlew"
+          else
+            GRADLE_CMD="gradle"
+          fi
+          "$GRADLE_CMD" :app:assembleDebug --stacktrace --no-daemon
+          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -s "$APK_PATH" ]; then
+            echo "::error::Expected Debug APK missing or empty at $APK_PATH"
+            exit 1
+          fi
+          ls -lh "$APK_PATH"
+
+      - name: Install Maestro CLI & Audio/Video Tools (espeak-ng + ffmpeg)
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends espeak-ng ffmpeg
+          curl -fsSL "https://get.maestro.mobile.dev" | bash
+          export PATH="$HOME/.maestro/bin:$PATH"
+          echo "$HOME/.maestro/bin" >> "$GITHUB_PATH"
+          maestro --version
+          espeak-ng --version
+          ffmpeg -version | head -n 1
+
+      - name: Boot Emulator, Run Maestro E2E, Narrate Video & Generate Deep X-Ray
+        timeout-minutes: 25
+        uses: reactivecircus/android-emulator-runner@v2
+        env:
+          TEST_SUITE: ${{ inputs.test_suite || 'full' }}
+          APK_PATH: app/build/outputs/apk/debug/app-debug.apk
+          ARTIFACTS_DIR: qa-artifacts
+        with:
+          api-level: 34
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          ram-size: 4096M
+          heap-size: 512M
+          disk-size: 4096M
+          disable-animations: true
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -camera-front none
+          script: chmod +x scripts/run_emulator_qa.sh scripts/sandy_deep_xray_engine.py scripts/qa_video_narrator.py && bash scripts/run_emulator_qa.sh
+
+      - name: Ensure qa-artifacts directory exists on early failure
+        if: always()
+        run: |
+          mkdir -p qa-artifacts
+          if [ ! -f qa-artifacts/sandy-deep-xray-dossier.json ]; then
+            python3 scripts/sandy_deep_xray_engine.py --repo-root . --apk-path app/build/outputs/apk/debug/app-debug.apk --artifacts-dir qa-artifacts || true
+          fi
+
+      - name: Upload Sandy Deep X-Ray Forensic Bundle
+        if: always()
+        timeout-minutes: 5
+        uses: actions/upload-artifact@v4
+        with:
+          name: sandy-deep-xray-bundle
+          path: qa-artifacts/
+          retention-days: 7
+          if-no-files-found: warn
+
+      - name: Cleanup decoded secrets and temporary keystore
+        if: always()
+        env:
+          KEYSTORE_SOURCE: ${{ steps.keystore.outputs.keystore_source }}
+          GS_SOURCE: ${{ steps.google-services.outputs.gs_source }}
+        run: |
+          set -euo pipefail
+          if [ "${KEYSTORE_SOURCE:-}" = "secret" ] || [ "${KEYSTORE_SOURCE:-}" = "ephemeral" ]; then
+            rm -f ./debug.keystore
+          fi
+          if [ "${GS_SOURCE:-}" = "secret" ]; then
+            rm -f app/google-services.json
+          fi

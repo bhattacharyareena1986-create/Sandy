@@ -105,10 +105,61 @@ class CarbonImageEngineTest {
     }
 
     @Test
-    fun `six visual thinking modes and thirteen routing modes are strictly defined and Room version remains 7`() {
+    fun `six visual thinking modes and fifteen routing modes are strictly defined and Room version remains 7`() {
         assertEquals(6, VisualThinkingMode.entries.size)
-        assertEquals(13, CarbonImageRoutingMode.entries.size)
+        assertEquals(15, CarbonImageRoutingMode.entries.size)
         assertEquals(7, db.openHelper.readableDatabase.version)
+    }
+
+    @Test
+    fun `carbon fusion capability registry and omni route readiness states parse honestly`() {
+        val rawRegistry = """{
+            "engine": "CARBON_FUSION_AI_4_LAYER_ORCHESTRATOR",
+            "orchestration_truth": "Virtual 4-layer orchestration router — neural weights are never merged.",
+            "summary": { "total_models": 22, "free_zero_cost_active": 5, "configured_live": 1, "byok_requires_key": 16 },
+            "models": [
+                {
+                    "id": "seedream-5-5-261101",
+                    "provider": "seedream",
+                    "display_name": "ByteDance Seedream 5.5",
+                    "modality": "image",
+                    "capabilities": ["T2I", "I2I"],
+                    "supported_aspect_ratios": ["1:1", "16:9"],
+                    "cost_tier": "STANDARD",
+                    "auth_env_key": "SEEDREAM_API_KEY",
+                    "deprecation_status": "ACTIVE",
+                    "readiness_state": "CONFIGURED_LIVE",
+                    "notes": "Seedream 5.5 adapter"
+                },
+                {
+                    "id": "gen4.5",
+                    "provider": "runway",
+                    "display_name": "Runway Gen-4.5",
+                    "modality": "video",
+                    "capabilities": ["T2V", "I2V"],
+                    "supported_aspect_ratios": ["16:9", "9:16"],
+                    "max_duration_sec": 10,
+                    "cost_tier": "PREMIUM",
+                    "auth_env_key": "RUNWAY_API_KEY",
+                    "deprecation_status": "ACTIVE",
+                    "readiness_state": "BYOK_REQUIRES_KEY",
+                    "notes": "Runway Gen-4.5"
+                }
+            ]
+        }"""
+        val snapshot = com.example.fusion.CapabilityRegistrySnapshot.fromJson(org.json.JSONObject(rawRegistry))
+        assertEquals(22, snapshot.totalModels)
+        assertEquals(5, snapshot.freeZeroCostActive)
+        assertEquals(com.example.fusion.CarbonReadinessState.CONFIGURED_LIVE, snapshot.models[0].readinessState)
+        assertEquals(com.example.fusion.CarbonReadinessState.BYOK_REQUIRES_KEY, snapshot.models[1].readinessState)
+
+        val route = com.example.fusion.OmniRouteDecision.fromJson(
+            org.json.JSONObject(
+                """{"target":"IMAGE_LUMINA","thinking_tier":"L3_CRITICAL_THINK","confidence":0.9,"rationale":"ok","readiness_state":"FREE_ZERO_COST_ACTIVE","fallback_chain":["@cf/black-forest-labs/flux-1-schnell"]}"""
+            )
+        )
+        assertEquals(com.example.fusion.CarbonReadinessState.FREE_ZERO_COST_ACTIVE, route.readinessState)
+        assertEquals(listOf("@cf/black-forest-labs/flux-1-schnell"), route.fallbackChain)
     }
 
     @Test
@@ -323,8 +374,8 @@ class CarbonImageEngineTest {
         composeRule.onNodeWithTag("image_active_status_pill").assertIsDisplayed()
         composeRule.onNodeWithTag("carbon_image_projects_button").assertIsDisplayed()
         composeRule.onNodeWithTag("image_settings_button").assertIsDisplayed()
-        composeRule.onNodeWithTag("image_signin_cta_card").assertIsDisplayed()
-        composeRule.onNodeWithTag("image_signin_cta_button").assertIsDisplayed()
+        composeRule.onNodeWithTag("image_signin_cta_card").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("image_signin_cta_button").performScrollTo().assertIsDisplayed()
 
         // Removed overlapping bars must stay absent
         composeRule.onNodeWithTag("image_thinking_dropdown").assertDoesNotExist()
@@ -343,7 +394,9 @@ class CarbonImageEngineTest {
         composeRule.onNodeWithTag("image_visual_mode_critical_visual").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("image_tier_auto").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("image_tier_l7").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithTag("image_engine_auto_fusion").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("image_six_slot_selector").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("image_slot_1_lumina_supermix").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("image_free_only_toggle").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("image_engine_gemini_byok").assertDoesNotExist()
         composeRule.onNodeWithTag("image_batch_1").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("image_exact_text_input").performScrollTo().assertIsDisplayed()

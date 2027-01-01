@@ -16,8 +16,10 @@ import {
   CLOUDFLARE_NEURONS_EXHAUSTED_CODE,
   CloudflareNeuronsExhaustedError,
   generateWithCloudflareFlux,
+  inpaintWithDreamShaperLcm,
   isCloudflareNeuronExhaustionError
 } from "./adapters/cloudflareFlux.js";
+import { recordDailyNeuronUsage } from "../quota.js";
 import { editWithBflFlux, generateWithBflFlux } from "./adapters/fluxBfl.js";
 import { editWithIdeogram46, generateWithIdeogram46 } from "./adapters/ideogram46.js";
 import { generateWithKlingImage4 } from "./adapters/klingImage.js";
@@ -25,11 +27,13 @@ import { generateWithMetaMuseImage2 } from "./adapters/metaMuse.js";
 import { editWithNanoBanana3, generateWithNanoBanana3, NanoBananaUpstreamError } from "./adapters/nanoBanana3.js";
 import { editWithOpenAiGptImage26, generateWithOpenAiGptImage26 } from "./adapters/openaiImage.js";
 import { editWithRecraft, generateWithRecraft } from "./adapters/recraft.js";
+import { generateWithSeedream } from "./adapters/seedream.js";
 import { estimateImageCost, validatePaidImageApproval } from "./costEstimator.js";
 import { runVisualThinkingDirector } from "./director.js";
 import { runImageQaAudit } from "./qaEvaluator.js";
 import {
   buildImageProviderCatalog,
+  classifyImageUpstreamFailure,
   resolveProviderFromRoutingMode,
   scoreImageProviders,
   sharedImageCircuitBreaker
@@ -65,6 +69,44 @@ function buildLightweightVariants(
       artifactIndex: idx
     };
   });
+}
+
+function extractHttpStatusFromError(err: unknown): number | undefined {
+  if (err instanceof NanoBananaUpstreamError && typeof err.httpStatus === "number") {
+    return err.httpStatus;
+  }
+  if (err && typeof err === "object") {
+    const anyErr = err as { httpStatus?: unknown; status?: unknown; statusCode?: unknown };
+    for (const candidate of [anyErr.httpStatus, anyErr.status, anyErr.statusCode]) {
+      if (typeof candidate === "number" && candidate >= 100 && candidate <= 599) return candidate;
+    }
+  }
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  const match = msg.match(/\bHTTP\s+([45]\d{2})\b/i) ?? msg.match(/\bstatus\s*[:=]\s*([45]\d{2})\b/i);
+  if (match) {
+    const parsed = Number(match[1]);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
+}
+
+function isCascadeableImageFailure(err: unknown, httpStatus?: number): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  if (httpStatus === 401) return false;
+  if (/invalid api key|unauthorized|wrapped raster|fake svg|validation/i.test(msg)) return false;
+  if (err instanceof CloudflareNeuronsExhaustedError || isCloudflareNeuronExhaustionError(err)) return true;
+  if (httpStatus === 429 || httpStatus === 402 || httpStatus === 404 || httpStatus === 410) return true;
+  if (typeof httpStatus === "number" && httpStatus >= 500 && httpStatus <= 599) return true;
+  const cls = classifyImageUpstreamFailure(err, httpStatus);
+  return cls === "QUOTA_EXHAUSTED" || cls === "DEPRECATED_OR_GONE";
+}
+
+function tierUsedForImageProvider(provider: ImageProviderId): string {
+  if (provider === "cloudflare_flux") return "TIER_4_FREE_FLOOR";
+  if (provider === "openai_gpt_image" || provider === "flux_bfl" || provider === "nano_banana_3") {
+    return "TIER_1_FRONTIER_PRO";
+  }
+  return "TIER_2_SPECIALIST_CLOUD";
 }
 
 function buildNeuronsExhaustedResponse(
@@ -121,6 +163,8 @@ function resolveCompiledPrompt(
       return { prompt: blueprint.compiled_prompts.meta_muse_image };
     case "kling_image":
       return { prompt: blueprint.compiled_prompts.kling_image };
+    case "seedream":
+      return { prompt: blueprint.compiled_prompts.seedream ?? blueprint.master_prompt_en };
   }
 }
 
@@ -147,6 +191,8 @@ async function dispatchGenerate(
       return generateWithMetaMuseImage2(env, params, fetchImpl);
     case "kling_image":
       return generateWithKlingImage4(env, params, fetchImpl);
+    case "seedream":
+      return generateWithSeedream(env, params, fetchImpl);
   }
 }
 
@@ -167,18 +213,51 @@ async function dispatchEdit(
       return editWithBflFlux(env, params, fetchImpl);
     case "recraft":
       return editWithRecraft(env, params, fetchImpl);
-    case "cloudflare_flux":
-      // Tier 0 Workers AI FLUX.2 image-conditioned edit fallback (no binary mask support)
-      return generateWithCloudflareFlux(env, {
-        prompt: params.prompt,
-        modelId: "@cf/black-forest-labs/flux-2-klein-4b",
-        aspectRatio: "1:1",
-        resolution: "1K",
-        outputFormat: "png",
-        background: "opaque",
-        numberOfImages: 1,
-        references: [{ id: "base", role: "composition", image_base64: params.baseImageBase64 }]
-      });
+    case "cloudflare_flux": {
+      const hasMask =
+        Boolean(params.maskImageBase64?.trim()) ||
+        (Array.isArray(params.maskGrayscale) && params.maskGrayscale.length > 0);
+      if (hasMask || params.operation === "inpaint") {
+        return inpaintWithDreamShaperLcm(env, params);
+      }
+      const editRefs = [
+        { id: "base", role: "composition" as const, image_base64: params.baseImageBase64 },
+        ...params.references
+      ].slice(0, 10);
+      const preferredEditModel =
+        params.modelId?.trim().startsWith("@cf/") ? params.modelId.trim() : "@cf/black-forest-labs/flux-2-klein-9b";
+      try {
+        return await generateWithCloudflareFlux(env, {
+          prompt: params.prompt,
+          modelId: preferredEditModel,
+          aspectRatio: "1:1",
+          resolution: "1K",
+          outputFormat: "png",
+          background: "opaque",
+          numberOfImages: 1,
+          references: editRefs,
+          strength: params.strength,
+          negativePrompt: params.negativePrompt,
+          disableInternalFallback: false
+        });
+      } catch (err) {
+        if (err instanceof CloudflareNeuronsExhaustedError || isCloudflareNeuronExhaustionError(err)) {
+          throw err;
+        }
+        return generateWithCloudflareFlux(env, {
+          prompt: params.prompt,
+          modelId: "@cf/black-forest-labs/flux-2-klein-4b",
+          aspectRatio: "1:1",
+          resolution: "1K",
+          outputFormat: "png",
+          background: "opaque",
+          numberOfImages: 1,
+          references: editRefs,
+          strength: params.strength,
+          negativePrompt: params.negativePrompt
+        });
+      }
+    }
     default:
       throw new Error(`Provider '${provider}' does not support direct edit operation '${params.operation}'.`);
   }
@@ -392,8 +471,23 @@ export async function handlePostImageGenerate(
     );
   }
 
+  const isSuperMixSlot = body.routing_mode === "lumina_supermix" || body.routing_mode === "super_mix_parallel";
+  const isAutoOrSuperMix = !body.routing_mode || body.routing_mode === "auto" || isSuperMixSlot;
+  const allowAutoCascade =
+    body.auto_cascade === true ||
+    body.allow_free_fallback === true ||
+    isAutoOrSuperMix;
+  const effectiveFreeOnly =
+    body.free_only === true ||
+    (isSuperMixSlot && body.confirmPaidRender !== true && body.allow_free_fallback !== false);
+  const requestedSlot = body.routing_mode ?? body.preferred_provider ?? body.provider ?? "lumina_supermix";
+
   const routeOverride = resolveProviderFromRoutingMode(body.routing_mode);
-  const preferred = body.provider ?? body.preferred_provider ?? routeOverride.provider;
+  const explicitProvider = body.provider ?? body.preferred_provider ?? routeOverride.provider;
+  const preferred =
+    effectiveFreeOnly && isAutoOrSuperMix && !body.provider && !body.preferred_provider
+      ? undefined
+      : explicitProvider;
   const ranked = scoreImageProviders({
     env,
     intent: blueprint.intent,
@@ -403,7 +497,7 @@ export async function handlePostImageGenerate(
     references: refs,
     preferredProvider: preferred,
     routingMode: body.routing_mode,
-    freeOnly: body.free_only,
+    freeOnly: effectiveFreeOnly,
     nowMs: nowFn()
   });
 
@@ -437,7 +531,7 @@ export async function handlePostImageGenerate(
   const isExplicitSuperMixParallel =
     provider === "cloudflare_flux" &&
     !body.model_id?.trim() &&
-    body.routing_mode === "super_mix_parallel";
+    (body.routing_mode === "super_mix_parallel" || body.routing_mode === "lumina_supermix");
 
   if (isExplicitSuperMixParallel) {
     const styleSignals = `${body.prompt} ${blueprint.intent}`.toLowerCase();
@@ -604,21 +698,28 @@ export async function handlePostImageGenerate(
       /(anime|manga|illustration|cartoon|vector|typography|poster|logo|vfx|cyberpunk|neon|comic|fantasy art|sticker)/.test(
         styleSignals
       ) || blueprint.intent === "poster_thumbnail" || blueprint.intent === "logo_icon" || blueprint.intent === "infographic";
-    const isHighPhotoreal =
+    const wantsKlein9bThinking =
       body.thinking_level === "high" ||
-      body.thinking_mode === "HIGH_VISUAL" ||
+      body.thinking_tier === "L2_CRITICAL_FUSION" ||
+      body.thinking_tier === "L3_DEEP_THINK" ||
+      body.thinking_tier === "L4_ULTRA_THINK" ||
+      body.thinking_tier === "L5_MAX_REASONING" ||
+      body.thinking_tier === "L6_APEX_OMNI" ||
       body.thinking_mode === "CRITICAL_VISUAL" ||
       body.thinking_mode === "SUPER_CRITICAL_VISUAL" ||
       body.thinking_mode === "MAXIMUM_VISUAL" ||
       body.thinking_mode === "ULTIMATE_MAXIMUM_VISUAL" ||
+      (refs.length > 0 && body.thinking_mode !== "NORMAL_VISUAL");
+    const isHighPhotoreal =
+      body.thinking_mode === "HIGH_VISUAL" ||
       resolution === "2K" ||
       resolution === "4K" ||
       resolution === "8K";
 
-    const sequentialChain = refs.length > 0
+    const sequentialChain = wantsKlein9bThinking
       ? [
+          "@cf/black-forest-labs/flux-2-klein-9b",
           "@cf/black-forest-labs/flux-2-klein-4b",
-          "@cf/black-forest-labs/flux-2-dev",
           "@cf/black-forest-labs/flux-1-schnell"
         ]
       : useLucidMaster
@@ -659,11 +760,18 @@ export async function handlePostImageGenerate(
           steps: body.steps,
           guidance: body.guidance,
           seed: body.seed,
+          strength: body.strength,
+          negativePrompt: body.negative_prompt ?? blueprint.negative_prompt,
           disableInternalFallback: true
         });
         const latencyMs = Math.max(0, nowFn() - attemptStart);
         const fallbackUsed = candidateModel !== primaryModel;
         sharedImageCircuitBreaker.recordSuccess(provider);
+        const estNeurons =
+          typeof out.request_metadata?.estimated_neurons === "number" ? out.request_metadata.estimated_neurons : 0;
+        if (estNeurons > 0) {
+          await recordDailyNeuronUsage(authUidHash, estNeurons, out.model_id, env, nowFn());
+        }
         return jsonResponse(
           {
             engine: "CARBON_FUSION_IMAGE_INTELLIGENCE",
@@ -757,135 +865,285 @@ export async function handlePostImageGenerate(
   const safetyIdentifier = (await sha256Hex(`${authUidHash}:image`)).slice(0, 48);
   const startGenMs = nowFn();
 
-  try {
-    const out = await dispatchGenerate(
-      provider,
-      env,
-      {
-        prompt: compiled.prompt,
-        modelId,
-        aspectRatio: body.aspect_ratio ?? "1:1",
-        resolution,
-        outputFormat,
-        background,
-        numberOfImages: body.number_of_images ?? 1,
-        references: refs,
-        complexity: effectiveComplexity,
-        quality: effectiveQuality,
-        steps: body.steps,
-        guidance: body.guidance,
-        seed: body.seed,
-        magicPrompt: body.magic_prompt ?? compiled.magicPrompt,
-        useSearchGrounding: body.use_search_grounding,
-        thinkingLevel: body.thinking_level,
-        safetyIdentifier
-      },
-      fetchImpl
-    );
+  // Build ordered waterfall candidate list (primary first, then remaining eligible backups if cascade allowed).
+  const cascadeCandidates = allowAutoCascade
+    ? [
+        chosen,
+        ...ranked.filter(
+          (r) =>
+            r.provider !== chosen.provider &&
+            r.eligible &&
+            r.configured &&
+            (r.tier === "tier_0_free" || body.confirmPaidRender === true)
+        )
+      ]
+    : [chosen];
 
-    const latencyMs = Math.max(0, nowFn() - startGenMs);
-    sharedImageCircuitBreaker.recordSuccess(provider);
-    return jsonResponse(
-      {
-        engine: "CARBON_FUSION_IMAGE_INTELLIGENCE",
-        provider: out.provider,
-        model_id: out.model_id,
-        tier: cost.tier,
-        estimated_cost_usd: cost.estimated_cost_usd,
-        requirement_warnings: chosen.requirement_warnings,
-        blueprint,
-        artifacts: out.artifacts,
-        variants: buildLightweightVariants(out.model_id, latencyMs, out.artifacts, out.request_metadata),
-        request_metadata: out.request_metadata
-      },
-      200,
-      authHeaders
-    );
-  } catch (err) {
-    if (
-      provider === "nano_banana_3" &&
-      err instanceof NanoBananaUpstreamError &&
-      (err.httpStatus === 400 || err.httpStatus === 403 || err.httpStatus === 404) &&
-      env.AI &&
-      typeof env.AI.run === "function"
-    ) {
-      const safeReason = redactSecrets(err.message, collectAllConfiguredSecrets(env));
-      try {
-        const cfPrompt = blueprint.compiled_prompts.cloudflare_flux || body.prompt;
-        const cfOut = await generateWithCloudflareFlux(env, {
-          prompt: cfPrompt,
-          modelId: "@cf/black-forest-labs/flux-2-dev",
+  const fallbackHops: Array<{ model_id: string; provider: string; reason: string; status_code?: number }> = [];
+  let lastError: unknown = null;
+  let lastProvider: ImageProviderId = provider;
+  let lastModelId = modelId;
+
+  for (let idx = 0; idx < cascadeCandidates.length; idx++) {
+    const candidate = cascadeCandidates[idx];
+    const candProvider = candidate.provider;
+    const candModelId = idx === 0 ? modelId : candidate.model_id;
+    const candCompiled = resolveCompiledPrompt(candProvider, body.prompt, blueprint);
+    const candComplexity = idx === 0 ? effectiveComplexity : (candCompiled.complexity ?? "medium");
+    const candQuality = idx === 0 ? effectiveQuality : (candCompiled.quality ?? "high");
+    const candCost =
+      idx === 0
+        ? cost
+        : estimateImageCost({
+            provider: candProvider,
+            modelId: candModelId,
+            resolution,
+            quality: candQuality,
+            complexity: candComplexity,
+            outputFormat,
+            imageCount: body.number_of_images ?? 1
+          });
+
+    lastProvider = candProvider;
+    lastModelId = candModelId;
+
+    try {
+      const out = await dispatchGenerate(
+        candProvider,
+        env,
+        {
+          prompt: candCompiled.prompt,
+          modelId: candModelId,
           aspectRatio: body.aspect_ratio ?? "1:1",
-          resolution: "1K",
-          outputFormat: "png",
-          background: "opaque",
+          resolution: candProvider === "cloudflare_flux" && idx > 0 ? "1K" : resolution,
+          outputFormat: candProvider === "cloudflare_flux" && idx > 0 ? "png" : outputFormat,
+          background: candProvider === "cloudflare_flux" && idx > 0 ? "opaque" : background,
           numberOfImages: body.number_of_images ?? 1,
           references: refs,
+          complexity: candComplexity,
+          quality: candQuality,
           steps: body.steps,
           guidance: body.guidance,
-          seed: body.seed
+          seed: body.seed,
+          strength: body.strength,
+          negativePrompt: body.negative_prompt ?? blueprint.negative_prompt,
+          magicPrompt: body.magic_prompt ?? candCompiled.magicPrompt,
+          useSearchGrounding: body.use_search_grounding,
+          thinkingLevel: body.thinking_level,
+          safetyIdentifier
+        },
+        fetchImpl
+      );
+
+      const latencyMs = Math.max(0, nowFn() - startGenMs);
+      sharedImageCircuitBreaker.recordSuccess(candProvider);
+      if (candProvider === "cloudflare_flux" && typeof out.request_metadata?.estimated_neurons === "number") {
+        await recordDailyNeuronUsage(authUidHash, out.request_metadata.estimated_neurons, out.model_id, env, nowFn());
+      }
+      const rescued = fallbackHops.length > 0;
+      const firstHop = fallbackHops[0];
+      const rescueBanner = rescued
+        ? `${firstHop.provider} hit ${firstHop.status_code ?? "limit"} — auto-switched seamlessly to ${out.model_id}`
+        : null;
+      const executionTrace = {
+        requestedSlot,
+        winningModel: out.model_id,
+        tierUsed: tierUsedForImageProvider(candProvider),
+        parallelCandidatesEvaluated: idx + 1,
+        fallbackHops,
+        latencyMs,
+        qaScore: null,
+        estimatedCostUsd: candCost.estimated_cost_usd
+      };
+      return jsonResponse(
+        {
+          engine: "CARBON_FUSION_IMAGE_INTELLIGENCE",
+          provider: out.provider,
+          model_id: out.model_id,
+          tier: candCost.tier,
+          estimated_cost_usd: candCost.estimated_cost_usd,
+          ...(rescued
+            ? {
+                fallback_used: true,
+                fallback_provider: out.provider,
+                rescue_banner: rescueBanner,
+                fallback_hops: fallbackHops
+              }
+            : { fallback_hops: [] }),
+          execution_trace: executionTrace,
+          requirement_warnings: [
+            ...candidate.requirement_warnings,
+            ...(rescued ? [rescueBanner as string] : [])
+          ],
+          blueprint,
+          artifacts: out.artifacts,
+          variants: buildLightweightVariants(out.model_id, latencyMs, out.artifacts, out.request_metadata),
+          request_metadata: {
+            ...out.request_metadata,
+            ...(rescued
+              ? {
+                  fallback_used: true,
+                  fallback_from_provider: firstHop.provider,
+                  fallback_reason: firstHop.reason,
+                  fallback_hops: fallbackHops
+                }
+              : {}),
+            execution_trace: executionTrace
+          }
+        },
+        200,
+        authHeaders
+      );
+    } catch (err) {
+      lastError = err;
+      const httpStatus = extractHttpStatusFromError(err);
+      const failureClass = classifyImageUpstreamFailure(err, httpStatus);
+      const safeReason = redactSecrets(
+        err instanceof Error ? err.message : String(err),
+        collectAllConfiguredSecrets(env)
+      );
+      sharedImageCircuitBreaker.recordFailure(candProvider, nowFn(), failureClass, { reason: safeReason });
+
+      const hasMoreCandidates = idx + 1 < cascadeCandidates.length;
+      const canCascade = allowAutoCascade && hasMoreCandidates && isCascadeableImageFailure(err, httpStatus);
+      if (canCascade) {
+        fallbackHops.push({
+          model_id: candModelId,
+          provider: candProvider,
+          reason: safeReason,
+          ...(httpStatus ? { status_code: httpStatus } : {})
         });
-        const latencyMs = Math.max(0, nowFn() - startGenMs);
-        sharedImageCircuitBreaker.recordFailure(provider, nowFn());
-        return jsonResponse(
-          {
-            engine: "CARBON_FUSION_IMAGE_INTELLIGENCE",
-            provider: cfOut.provider,
-            model_id: cfOut.model_id,
-            tier: "tier_0_free",
-            estimated_cost_usd: 0,
-            fallback_used: true,
-            fallback_provider: "cloudflare_flux",
-            requirement_warnings: [...chosen.requirement_warnings, safeReason],
-            blueprint,
-            artifacts: cfOut.artifacts,
-            variants: buildLightweightVariants(cfOut.model_id, latencyMs, cfOut.artifacts, cfOut.request_metadata),
-            request_metadata: {
-              ...cfOut.request_metadata,
+        continue;
+      }
+
+      // Preserve existing nano_banana_3 -> cloudflare_flux fallback on 400/403/404 when env.AI is bound.
+      if (
+        candProvider === "nano_banana_3" &&
+        err instanceof NanoBananaUpstreamError &&
+        (err.httpStatus === 400 || err.httpStatus === 403 || err.httpStatus === 404) &&
+        env.AI &&
+        typeof env.AI.run === "function"
+      ) {
+        try {
+          const cfPrompt = blueprint.compiled_prompts.cloudflare_flux || body.prompt;
+          const cfOut = await generateWithCloudflareFlux(env, {
+            prompt: cfPrompt,
+            modelId: "@cf/black-forest-labs/flux-2-dev",
+            aspectRatio: body.aspect_ratio ?? "1:1",
+            resolution: "1K",
+            outputFormat: "png",
+            background: "opaque",
+            numberOfImages: body.number_of_images ?? 1,
+            references: refs,
+            steps: body.steps,
+            guidance: body.guidance,
+            seed: body.seed
+          });
+          const latencyMs = Math.max(0, nowFn() - startGenMs);
+          fallbackHops.push({
+            model_id: candModelId,
+            provider: candProvider,
+            reason: safeReason,
+            status_code: err.httpStatus
+          });
+          const rescueBanner = `${candProvider} hit ${err.httpStatus} — auto-switched seamlessly to ${cfOut.model_id}`;
+          return jsonResponse(
+            {
+              engine: "CARBON_FUSION_IMAGE_INTELLIGENCE",
+              provider: cfOut.provider,
+              model_id: cfOut.model_id,
+              tier: "tier_0_free",
+              estimated_cost_usd: 0,
               fallback_used: true,
-              fallback_from_provider: "nano_banana_3",
-              fallback_reason: safeReason
-            }
-          },
-          200,
+              fallback_provider: "cloudflare_flux",
+              rescue_banner: rescueBanner,
+              fallback_hops: fallbackHops,
+              execution_trace: {
+                requestedSlot,
+                winningModel: cfOut.model_id,
+                tierUsed: "TIER_4_FREE_FLOOR",
+                parallelCandidatesEvaluated: idx + 2,
+                fallbackHops,
+                latencyMs,
+                qaScore: null,
+                estimatedCostUsd: 0
+              },
+              requirement_warnings: [...candidate.requirement_warnings, safeReason],
+              blueprint,
+              artifacts: cfOut.artifacts,
+              variants: buildLightweightVariants(cfOut.model_id, latencyMs, cfOut.artifacts, cfOut.request_metadata),
+              request_metadata: {
+                ...cfOut.request_metadata,
+                fallback_used: true,
+                fallback_from_provider: "nano_banana_3",
+                fallback_reason: safeReason,
+                fallback_hops: fallbackHops
+              }
+            },
+            200,
+            authHeaders
+          );
+        } catch {
+          // Fall through to error response
+        }
+      }
+
+      if (err instanceof CloudflareNeuronsExhaustedError || isCloudflareNeuronExhaustionError(err)) {
+        return buildNeuronsExhaustedResponse(
+          candModelId,
+          err instanceof Error ? err.message : String(err),
+          env,
           authHeaders
         );
-      } catch {
-        // Fall through to 502 error response if Cloudflare fallback also fails
       }
-    }
-    if (err instanceof CloudflareNeuronsExhaustedError || isCloudflareNeuronExhaustionError(err)) {
-      return buildNeuronsExhaustedResponse(
-        modelId,
-        err instanceof Error ? err.message : String(err),
-        env,
+
+      return jsonResponse(
+        {
+          error: {
+            message: safeReason,
+            type: "upstream_image_error",
+            provider: candProvider,
+            ...(fallbackHops.length > 0 ? { fallback_hops: fallbackHops } : {})
+          }
+        },
+        502,
         authHeaders
       );
     }
-    sharedImageCircuitBreaker.recordFailure(provider, nowFn());
-    const safeMsg = redactSecrets(
-      err instanceof Error ? err.message : String(err),
-      collectAllConfiguredSecrets(env)
-    );
-    return jsonResponse(
-      {
-        error: {
-          message: safeMsg,
-          type: "upstream_image_error",
-          provider
-        }
-      },
-      502,
+  }
+
+  if (lastError instanceof CloudflareNeuronsExhaustedError || isCloudflareNeuronExhaustionError(lastError)) {
+    return buildNeuronsExhaustedResponse(
+      lastModelId,
+      lastError instanceof Error ? lastError.message : String(lastError),
+      env,
       authHeaders
     );
   }
+  const safeMsg = redactSecrets(
+    lastError instanceof Error ? lastError.message : String(lastError ?? "All image providers failed."),
+    collectAllConfiguredSecrets(env)
+  );
+  return jsonResponse(
+    {
+      error: {
+        message: safeMsg,
+        type: "upstream_image_error",
+        provider: lastProvider,
+        fallback_hops: fallbackHops
+      }
+    },
+    502,
+    authHeaders
+  );
 }
 
 export async function handlePostImageEdit(
   body: ImageEditRequestBody,
   env: GatewayEnv,
   authHeaders: Record<string, string>,
-  runtime: FailoverRuntimeOptions = {}
+  runtime: FailoverRuntimeOptions = {},
+  authUidHash = "anonymous"
 ): Promise<Response> {
   if (!body || typeof body.base_image_base64 !== "string" || body.base_image_base64.trim().length < 8) {
     return jsonResponse(
@@ -942,6 +1200,9 @@ export async function handlePostImageEdit(
         modelId,
         baseImageBase64: body.base_image_base64,
         maskImageBase64: body.mask_image_base64,
+        maskGrayscale: body.mask_grayscale,
+        negativePrompt: body.negative_prompt,
+        strength: body.strength,
         references: Array.isArray(body.references) ? body.references : [],
         outputFormat,
         resolution,
@@ -951,6 +1212,13 @@ export async function handlePostImageEdit(
       },
       fetchImpl
     );
+    const editNeurons =
+      provider === "cloudflare_flux" && typeof out.request_metadata?.estimated_neurons === "number"
+        ? out.request_metadata.estimated_neurons
+        : 0;
+    if (editNeurons > 0) {
+      await recordDailyNeuronUsage(authUidHash, editNeurons, out.model_id, env, (runtime.nowFn ?? Date.now)());
+    }
     return jsonResponse(
       {
         engine: "CARBON_FUSION_IMAGE_INTELLIGENCE",

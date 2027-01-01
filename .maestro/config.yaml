@@ -1,0 +1,13 @@
+flows:
+  - "01_cold_start_and_crash_guard.yaml"
+  - "02_image_studio_e2e.yaml"
+  - "03_video_studio_e2e.yaml"
+  - "04_full_journey_recorded.yaml"
+
+executionOrder:
+  continueOnFailure: false
+  flowsOrder:
+    - 01_cold_start_and_crash_guard
+    - 02_image_studio_e2e
+    - 03_video_studio_e2e
+    - 04_full_journey_recorded

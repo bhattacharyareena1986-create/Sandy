@@ -24,6 +24,11 @@ import {
   handleMultiVoiceSpeech,
   type MultiVoiceSpeechRequestBody
 } from "./audio/ttsRouter.js";
+import { handlePostAudioAlign, type AudioAlignRequestBody } from "./audio/whisperAlign.js";
+import { handlePostAudioSfx, type SfxGenerateRequestBody } from "./audio/sfxGenerator.js";
+import { handlePostImageTranslate } from "./image/translator.js";
+import { handlePostImageEmbed } from "./image/embeddings.js";
+import { buildNeuronQuotaHeaders, getDailyNeuronSnapshot, handleGetQuota } from "./quota.js";
 import {
   getProviderKeyPool,
   listConfiguredProviders,
@@ -82,6 +87,7 @@ import type {
 } from "./image/types.js";
 import {
   handleGetFusionModels,
+  handleGetFusionRegistry,
   handlePostFusionHandoff,
   handlePostFusionRoute
 } from "./fusion/handlers.js";
@@ -181,6 +187,7 @@ export async function handleGatewayRequest(
   const isProtectedRoute =
     path === "/v1/auth/verify" ||
     path === "/v1/verify" ||
+    path === "/v1/quota" ||
     path === "/v1/keys/pool" ||
     path === "/v1/voices" ||
     path === "/v1/models" ||
@@ -190,6 +197,8 @@ export async function handleGatewayRequest(
     path === "/v1/images/generate" ||
     path === "/v1/images/multi" ||
     path === "/v1/audio/speech" ||
+    path === "/v1/audio/align" ||
+    path === "/v1/audio/sfx" ||
     path === "/v1/video/providers" ||
     path === "/v1/video/plan" ||
     path === "/v1/video/jobs" ||
@@ -198,7 +207,10 @@ export async function handleGatewayRequest(
     path === "/v1/image/generate" ||
     path === "/v1/image/edit" ||
     path === "/v1/image/evaluate" ||
+    path === "/v1/image/translate" ||
+    path === "/v1/image/embed" ||
     path === "/v1/fusion/models" ||
+    path === "/v1/fusion/registry" ||
     path === "/v1/fusion/route" ||
     path === "/v1/fusion/handoff" ||
     path === "/v1/qa/audit" ||
@@ -223,12 +235,16 @@ export async function handleGatewayRequest(
       path === "/v1/images/generate" ||
       path === "/v1/images/multi" ||
       path === "/v1/audio/speech" ||
+      path === "/v1/audio/align" ||
+      path === "/v1/audio/sfx" ||
       path === "/v1/video/plan" ||
       path === "/v1/video/jobs" ||
       path === "/v1/image/plan" ||
       path === "/v1/image/generate" ||
       path === "/v1/image/edit" ||
       path === "/v1/image/evaluate" ||
+      path === "/v1/image/translate" ||
+      path === "/v1/image/embed" ||
       path === "/v1/fusion/route" ||
       path === "/v1/fusion/handoff" ||
       path === "/v1/qa/audit" ||
@@ -251,7 +267,7 @@ export async function handleGatewayRequest(
 
   // Optional edge rate limiter keyed by verified uidHash (fails open if unbound).
   if (path !== "/v1/auth/verify" && path !== "/v1/verify") {
-    const allowed = await checkEdgeRateLimit(env.RATE_LIMITER, authResult.uidHash);
+    const allowed = await checkEdgeRateLimit(env.MY_RATE_LIMITER ?? env.RATE_LIMITER, authResult.uidHash);
     if (!allowed) {
       return structuredErrorResponse(
         "UPSTREAM_RATE_LIMITED",
@@ -304,6 +320,10 @@ export async function handleGatewayRequest(
       200,
       { ...authHeaders, "Cache-Control": "no-store" }
     );
+  }
+
+  if (method === "GET" && path === "/v1/quota") {
+    return handleGetQuota(authResult.uidHash, env, authHeaders, (options.nowFn ?? Date.now)());
   }
 
   if (method === "GET" && path === "/v1/voices") {
@@ -614,7 +634,37 @@ export async function handleGatewayRequest(
         authHeaders
       );
     }
-    return handleMultiVoiceSpeech(body, env, { fetchFn: options.fetchFn, authHeaders });
+    const resp = await handleMultiVoiceSpeech(body, env, { fetchFn: options.fetchFn, authHeaders });
+    const quotaSnap = await getDailyNeuronSnapshot(authResult.uidHash, env, (options.nowFn ?? Date.now)());
+    return withExtraHeaders(resp, buildNeuronQuotaHeaders(quotaSnap));
+  }
+
+  if (method === "POST" && path === "/v1/audio/align") {
+    let body: AudioAlignRequestBody;
+    try {
+      body = (await request.json()) as AudioAlignRequestBody;
+    } catch {
+      return jsonResponse(
+        { error: { message: "Request body must be valid JSON.", type: "invalid_request_error" } },
+        400,
+        authHeaders
+      );
+    }
+    return handlePostAudioAlign(body, env, authHeaders);
+  }
+
+  if (method === "POST" && path === "/v1/audio/sfx") {
+    let body: SfxGenerateRequestBody;
+    try {
+      body = (await request.json()) as SfxGenerateRequestBody;
+    } catch {
+      return jsonResponse(
+        { error: { message: "Request body must be valid JSON.", type: "invalid_request_error" } },
+        400,
+        authHeaders
+      );
+    }
+    return handlePostAudioSfx(body, env, authHeaders, options.fetchFn ?? fetch);
   }
 
   if (method === "GET" && path === "/v1/video/providers") {
@@ -731,6 +781,9 @@ export async function handleGatewayRequest(
   if (method === "GET" && path === "/v1/fusion/models") {
     return handleGetFusionModels(env, authHeaders);
   }
+  if (method === "GET" && path === "/v1/fusion/registry") {
+    return handleGetFusionRegistry(env, authHeaders);
+  }
 
   if (method === "POST" && path === "/v1/fusion/route") {
     let body: OmniRouteRequestBody;
@@ -789,7 +842,9 @@ export async function handleGatewayRequest(
         authHeaders
       );
     }
-    return handlePostImageGenerate(body, env, authResult.uidHash, authHeaders, options);
+    const resp = await handlePostImageGenerate(body, env, authResult.uidHash, authHeaders, options);
+    const quotaSnap = await getDailyNeuronSnapshot(authResult.uidHash, env, (options.nowFn ?? Date.now)());
+    return withExtraHeaders(resp, buildNeuronQuotaHeaders(quotaSnap));
   }
 
   if (method === "POST" && path === "/v1/image/edit") {
@@ -803,7 +858,9 @@ export async function handleGatewayRequest(
         authHeaders
       );
     }
-    return handlePostImageEdit(body, env, authHeaders, options);
+    const resp = await handlePostImageEdit(body, env, authHeaders, options, authResult.uidHash);
+    const quotaSnap = await getDailyNeuronSnapshot(authResult.uidHash, env, (options.nowFn ?? Date.now)());
+    return withExtraHeaders(resp, buildNeuronQuotaHeaders(quotaSnap));
   }
 
   if (method === "POST" && path === "/v1/image/evaluate") {
@@ -818,6 +875,34 @@ export async function handleGatewayRequest(
       );
     }
     return handlePostImageEvaluate(body, env, authHeaders, options);
+  }
+
+  if (method === "POST" && path === "/v1/image/translate") {
+    let body: { text?: string; prompt?: string; source_language?: string; target_language?: string; exact_text?: string };
+    try {
+      body = (await request.json()) as typeof body;
+    } catch {
+      return jsonResponse(
+        { error: { message: "Request body must be valid JSON.", type: "invalid_request_error" } },
+        400,
+        authHeaders
+      );
+    }
+    return handlePostImageTranslate(body, env, authHeaders);
+  }
+
+  if (method === "POST" && path === "/v1/image/embed") {
+    let body: { text?: string; query?: string; prompt?: string; image_base64?: string };
+    try {
+      body = (await request.json()) as typeof body;
+    } catch {
+      return jsonResponse(
+        { error: { message: "Request body must be valid JSON.", type: "invalid_request_error" } },
+        400,
+        authHeaders
+      );
+    }
+    return handlePostImageEmbed(body, env, authHeaders);
   }
 
   if (method === "POST" && path === "/v1/qa/audit") {

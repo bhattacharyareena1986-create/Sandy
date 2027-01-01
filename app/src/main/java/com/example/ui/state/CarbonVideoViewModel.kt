@@ -7,9 +7,17 @@ import android.provider.OpenableColumns
 import com.example.data.models.ThinkingLevelOption
 import com.example.database.MediaJobDao
 import com.example.database.MediaJobEntity
+import com.example.database.StudioDraftEntity
+import com.example.database.StudioPresetPackEntity
+import com.example.database.StudioVaultRepository
 import com.example.database.VideoHistoryDao
 import com.example.database.VideoHistoryEntity
+import com.example.di.AppContainer
 import com.example.media.ChronosVideoWorker
+import com.example.media.MediaExportHelper
+import com.example.multimodal.video.AlignedCaptionSegment
+import com.example.multimodal.video.BeatAnalysisResult
+import com.example.multimodal.video.BeatSyncAutoCutEngine
 import com.example.multimodal.video.CarbonCostEstimate
 import com.example.multimodal.video.CarbonExecutionMode
 import com.example.multimodal.video.CarbonJobStatus
@@ -25,8 +33,31 @@ import com.example.multimodal.video.CarbonVideoRepository
 import com.example.multimodal.video.ChronosApexVEngine
 import com.example.multimodal.video.ChronosGenre
 import com.example.multimodal.video.ChronosSuperMixedFusionDirector
+import com.example.multimodal.video.FoleyAndBgmEngine
+import com.example.multimodal.video.KaraokeCaptionAligner
+import com.example.multimodal.video.MediaFrameExtractorCompat
+import com.example.multimodal.video.SfxGenerationResult
+import com.example.multimodal.video.VideoExportProfile
 import com.example.fusion.CarbonThinkingTier
 import com.example.fusion.CarbonThinkingTrace
+import com.sandyos.studio.core.AspectRatioPreset
+import com.sandyos.studio.core.AudioMixSettings
+import com.sandyos.studio.core.CameraMotion
+import com.sandyos.studio.core.ChapteredVideoPipeline
+import com.sandyos.studio.core.CharacterDNA
+import com.sandyos.studio.core.ChronosVfxConfig
+import com.sandyos.studio.core.CinemaLutPreset
+import com.sandyos.studio.core.DeviceCapabilityTier
+import com.sandyos.studio.core.HardwareTier
+import com.sandyos.studio.core.LottieOverlayChoice
+import com.sandyos.studio.core.ProjectDNA
+import com.sandyos.studio.core.RenderMode
+import com.example.fusion.ExecutionTraceSummary
+import com.example.fusion.UnifiedDropdownSlot
+import com.example.fusion.UnifiedStudioDropdown
+import com.sandyos.studio.core.SceneSpec
+import com.sandyos.studio.core.SfxCue
+import com.sandyos.studio.core.SubtitleWatermarkConfig
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -37,6 +68,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
 import java.util.UUID
 
@@ -55,7 +88,27 @@ data class CarbonVideoUiState(
     val errorBanner: String? = null,
     val isPollingJobId: String? = null,
     val auditingJobId: String? = null,
-    val cancellingJobId: String? = null
+    val cancellingJobId: String? = null,
+    val storyboardScenes: List<SceneSpec> = emptyList(),
+    val audioMixSettings: AudioMixSettings = AudioMixSettings(),
+    val subtitleWatermarkConfig: SubtitleWatermarkConfig = SubtitleWatermarkConfig(),
+    val lottieOverlayChoice: LottieOverlayChoice = LottieOverlayChoice.NONE,
+    val videoExportProfile: VideoExportProfile = VideoExportProfile(),
+    val beatAnalysis: BeatAnalysisResult? = null,
+    val alignedCaptions: List<AlignedCaptionSegment> = emptyList(),
+    val lastFoleyResult: SfxGenerationResult? = null,
+    val isFoleyGenerating: Boolean = false,
+    val isAnalyzingBeats: Boolean = false,
+    val isAligningCaptions: Boolean = false,
+    val isRerenderingSceneIdx: Int? = null,
+    val pendingDraftBanner: StudioDraftEntity? = null,
+    val presetPacks: List<StudioPresetPackEntity> = emptyList(),
+    val isLowRamDevice: Boolean = false,
+    val selectedSlotId: String = "chronos_supermix",
+    val freeOnlyMode: Boolean = false,
+    val videoSixSlotDropdown: UnifiedStudioDropdown = UnifiedStudioDropdown.defaultVideoFreeDropdown(),
+    val rescueBanner: String? = null,
+    val latestExecutionTrace: ExecutionTraceSummary? = null
 ) {
     companion object {
         const val PROVIDER_AUTO = "auto"
@@ -89,21 +142,546 @@ class CarbonVideoController(
     private val scope: CoroutineScope,
     private val repository: CarbonVideoRepository,
     private val mediaJobDao: MediaJobDao,
-    private val videoHistoryDao: VideoHistoryDao?
+    private val videoHistoryDao: VideoHistoryDao?,
+    private val studioVaultRepository: StudioVaultRepository? = runCatching {
+        AppContainer.getInstance(context).studioVaultRepository
+    }.getOrNull()
 ) {
     private val prefs = context.getSharedPreferences("carbon_video_prefs", Context.MODE_PRIVATE)
     private val initialFreeCinemaEnabled = prefs.getBoolean("free_cinema_engine_enabled", false)
+    private val detectedLowRam = runCatching {
+        DeviceCapabilityTier.detectProfile(context).tier == HardwareTier.ENTRY_LOW_RAM
+    }.getOrDefault(false)
     private val _uiState = MutableStateFlow(
         CarbonVideoUiState(
             selectedProviderMode = if (initialFreeCinemaEnabled) CarbonVideoUiState.PROVIDER_FREE_STORYBOARD else CarbonVideoUiState.PROVIDER_AUTO,
             freeCinemaEngineEnabled = initialFreeCinemaEnabled,
-            carbonThinkingTier = CarbonThinkingTier.fromWire(prefs.getString("carbon_thinking_tier", null))
+            carbonThinkingTier = CarbonThinkingTier.fromWire(prefs.getString("carbon_thinking_tier", null)),
+            isLowRamDevice = detectedLowRam,
+            videoExportProfile = VideoExportProfile(lowRamAutoCapped = detectedLowRam),
+            selectedSlotId = prefs.getString("selected_slot_id", "chronos_supermix") ?: "chronos_supermix",
+            freeOnlyMode = prefs.getBoolean("free_only_mode", initialFreeCinemaEnabled)
         )
     )
     val uiState: StateFlow<CarbonVideoUiState> = _uiState.asStateFlow()
     val carbonJobs: StateFlow<List<CarbonVideoJob>> = repository.jobStore.jobsFlow
 
     private val activePolls = mutableMapOf<String, Job>()
+
+    init {
+        initializeStudioVault()
+    }
+
+    private fun initializeStudioVault() {
+        val vault = studioVaultRepository ?: return
+        scope.launch(Dispatchers.IO) {
+            runCatching { vault.ensureSeededPresetPacks() }
+            runCatching {
+                val draft = vault.loadLatestDraft(StudioVaultRepository.STUDIO_VIDEO)
+                if (draft != null && draft.prompt.isNotBlank()) {
+                    _uiState.update { it.copy(pendingDraftBanner = draft) }
+                }
+            }
+            launch {
+                vault.presetPackDao.observeAll().collect { packs ->
+                    _uiState.update { it.copy(presetPacks = packs) }
+                }
+            }
+        }
+    }
+
+    fun syncLiveQuota() {
+        scope.launch {
+            repository.fetchQuota()
+        }
+    }
+
+    fun saveDraftSnapshot(
+        prompt: String,
+        aspectRatio: String,
+        durationSec: Int,
+        resolutionTier: String,
+        cameraMotion: CameraMotion
+    ) {
+        val vault = studioVaultRepository ?: return
+        val st = _uiState.value
+        if (prompt.isBlank() && st.storyboardScenes.isEmpty()) return
+        val cfg = JSONObject().apply {
+            put("aspect_ratio", aspectRatio)
+            put("duration_sec", durationSec)
+            put("resolution_tier", resolutionTier)
+            put("camera_motion", cameraMotion.wireName)
+            put("audio_mix", st.audioMixSettings.toJson())
+            put("subtitle_config", st.subtitleWatermarkConfig.toJson())
+            put("lottie_overlay", st.lottieOverlayChoice.wireId)
+            put("export_aspect", st.videoExportProfile.aspectRatio)
+            put("export_fps", st.videoExportProfile.fps)
+            put("export_bitrate", st.videoExportProfile.bitrateTier.name)
+            put("export_hdr", st.videoExportProfile.hdrMode)
+            put("scenes", JSONArray().apply { st.storyboardScenes.forEach { put(it.toJson()) } })
+        }.toString()
+        scope.launch(Dispatchers.IO) {
+            runCatching { vault.saveLatestDraft(StudioVaultRepository.STUDIO_VIDEO, prompt, cfg) }
+        }
+    }
+
+    fun consumePendingDraft(): Pair<String, JSONObject?>? {
+        val draft = _uiState.value.pendingDraftBanner ?: return null
+        val cfg = runCatching { JSONObject(draft.configJson) }.getOrNull()
+        cfg?.let { obj ->
+            val sceneArr = obj.optJSONArray("scenes")
+            val parsedScenes = buildList {
+                if (sceneArr != null) {
+                    for (i in 0 until sceneArr.length()) {
+                        sceneArr.optJSONObject(i)?.let { add(SceneSpec.fromJson(it)) }
+                    }
+                }
+            }
+            val bitrateTier = com.example.multimodal.video.VideoBitrateTier.entries.firstOrNull {
+                it.name == obj.optString("export_bitrate")
+            } ?: com.example.multimodal.video.VideoBitrateTier.MEDIUM
+            _uiState.update { st ->
+                st.copy(
+                    audioMixSettings = AudioMixSettings.fromJson(obj.optJSONObject("audio_mix")),
+                    subtitleWatermarkConfig = SubtitleWatermarkConfig.fromJson(obj.optJSONObject("subtitle_config")),
+                    lottieOverlayChoice = LottieOverlayChoice.fromWire(obj.optString("lottie_overlay")),
+                    videoExportProfile = st.videoExportProfile.copy(
+                        aspectRatio = obj.optString("export_aspect", st.videoExportProfile.aspectRatio),
+                        fps = obj.optInt("export_fps", st.videoExportProfile.fps).coerceIn(24, 60),
+                        bitrateTier = bitrateTier,
+                        hdrMode = obj.optBoolean("export_hdr", false)
+                    ),
+                    storyboardScenes = parsedScenes,
+                    pendingDraftBanner = null,
+                    statusNotice = "Resumed saved Video Studio draft."
+                )
+            }
+        } ?: _uiState.update { it.copy(pendingDraftBanner = null) }
+        return draft.prompt to cfg
+    }
+
+    fun discardPendingDraft() {
+        _uiState.update { it.copy(pendingDraftBanner = null) }
+        val vault = studioVaultRepository ?: return
+        scope.launch(Dispatchers.IO) {
+            runCatching { vault.clearLatestDraft(StudioVaultRepository.STUDIO_VIDEO) }
+        }
+    }
+
+    fun clearDraftAfterSubmit() {
+        _uiState.update { it.copy(pendingDraftBanner = null) }
+        val vault = studioVaultRepository ?: return
+        scope.launch(Dispatchers.IO) {
+            runCatching { vault.clearLatestDraft(StudioVaultRepository.STUDIO_VIDEO) }
+        }
+    }
+
+    fun saveCurrentAsPresetPack(
+        name: String,
+        category: String,
+        description: String,
+        currentPromptPrefix: String,
+        currentCameraMotion: CameraMotion,
+        currentLut: CinemaLutPreset
+    ) {
+        val vault = studioVaultRepository ?: return
+        val pack = StudioPresetPackEntity(
+            id = "user_${UUID.randomUUID().toString().take(8)}",
+            name = name,
+            category = category,
+            description = description,
+            promptPrefix = currentPromptPrefix,
+            negativePrompt = "",
+            brandHexCsv = _uiState.value.subtitleWatermarkConfig.highlightColorHex,
+            lutPreset = currentLut.name,
+            cameraRig = currentCameraMotion.name,
+            characterSeedNote = "",
+            isBuiltIn = false,
+            createdAtEpochMs = System.currentTimeMillis()
+        )
+        scope.launch(Dispatchers.IO) {
+            runCatching { vault.savePresetPack(pack) }
+            withContext(Dispatchers.Main) {
+                _uiState.update { it.copy(statusNotice = "Saved Shared Preset Pack '$name'.") }
+            }
+        }
+    }
+
+    fun deletePresetPack(id: String) {
+        val vault = studioVaultRepository ?: return
+        scope.launch(Dispatchers.IO) { runCatching { vault.deleteUserPresetPack(id) } }
+    }
+
+    suspend fun exportPresetPacksJson(): String = withContext(Dispatchers.IO) {
+        studioVaultRepository?.exportPresetPacksJson() ?: "{}"
+    }
+
+    fun importPresetPacksJson(rawJson: String) {
+        val vault = studioVaultRepository ?: return
+        scope.launch(Dispatchers.IO) {
+            val count = runCatching { vault.importPresetPacksJson(rawJson) }.getOrDefault(0)
+            withContext(Dispatchers.Main) {
+                _uiState.update { it.copy(statusNotice = "Imported $count preset pack(s).") }
+            }
+        }
+    }
+
+    fun ensureStoryboardInitialized(
+        prompt: String,
+        totalSec: Int,
+        cameraMotion: CameraMotion,
+        sfxCue: SfxCue,
+        stillUri: String?,
+        depthUri: String?
+    ): List<SceneSpec> {
+        val current = _uiState.value.storyboardScenes
+        if (current.isNotEmpty()) return current
+        val planShots = _uiState.value.activePlan?.blueprint?.shots.orEmpty()
+        val voiceId = _uiState.value.audioMixSettings.speakerVoiceId
+        val created = if (planShots.isNotEmpty()) {
+            planShots.mapIndexed { idx, s ->
+                SceneSpec(
+                    orderIndex = idx,
+                    prompt = s.subjectAction.ifBlank { prompt.ifBlank { "Cinematic Scene ${idx + 1}" } },
+                    durationSec = s.durationSec.coerceIn(2, 30),
+                    cameraMotion = CameraMotion.fromWire(s.cameraMovement),
+                    narrationText = s.dialogueWithSpeaker,
+                    subtitleText = s.dialogueWithSpeaker,
+                    sfxCue = sfxCue,
+                    stillImageUri = if (idx == 0) stillUri else null,
+                    depthMapUri = if (idx == 0) depthUri else null,
+                    transitionShader = com.example.multimodal.video.TransitionShaderType.fromWire(s.transitionToNext).wireId,
+                    transitionDurationSec = s.transitionDurationSec,
+                    speedFactor = s.speedFactor,
+                    speakerVoiceId = voiceId
+                )
+            }
+        } else {
+            val clean = prompt.trim().ifBlank { "Dramatic cinematic sequence with volumetric lighting" }
+            val parts = clean.split(Regex("""\.\s+|;\s+|\n+""")).map { it.trim() }.filter { it.isNotEmpty() }
+            val count = (totalSec / 8).coerceIn(2, 8)
+            val perDur = (totalSec / count).coerceIn(2, 30)
+            List(count) { idx ->
+                val text = parts.getOrElse(idx) { clean }
+                SceneSpec(
+                    orderIndex = idx,
+                    prompt = text,
+                    durationSec = perDur,
+                    cameraMotion = cameraMotion,
+                    narrationText = text.take(160),
+                    subtitleText = text.take(96),
+                    sfxCue = sfxCue,
+                    stillImageUri = if (idx == 0) stillUri else null,
+                    depthMapUri = if (idx == 0) depthUri else null,
+                    speakerVoiceId = voiceId
+                )
+            }
+        }
+        _uiState.update { it.copy(storyboardScenes = created) }
+        return created
+    }
+
+    fun updateStoryboardScene(index: Int, updated: SceneSpec) {
+        _uiState.update { st ->
+            if (index !in st.storyboardScenes.indices) return@update st
+            val next = st.storyboardScenes.toMutableList()
+            next[index] = updated.copy(orderIndex = index)
+            st.copy(storyboardScenes = next)
+        }
+    }
+
+    fun reorderStoryboardScene(fromIndex: Int, toIndex: Int) {
+        _uiState.update { st ->
+            if (fromIndex !in st.storyboardScenes.indices || toIndex !in st.storyboardScenes.indices || fromIndex == toIndex) {
+                return@update st
+            }
+            val list = st.storyboardScenes.toMutableList()
+            val item = list.removeAt(fromIndex)
+            list.add(toIndex, item)
+            val normalized = list.mapIndexed { idx, s -> s.copy(orderIndex = idx) }
+            st.copy(storyboardScenes = normalized)
+        }
+    }
+
+    fun addStoryboardScene() {
+        _uiState.update { st ->
+            val nextIdx = st.storyboardScenes.size
+            val last = st.storyboardScenes.lastOrNull()
+            val newScene = SceneSpec(
+                orderIndex = nextIdx,
+                prompt = last?.prompt ?: "Continue cinematic shot",
+                durationSec = 6,
+                cameraMotion = last?.cameraMotion ?: CameraMotion.DOLLY_IN,
+                speakerVoiceId = st.audioMixSettings.speakerVoiceId
+            )
+            st.copy(storyboardScenes = st.storyboardScenes + newScene)
+        }
+    }
+
+    fun removeStoryboardScene(index: Int) {
+        _uiState.update { st ->
+            if (st.storyboardScenes.size <= 1 || index !in st.storyboardScenes.indices) return@update st
+            val list = st.storyboardScenes.filterIndexed { i, _ -> i != index }
+                .mapIndexed { idx, s -> s.copy(orderIndex = idx) }
+            st.copy(storyboardScenes = list)
+        }
+    }
+
+    fun clearStoryboard() {
+        _uiState.update { it.copy(storyboardScenes = emptyList(), alignedCaptions = emptyList()) }
+    }
+
+    fun updateAudioMix(settings: AudioMixSettings) {
+        _uiState.update { it.copy(audioMixSettings = settings) }
+    }
+
+    fun generateFoleyOrBgm(mode: String, prompt: String, durationSec: Int = 6) {
+        val clean = prompt.trim()
+        if (clean.isEmpty() || _uiState.value.isFoleyGenerating) return
+        scope.launch {
+            _uiState.update { it.copy(isFoleyGenerating = true, errorBanner = null) }
+            val res = FoleyAndBgmEngine.generateOrFetchStem(
+                context = context,
+                repository = repository,
+                prompt = clean,
+                mode = mode,
+                durationSec = durationSec.coerceIn(3, 20),
+                bpm = _uiState.value.beatAnalysis?.estimatedBpm ?: 116
+            )
+            res.onSuccess { stem ->
+                _uiState.update {
+                    it.copy(
+                        isFoleyGenerating = false,
+                        lastFoleyResult = stem,
+                        statusNotice = "${stem.mode.uppercase()} stem ready (${"%.1f".format(stem.integratedLufs)} LUFS • ${stem.source})."
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(isFoleyGenerating = false, errorBanner = err.localizedMessage ?: "Audio stem synthesis failed.")
+                }
+            }
+        }
+    }
+
+    fun runBeatSyncAnalysis(audioUri: Uri) {
+        if (_uiState.value.isAnalyzingBeats) return
+        scope.launch {
+            _uiState.update { it.copy(isAnalyzingBeats = true, errorBanner = null) }
+            val res = BeatSyncAutoCutEngine.analyzeAudioUri(context, audioUri)
+            res.onSuccess { analysis ->
+                _uiState.update {
+                    it.copy(
+                        isAnalyzingBeats = false,
+                        beatAnalysis = analysis,
+                        statusNotice = "Detected ${analysis.estimatedBpm} BPM (${analysis.beatTimestampsMs.size} beats)."
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(isAnalyzingBeats = false, errorBanner = err.localizedMessage ?: "Beat analysis failed.")
+                }
+            }
+        }
+    }
+
+    fun snapStoryboardToBeats(defaultPrompt: String, defaultCam: CameraMotion, defaultCue: SfxCue) {
+        val analysis = _uiState.value.beatAnalysis ?: return
+        val existing = ensureStoryboardInitialized(
+            prompt = defaultPrompt,
+            totalSec = (analysis.durationMs / 1_000L).toInt().coerceIn(8, 60),
+            cameraMotion = defaultCam,
+            sfxCue = defaultCue,
+            stillUri = _uiState.value.references.firstOrNull { it.type == CarbonReferenceType.IMAGE }?.localUri,
+            depthUri = null
+        )
+        val snapped = BeatSyncAutoCutEngine.snapScenesToBeats(existing, analysis, beatsPerCut = 4)
+        _uiState.update {
+            it.copy(
+                storyboardScenes = snapped,
+                statusNotice = "Snapped ${snapped.size} scenes cleanly to ${analysis.estimatedBpm} BPM grid."
+            )
+        }
+    }
+
+    fun updateSubtitleConfig(config: SubtitleWatermarkConfig) {
+        _uiState.update { it.copy(subtitleWatermarkConfig = config) }
+    }
+
+    fun runKaraokeCaptionAlign(fallbackPrompt: String) {
+        if (_uiState.value.isAligningCaptions) return
+        scope.launch {
+            _uiState.update { it.copy(isAligningCaptions = true, errorBanner = null) }
+            val scenes = _uiState.value.storyboardScenes.ifEmpty {
+                listOf(SceneSpec(orderIndex = 0, prompt = fallbackPrompt.ifBlank { "Cinematic Scene" }, narrationText = fallbackPrompt, subtitleText = fallbackPrompt))
+            }
+            val segments = mutableListOf<AlignedCaptionSegment>()
+            var cursorMs = 0L
+            for (scene in scenes) {
+                val durMs = ((scene.durationSec.coerceIn(1, 120) * 1_000L) / scene.speedFactor.coerceIn(0.25f, 4.0f)).toLong().coerceAtLeast(400L)
+                val captionText = scene.subtitleText.ifBlank { scene.narrationText.ifBlank { scene.prompt } }.trim()
+                val seg = KaraokeCaptionAligner.alignSegment(
+                    repository = repository,
+                    transcript = captionText,
+                    audioFile = null,
+                    startMs = cursorMs,
+                    durationMs = durMs,
+                    languageTag = scene.narrationLanguage
+                )
+                segments.add(seg)
+                cursorMs += durMs
+            }
+            val totalWords = segments.sumOf { it.words.size }
+            _uiState.update {
+                it.copy(
+                    isAligningCaptions = false,
+                    alignedCaptions = segments,
+                    statusNotice = "Synced $totalWords word-level Karaoke caption timings."
+                )
+            }
+        }
+    }
+
+    fun selectLottieOverlay(choice: LottieOverlayChoice) {
+        _uiState.update { it.copy(lottieOverlayChoice = choice) }
+    }
+
+    fun updateVideoExportProfile(profile: VideoExportProfile) {
+        val cappedFps = if (_uiState.value.isLowRamDevice) profile.fps.coerceAtMost(30) else profile.fps
+        _uiState.update {
+            it.copy(videoExportProfile = profile.copy(fps = cappedFps, lowRamAutoCapped = _uiState.value.isLowRamDevice))
+        }
+    }
+
+    fun extractLastFrameAndAttachContinuity(mp4File: File) {
+        scope.launch {
+            val outPng = File(MediaExportHelper.imagesDir(context), "last_frame_${System.currentTimeMillis()}.png")
+            val res = MediaFrameExtractorCompat.extractLastFrameToFile(context, mp4File, outPng)
+            res.onSuccess { png ->
+                addReferenceUri(Uri.fromFile(png), CarbonReferenceType.IMAGE, CarbonReferenceRole.FIRST_FRAME)
+                _uiState.update {
+                    it.copy(statusNotice = "Attached final frame (${png.name}) as Next-Scene First Frame!")
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(errorBanner = err.localizedMessage ?: "Failed to extract last frame.")
+                }
+            }
+        }
+    }
+
+    fun rerenderSingleScene(
+        sceneIndex: Int,
+        promptTitle: String,
+        resolution: String,
+        vfxConfig: ChronosVfxConfig,
+        renderMode: RenderMode,
+        genre: ChronosGenre,
+        characterSheets: List<CharacterDNA>
+    ) {
+        val scenes = _uiState.value.storyboardScenes
+        if (sceneIndex !in scenes.indices || _uiState.value.isRerenderingSceneIdx != null) return
+        val st = _uiState.value
+        val projectDna = ProjectDNA(
+            projectId = "rerender_${UUID.randomUUID().toString().take(8)}",
+            title = promptTitle.ifBlank { scenes.first().prompt.take(48) },
+            aspectRatio = AspectRatioPreset.fromLabel(st.videoExportProfile.aspectRatio),
+            stylePreset = genre.name,
+            characterSheets = characterSheets,
+            vfxConfig = vfxConfig,
+            renderMode = renderMode,
+            scenes = scenes,
+            audioMix = st.audioMixSettings,
+            subtitleConfig = st.subtitleWatermarkConfig,
+            lottieOverlay = st.lottieOverlayChoice,
+            exportFps = st.videoExportProfile.fps,
+            hdrExport = st.videoExportProfile.hdrMode,
+            targetBitrateBps = st.videoExportProfile.bitrateTier.targetBps
+        )
+        val jobId = UUID.randomUUID().toString()
+        scope.launch(Dispatchers.IO) {
+            _uiState.update { it.copy(isRerenderingSceneIdx = sceneIndex, errorBanner = null) }
+            mediaJobDao.upsertJob(
+                MediaJobEntity(
+                    id = jobId,
+                    mediaType = "VIDEO",
+                    engineMode = ChronosApexVEngine.ENGINE_ID,
+                    prompt = projectDna.title,
+                    stylePreset = resolution,
+                    aspectRatio = st.videoExportProfile.aspectRatio,
+                    durationSeconds = scenes.sumOf { it.durationSec }.coerceAtLeast(1),
+                    status = "RENDERING_MP4",
+                    statusMessage = "Re-rendering Scene #${sceneIndex + 1} & splicing...",
+                    progressPercent = 12,
+                    modelUsed = "Chronos Scene Splice ($0.00)"
+                )
+            )
+            val res = ChapteredVideoPipeline.rerenderSingleSceneAndSplice(
+                context = context,
+                projectDna = projectDna,
+                sceneIndex = sceneIndex,
+                requestedResolution = resolution,
+                repository = repository
+            ) { pct, msg ->
+                scope.launch(Dispatchers.IO) {
+                    mediaJobDao.updateProgress(jobId, "RENDERING_MP4", msg, pct)
+                }
+            }
+            res.onSuccess { out ->
+                mediaJobDao.markCompleted(
+                    id = jobId,
+                    outputPath = out.outputMp4File.absolutePath,
+                    thumbnailPath = null,
+                    modelUsed = "Chronos Scene Splice ($0.00)",
+                    message = "Spliced Scene #${sceneIndex + 1} losslessly (${out.durationSec}s)"
+                )
+                videoHistoryDao?.upsert(
+                    VideoHistoryEntity(
+                        id = jobId,
+                        title = projectDna.title,
+                        prompt = projectDna.title,
+                        genre = genre.displayLabel,
+                        aspectRatio = st.videoExportProfile.aspectRatio,
+                        targetDurationMs = out.durationSec * 1_000L,
+                        actualDurationMs = out.durationSec * 1_000L,
+                        filePath = out.outputMp4File.absolutePath,
+                        modelBadge = "Chronos Scene Splice ($0.00)",
+                        chaptersCount = out.chaptersCompleted
+                    )
+                )
+                _uiState.update {
+                    it.copy(
+                        isRerenderingSceneIdx = null,
+                        statusNotice = "Scene #${sceneIndex + 1} spliced cleanly into ${out.outputMp4File.name}."
+                    )
+                }
+            }.onFailure { err ->
+                mediaJobDao.markFailed(jobId, "Failed", err.localizedMessage ?: "Single-scene splice failed.")
+                _uiState.update {
+                    it.copy(
+                        isRerenderingSceneIdx = null,
+                        errorBanner = err.localizedMessage ?: "Single-scene splice failed."
+                    )
+                }
+            }
+        }
+    }
+
+    fun exportVideoToMovies(mp4File: File, titleHint: String) {
+        scope.launch(Dispatchers.IO) {
+            val cleanBase = titleHint.replace(Regex("[^A-Za-z0-9_-]"), "_").take(24).ifBlank { "SandyStudio" }
+            val res = MediaExportHelper.saveVideoFileToGallery(
+                context = context,
+                sourceFile = mp4File,
+                displayName = "${cleanBase}_${System.currentTimeMillis()}.mp4"
+            )
+            res.onSuccess {
+                _uiState.update { it.copy(statusNotice = "Saved MP4 to Movies/Sandy Gallery!") }
+            }.onFailure { err ->
+                _uiState.update { it.copy(errorBanner = err.localizedMessage ?: "Gallery export failed.") }
+            }
+        }
+    }
 
     fun refreshProviders() {
         if (_uiState.value.isLoadingProviders) return
@@ -120,6 +698,51 @@ class CarbonVideoController(
             }.onFailure {
                 _uiState.update { it.copy(isLoadingProviders = false) }
             }
+            runCatching {
+                AppContainer.getInstance(context).carbonFusionRepository.fetchCapabilityRegistry()
+            }.getOrNull()?.onSuccess { reg ->
+                reg.videoDropdown?.let { dd ->
+                    _uiState.update { it.copy(videoSixSlotDropdown = dd) }
+                }
+            }
+        }
+    }
+
+    fun selectUnifiedSlot(slot: UnifiedDropdownSlot) {
+        val isFreeLocal = slot.isFree && slot.slotNumber != 1
+        val providerMode = when {
+            isFreeLocal -> CarbonVideoUiState.PROVIDER_FREE_STORYBOARD
+            slot.slotNumber == 1 -> CarbonVideoUiState.PROVIDER_AUTO
+            else -> slot.provider
+        }
+        prefs.edit()
+            .putString("selected_slot_id", slot.slotId)
+            .putBoolean("free_cinema_engine_enabled", isFreeLocal)
+            .apply()
+        _uiState.update {
+            it.copy(
+                selectedSlotId = slot.slotId,
+                selectedProviderMode = providerMode,
+                freeCinemaEngineEnabled = isFreeLocal,
+                rescueBanner = null,
+                errorBanner = null
+            )
+        }
+    }
+
+    fun setFreeOnlyMode(enabled: Boolean) {
+        prefs.edit()
+            .putBoolean("free_only_mode", enabled)
+            .putBoolean("free_cinema_engine_enabled", enabled)
+            .apply()
+        _uiState.update {
+            it.copy(
+                freeOnlyMode = enabled,
+                freeCinemaEngineEnabled = enabled,
+                selectedProviderMode = if (enabled) CarbonVideoUiState.PROVIDER_FREE_STORYBOARD else CarbonVideoUiState.PROVIDER_AUTO,
+                selectedSlotId = if (enabled) "chronos_cinema_1080p" else "chronos_supermix",
+                errorBanner = null
+            )
         }
     }
 

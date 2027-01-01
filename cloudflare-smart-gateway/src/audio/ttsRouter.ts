@@ -18,7 +18,7 @@ import {
 } from "../providers.js";
 import { jsonResponse, redactSecrets } from "../security.js";
 
-export type SpeechOutputFormat = "mp3" | "wav_pcm16" | "ogg_opus";
+export type SpeechOutputFormat = "mp3" | "wav_pcm16" | "ogg_opus" | "aac";
 
 export interface VoicePersona {
   voice_id: string;
@@ -46,6 +46,7 @@ export interface MultiVoiceSpeechRequestBody {
   style_prompt?: string;
   format?: SpeechOutputFormat | string;
   speed?: number;
+  tts_model?: string;
 }
 
 const MELO_TTS_MODEL = "@cf/myshell-ai/melotts";
@@ -666,7 +667,9 @@ export async function handleMultiVoiceSpeech(
       ? "wav_pcm16"
       : requestedFormatRaw === "ogg_opus" || requestedFormatRaw === "opus"
         ? "ogg_opus"
-        : "mp3";
+        : requestedFormatRaw === "aac" || requestedFormatRaw === "m4a"
+          ? "aac"
+          : "mp3";
   const speed = typeof body.speed === "number" && Number.isFinite(body.speed)
     ? Math.max(0.7, Math.min(body.speed, 1.8))
     : 1.0;
@@ -781,9 +784,52 @@ export async function handleMultiVoiceSpeech(
     errors.push(`openai_tts:${redactSecrets(res.error ?? "failed", secrets)}`);
   }
 
-  // 3. Always-Free Cloudflare Workers AI MeloTTS ($0.00 fallback)
+  // 3. Always-Free Cloudflare Workers AI (Deepgram Aura-2 for named voices/BCP-47 locales -> MeloTTS fallback)
   const aiBinding = env.AI;
   if (aiBinding && typeof aiBinding.run === "function") {
+    const isSpanish = langCode.toLowerCase().startsWith("es");
+    const isEnglish = langCode.toLowerCase().startsWith("en");
+    const wantsAura2 =
+      Boolean(body.voice_id?.trim() || body.voice?.trim() || body.tts_model?.trim()) ||
+      String(body.language ?? body.lang ?? "").includes("-");
+    if ((isSpanish || isEnglish) && wantsAura2) {
+      const auraModel = isSpanish ? "@cf/deepgram/aura-2-es" : "@cf/deepgram/aura-2-en";
+      const auraSpeaker = isSpanish
+        ? "estrella"
+        : persona.gender === "female"
+          ? "asteria"
+          : "apollo";
+      try {
+        const auraResult = await aiBinding.run(auraModel, {
+          text: cleanedText.slice(0, 1200),
+          speaker: auraSpeaker,
+          encoding: format === "wav_pcm16" ? "linear16" : "mp3"
+        });
+        const auraB64 = extractAudioBase64(auraResult);
+        if (auraB64) {
+          return jsonResponse(
+            {
+              created: Math.floor(Date.now() / 1000),
+              brand_name: SERVER_BRAND_NAME,
+              engine: "CHRONOS APEX-V",
+              tts_provider: "cloudflare_deepgram_aura2",
+              backend_model: `${auraModel}:${auraSpeaker}`,
+              voice_id: persona.voice_id,
+              language: langCode,
+              fallback_active: hadPrimaryAttemptFailure,
+              ...(hadPrimaryAttemptFailure ? { code: "TTS_FALLBACK_ACTIVE" } : {}),
+              audio_b64: auraB64,
+              format: format === "wav_pcm16" ? "wav_pcm16" : "mp3"
+            },
+            200,
+            authHeaders
+          );
+        }
+      } catch (err) {
+        errors.push(`aura2:${redactSecrets(err instanceof Error ? err.message : String(err), secrets)}`);
+      }
+    }
+
     const langUpper = (body.lang ?? body.language ?? persona.melotts_lang).toUpperCase();
     const allowedLang = ["EN", "ES", "FR", "ZH", "JP", "KR"].includes(langUpper) ? langUpper : "EN";
     try {

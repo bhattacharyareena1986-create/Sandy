@@ -12,7 +12,7 @@
     "deploy": "wrangler deploy",
     "deploy:dry-run": "wrangler deploy --dry-run",
     "typecheck": "tsc --noEmit",
-    "test": "rm -rf .test-dist && tsc -p tsconfig.test.json && node --test test/gateway.test.mjs test/forensic_verification.test.mjs test/stress_images.test.mjs test/carbon_video.test.mjs test/carbon_image.test.mjs test/carbon_fusion_omni.test.mjs test/strict_provider_and_media.test.mjs test/apex_overhaul_verification.test.mjs test/qa_lab_and_autofix.test.mjs test/thinking_sanitizer.test.mjs test/apex_v2_upgrade.test.mjs test/discovery_and_404_failover.test.mjs test/p0_p1_media_fixes.test.mjs && rm -rf .test-dist"
+    "test": "rm -rf .test-dist && tsc -p tsconfig.test.json && node --test test/gateway.test.mjs test/forensic_verification.test.mjs test/stress_images.test.mjs test/carbon_video.test.mjs test/carbon_image.test.mjs test/carbon_fusion_omni.test.mjs test/strict_provider_and_media.test.mjs test/apex_overhaul_verification.test.mjs test/qa_lab_and_autofix.test.mjs test/thinking_sanitizer.test.mjs test/apex_v2_upgrade.test.mjs test/discovery_and_404_failover.test.mjs test/p0_p1_media_fixes.test.mjs test/apex_v3_studio_upgrade.test.mjs test/carbon_fusion_unified_registry.test.mjs test/unified_6slot_and_waterfall.test.mjs && rm -rf .test-dist"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20250501.0",

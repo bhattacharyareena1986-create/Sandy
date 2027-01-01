@@ -1,0 +1,84 @@
+appId: com.sandyos.supermixed.app
+name: 03 — Video Studio (CHRONOS APEX-V) E2E
+tags:
+  - studio
+  - full
+---
+- extendedWaitUntil:
+    visible:
+      id: "studio_hamburger_button"
+    timeout: 10000
+
+# Navigate via drawer to Video Studio
+- tapOn:
+    id: "studio_hamburger_button"
+- extendedWaitUntil:
+    visible:
+      id: "nav_tab_video_studio"
+    timeout: 6000
+- tapOn:
+    id: "nav_tab_video_studio"
+
+- extendedWaitUntil:
+    visible:
+      id: "video_studio_screen"
+    timeout: 15000
+- takeScreenshot: "05_video_studio_loaded"
+
+- assertNotVisible:
+    id: "carbon_error_banner"
+- assertVisible:
+    id: "video_active_status_pill"
+- assertVisible:
+    id: "video_plan_director_button"
+- assertVisible:
+    id: "video_attach_ref_button"
+
+# Switch cleanly between Saved Library and Jobs tabs
+- tapOn:
+    id: "video_tab_library"
+- waitForAnimationToEnd:
+    timeout: 2000
+- assertVisible:
+    id: "video_tab_library"
+- takeScreenshot: "06_video_library_tab"
+
+- tapOn:
+    id: "video_tab_jobs"
+- waitForAnimationToEnd:
+    timeout: 2000
+- assertVisible:
+    id: "video_tab_jobs"
+- takeScreenshot: "07_video_jobs_tab"
+
+# Verify Video Settings & 6-Slot Model Selector open cleanly
+- tapOn:
+    id: "video_settings_button"
+- extendedWaitUntil:
+    visible:
+      id: "video_settings_sheet"
+    timeout: 8000
+- assertVisible:
+    id: "video_six_slot_selector"
+- takeScreenshot: "08_video_settings_models"
+- scrollUntilVisible:
+    element:
+      id: "video_settings_done"
+    direction: DOWN
+    timeout: 12000
+- tapOn:
+    id: "video_settings_done"
+- extendedWaitUntil:
+    notVisible:
+      id: "video_settings_sheet"
+    timeout: 6000
+
+# Verify prompt input readiness without firing paid render
+- tapOn:
+    id: "video_prompt_input"
+- inputText: "Slow cinematic drone orbit around a futuristic glass observatory"
+- hideKeyboard
+- assertVisible:
+    id: "video_generate_button"
+    enabled: true
+- takeScreenshot: "09_video_prompt_ready"

@@ -51,6 +51,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -94,11 +95,18 @@ fun NeuronBudgetMeterBar(
     onSwitchToOfflinePath2: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val snap = estimate.snapshot
-    val progressFrac = ((snap.dailyAllowance - snap.remainingNeurons) / snap.dailyAllowance)
-        .toFloat()
-        .coerceIn(0f, 1f)
-    val isLow = snap.remainingNeurons < 1_000.0 || !estimate.canAfford
+    val liveSnap by CloudflareNeuronBudgetGuard.liveSnapshot.collectAsState()
+    val snap = if (liveSnap != null && (liveSnap?.isServerSynced == true || liveSnap!!.usedNeurons >= estimate.snapshot.usedNeurons)) {
+        liveSnap!!
+    } else {
+        estimate.snapshot
+    }
+    val progressFrac = if (snap.dailyAllowance <= 0.0) {
+        0f
+    } else {
+        (snap.usedNeurons / snap.dailyAllowance).toFloat().coerceIn(0f, 1f)
+    }
+    val isLow = snap.remainingNeurons < 1_000.0 || !estimate.canAfford || snap.isAt80PercentWarning
 
     Surface(
         color = if (isLow || estimate.isHighCostModel) {
@@ -112,7 +120,13 @@ fun NeuronBudgetMeterBar(
             .padding(horizontal = 12.dp, vertical = 2.dp)
             .border(
                 width = 1.dp,
-                color = if (isLow) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.outline,
+                color = if (snap.isAt80PercentWarning) {
+                    MaterialTheme.colorScheme.error
+                } else if (isLow) {
+                    MaterialTheme.colorScheme.tertiary
+                } else {
+                    MaterialTheme.colorScheme.outline
+                },
                 shape = RoundedCornerShape(12.dp)
             )
             .testTag("neuron_budget_meter_bar")
@@ -126,11 +140,12 @@ fun NeuronBudgetMeterBar(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                val syncTag = if (snap.isServerSynced) "Live" else "Est"
                 Text(
                     text = if (activeRenderMode == RenderMode.OFFLINE_SHADOW_PUPPET_VECTOR) {
                         "Path 2 Active: $0.00 Unlimited (${snap.remainingNeurons.toInt()}N saved)"
                     } else {
-                        "CF Free Neurons: ${snap.remainingNeurons.toInt()} / 10,000 left (${estimate.modelCostBadge})"
+                        "CF Neurons ($syncTag): ${snap.usedNeurons.toInt()}/${snap.dailyAllowance.toInt()} (${snap.usedPercent.toInt()}%) • ${estimate.modelCostBadge}"
                     },
                     style = MaterialTheme.typography.labelSmall,
                     fontWeight = FontWeight.SemiBold,
@@ -155,7 +170,7 @@ fun NeuronBudgetMeterBar(
                     }
                 } else {
                     Text(
-                        text = "00:00 UTC reset",
+                        text = if (snap.resetUtcLabel.contains("UTC", ignoreCase = true)) snap.resetUtcLabel else "Reset ${snap.resetUtcLabel}",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -163,16 +178,24 @@ fun NeuronBudgetMeterBar(
             }
             LinearProgressIndicator(
                 progress = { progressFrac },
+                color = if (snap.isAt80PercentWarning) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(4.dp)
                     .clip(RoundedCornerShape(4.dp))
             )
-            if (activeRenderMode == RenderMode.HYBRID_NEURAL_25D && estimate.recommendationBanner != null) {
+            val alertText = when {
+                snap.isAt80PercentWarning ->
+                    "Quota Warning: ${snap.usedPercent.toInt()}% daily free Neurons used (${snap.remainingNeurons.toInt()}N left, resets ${snap.resetUtcLabel})."
+                activeRenderMode == RenderMode.HYBRID_NEURAL_25D && estimate.recommendationBanner != null ->
+                    estimate.recommendationBanner
+                else -> null
+            }
+            if (alertText != null) {
                 Text(
-                    text = estimate.recommendationBanner,
+                    text = alertText,
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                    color = if (snap.isAt80PercentWarning) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onTertiaryContainer,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )

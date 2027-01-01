@@ -13,6 +13,40 @@ import {
 } from "./adapterTypes.js";
 
 const DEFAULT_RUNWAY_BASE = "https://api.dev.runwayml.com/v1";
+const RUNWAY_SUPPORTED_MODELS = new Set(["gen4.5", "gen4_turbo", "gen4_aleph"]);
+
+function normalizeRunwayModelId(envOverride?: string, requested?: string): string {
+  const raw = (envOverride?.trim() || requested?.trim() || "gen4.5").toLowerCase();
+  if (raw === "gen-4.5" || raw === "gen4.5") return "gen4.5";
+  if (raw === "gen4_turbo" || raw === "gen-4-turbo") return "gen4_turbo";
+  if (raw === "gen4_aleph" || raw === "gen-4-aleph") return "gen4_aleph";
+  return RUNWAY_SUPPORTED_MODELS.has(raw) ? raw : (envOverride?.trim() || requested?.trim() || "gen4.5");
+}
+
+function resolveRunwayRatio(aspectRatio: string): string {
+  switch (aspectRatio) {
+    case "9:16":
+      return "720:1280";
+    case "4:3":
+      return "1104:832";
+    case "1:1":
+      return "960:960";
+    case "3:4":
+      return "832:1104";
+    default:
+      return "1280:720";
+  }
+}
+
+function normalizeRunwayDuration(modelId: string, sec: number): number {
+  const rounded = Math.round(sec);
+  if (modelId === "gen4.5") {
+    if (rounded <= 6) return 5;
+    if (rounded <= 9) return 8;
+    return 10;
+  }
+  return Math.max(4, Math.min(20, rounded));
+}
 
 export async function submitRunwayJob(
   env: GatewayEnv,
@@ -24,17 +58,20 @@ export async function submitRunwayJob(
     throw new Error("RUNWAY_API_KEY is not configured on Cloudflare Worker.");
   }
   const baseUrl = (env.RUNWAY_BASE_URL?.trim() || DEFAULT_RUNWAY_BASE).replace(/\/+$/, "");
-  const modelId = env.RUNWAY_MODEL_ID?.trim() || params.modelId?.trim() || "gen-4.5";
+  const modelId = normalizeRunwayModelId(env.RUNWAY_MODEL_ID, params.modelId);
   const imageRef = params.references.find((r) => r.type === "image");
 
   const payload: Record<string, unknown> = {
     model: modelId,
     promptText: params.prompt,
-    duration: Math.max(4, Math.min(20, Math.round(params.durationSec))),
-    ratio: params.aspectRatio === "9:16" ? "720:1280" : "1280:720"
+    duration: normalizeRunwayDuration(modelId, params.durationSec),
+    ratio: resolveRunwayRatio(params.aspectRatio)
   };
   if (imageRef?.uri || imageRef?.data_base64) {
     payload.promptImage = imageRef.uri ?? `data:${imageRef.mime_type || "image/jpeg"};base64,${imageRef.data_base64}`;
+    if (typeof (params as { seed?: number }).seed === "number") {
+      payload.seed = Math.max(0, Math.round((params as { seed?: number }).seed!));
+    }
   }
 
   const endpoint = payload.promptImage ? "/image_to_video" : "/text_to_video";

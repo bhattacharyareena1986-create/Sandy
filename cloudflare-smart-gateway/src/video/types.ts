@@ -207,6 +207,7 @@ export interface VideoProviderCatalogEntry {
   retention_hours: number;
   notes: string;
   availability_status?: "CONFIGURED_READY" | "UNVERIFIED_PREVIEW_SLUG" | "UNAVAILABLE_UNCONFIGURED";
+  readiness_state?: "FREE_ZERO_COST_ACTIVE" | "CONFIGURED_LIVE" | "BYOK_REQUIRES_KEY" | "QUOTA_EXHAUSTED";
   model_slug_verified?: boolean;
 }
 
@@ -217,6 +218,9 @@ export interface CarbonVideoJob {
   mode: VideoExecutionMode;
   engine_tier?: VideoEngineTier;
   fallback_reason?: string | null;
+  rescue_banner?: string | null;
+  fallback_hops?: Array<{ model_id: string; provider: string; reason: string; status_code?: number }>;
+  execution_trace?: Record<string, unknown>;
   provider_errors?: string[];
   status: NormalizedVideoJobStatus;
   upstream_id?: string;
@@ -283,4 +287,6 @@ export interface VideoCreateJobRequestBody extends VideoPlanRequestBody {
   blueprint?: DirectorBlueprint;
   seed?: number;
   prompt_extend?: boolean;
+  auto_cascade?: boolean;
+  allow_free_fallback?: boolean;
 }

@@ -11,6 +11,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -69,6 +70,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
@@ -76,6 +78,8 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -95,16 +99,25 @@ import com.example.multimodal.video.CarbonReferenceType
 import com.example.multimodal.video.CarbonVideoRepository
 import com.example.multimodal.video.ChronosApexVEngine
 import com.example.multimodal.video.ChronosGenre
+import com.example.ui.components.BeatSyncDialog
 import com.example.ui.components.CarbonCostApprovalDialog
 import com.example.ui.components.CarbonInspectableTraceCard
 import com.example.ui.components.CarbonJobActionStrip
 import com.example.ui.components.CarbonReferenceTray
 import com.example.ui.components.CarbonThinkingGlassCard
 import com.example.ui.components.CinematicGenerationLoaderCard
+import com.example.ui.components.ColorGradingAndLottieDialog
 import com.example.ui.components.EnhancerMode
+import com.example.ui.components.KaraokeSubtitleWatermarkDialog
 import com.example.ui.components.MagicEnhanceButton
+import com.example.ui.components.MotionBrushDialog
+import com.example.ui.components.SharedPresetPacksDialog
 import com.example.ui.components.StarterTemplateGrid
+import com.example.ui.components.StoryboardDirectorDialog
+import com.example.ui.components.ThreeTrackAudioMixerDialog
+import com.example.ui.components.UnifiedSixSlotModelSelector
 import com.example.ui.components.VIDEO_STARTERS
+import com.example.ui.components.VideoExportProfileDialog
 import com.example.ui.components.VideoPlayerCard
 import com.example.ui.components.VoiceInputButton
 import com.example.ui.state.CarbonVideoController
@@ -113,7 +126,9 @@ import com.sandyos.studio.core.AspectRatioPreset
 import com.sandyos.studio.core.CameraMotion
 import com.sandyos.studio.core.ChapteredVideoPipeline
 import com.sandyos.studio.core.CharacterDNA
+import com.sandyos.studio.core.CinemaLutPreset
 import com.sandyos.studio.core.CloudflareNeuronBudgetGuard
+import com.sandyos.studio.core.LottieOverlayChoice
 import com.sandyos.studio.core.ProjectDNA
 import com.sandyos.studio.core.RenderMode
 import com.sandyos.studio.core.SceneSpec
@@ -126,6 +141,7 @@ import com.sandyos.studio.ui.ThreePathModeSelector
 import com.sandyos.studio.ui.UnifiedVfxAndDepthSheet
 import com.sandyos.studio.ui.VideoFrameScrubberDialog
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -201,6 +217,7 @@ fun VideoStudioScreen(
 
     LaunchedEffect(carbonController) {
         carbonController?.refreshProviders()
+        carbonController?.syncLiveQuota()
     }
 
     val carbonState by (carbonController?.uiState ?: remember {
@@ -322,7 +339,45 @@ fun VideoStudioScreen(
     var showAttachMenu by remember { mutableStateOf(false) }
     var showUnifiedVfxSheet by remember { mutableStateOf(false) }
     var showCloudGuideDialog by remember { mutableStateOf(false) }
+    var showPresetPacksDialog by remember { mutableStateOf(false) }
+    var showStoryboardDialog by remember { mutableStateOf(false) }
+    var showAudioMixerDialog by remember { mutableStateOf(false) }
+    var showBeatSyncDialog by remember { mutableStateOf(false) }
+    var motionBrushTargetIndex by remember { mutableStateOf<Int?>(null) }
+    var showCaptionsDialog by remember { mutableStateOf(false) }
+    var showGradeLottieDialog by remember { mutableStateOf(false) }
+    var showExportProfileDialog by remember { mutableStateOf(false) }
     var scrubberTarget by remember { mutableStateOf<Pair<android.net.Uri, String>?>(null) }
+
+    LaunchedEffect(
+        prompt,
+        aspectRatio,
+        durationSec,
+        resolutionTier,
+        selectedCameraMotion,
+        carbonState.storyboardScenes,
+        carbonState.audioMixSettings,
+        carbonState.subtitleWatermarkConfig,
+        carbonState.lottieOverlayChoice,
+        carbonState.videoExportProfile
+    ) {
+        delay(750L)
+        carbonController?.saveDraftSnapshot(
+            prompt = prompt,
+            aspectRatio = aspectRatio,
+            durationSec = durationSec,
+            resolutionTier = resolutionTier,
+            cameraMotion = selectedCameraMotion
+        )
+    }
+
+    val audioBeatPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            carbonController?.runBeatSyncAnalysis(uri)
+        }
+    }
 
     val imageRefPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -371,32 +426,54 @@ fun VideoStudioScreen(
                 else -> SfxCue.NONE
             }
         }
-        val scenes = (0 until sceneCount).map { idx ->
-            val partText = splitParts.getOrNull(idx % splitParts.size.coerceAtLeast(1)) ?: cleanPrompt
-            val isLast = idx == sceneCount - 1
-            val dur = if (isLast) (durationSec - perSceneDur * (sceneCount - 1)).coerceAtLeast(1) else perSceneDur
-            SceneSpec(
-                orderIndex = idx,
-                prompt = partText,
-                durationSec = dur,
-                cameraMotion = selectedCameraMotion,
-                narrationText = if (!voiceoverMuted && idx == 0) partText.take(180) else "",
-                subtitleText = if (sharedVfxConfig.burnSubtitles) partText.take(96) else "",
-                sfxCue = autoSfx,
-                depthMapUri = if (idx == 0) handoffDepthMapPath else null,
-                stillImageUri = if (idx == 0) handoffStillPath ?: carbonState.references.firstOrNull { it.type == CarbonReferenceType.IMAGE }?.localUri else null,
-                importedClipUri = if (isLast) clipUri else null
-            )
+        val customScenes = carbonState.storyboardScenes
+        val firstRefStill = handoffStillPath ?: carbonState.references.firstOrNull { it.type == CarbonReferenceType.IMAGE }?.localUri
+        val scenes = if (customScenes.isNotEmpty()) {
+            customScenes.mapIndexed { idx, s ->
+                s.copy(
+                    orderIndex = idx,
+                    stillImageUri = s.stillImageUri ?: if (idx == 0) firstRefStill else null,
+                    depthMapUri = s.depthMapUri ?: if (idx == 0) handoffDepthMapPath else null,
+                    importedClipUri = s.importedClipUri ?: if (idx == customScenes.lastIndex) clipUri else null
+                )
+            }
+        } else {
+            (0 until sceneCount).map { idx ->
+                val partText = splitParts.getOrNull(idx % splitParts.size.coerceAtLeast(1)) ?: cleanPrompt
+                val isLast = idx == sceneCount - 1
+                val dur = if (isLast) (durationSec - perSceneDur * (sceneCount - 1)).coerceAtLeast(1) else perSceneDur
+                SceneSpec(
+                    orderIndex = idx,
+                    prompt = partText,
+                    durationSec = dur,
+                    cameraMotion = selectedCameraMotion,
+                    narrationText = if (!voiceoverMuted && idx == 0) partText.take(180) else "",
+                    subtitleText = if (sharedVfxConfig.burnSubtitles) partText.take(96) else "",
+                    sfxCue = autoSfx,
+                    depthMapUri = if (idx == 0) handoffDepthMapPath else null,
+                    stillImageUri = if (idx == 0) firstRefStill else null,
+                    importedClipUri = if (isLast) clipUri else null,
+                    speakerVoiceId = carbonState.audioMixSettings.speakerVoiceId
+                )
+            }
         }
+        val effectiveRatioLabel = carbonState.videoExportProfile.aspectRatio.ifBlank { aspectRatio }
+        val resolvedAspectPreset = AspectRatioPreset.fromLabel(effectiveRatioLabel)
         val dna = ProjectDNA(
             projectId = "chap_${jobId.take(8)}",
             title = cleanPrompt.take(48),
-            aspectRatio = aspectPreset,
+            aspectRatio = resolvedAspectPreset,
             stylePreset = selectedGenre.name,
             characterSheets = pinnedCharacters,
             vfxConfig = sharedVfxConfig,
             renderMode = sharedRenderMode,
-            scenes = scenes
+            scenes = scenes,
+            audioMix = carbonState.audioMixSettings,
+            subtitleConfig = carbonState.subtitleWatermarkConfig,
+            lottieOverlay = carbonState.lottieOverlayChoice,
+            exportFps = carbonState.videoExportProfile.fps,
+            hdrExport = carbonState.videoExportProfile.hdrMode,
+            targetBitrateBps = carbonState.videoExportProfile.bitrateTier.targetBps
         )
         val modelBadge = when (sharedRenderMode) {
             RenderMode.OFFLINE_SHADOW_PUPPET_VECTOR -> "Chronos Cinema • Path 2 Shadow ($0.00)"
@@ -405,6 +482,7 @@ fun VideoStudioScreen(
         }
         prompt = ""
         carbonController?.clearReferences()
+        carbonController?.clearDraftAfterSubmit()
         scope.launch(Dispatchers.IO) {
             mediaJobDao.upsertJob(
                 com.example.database.MediaJobEntity(
@@ -413,10 +491,10 @@ fun VideoStudioScreen(
                     engineMode = ChronosApexVEngine.ENGINE_ID,
                     prompt = cleanPrompt,
                     stylePreset = resolutionTier,
-                    aspectRatio = aspectRatio,
-                    durationSeconds = durationSec,
+                    aspectRatio = effectiveRatioLabel,
+                    durationSeconds = scenes.sumOf { it.durationSec }.coerceAtLeast(durationSec),
                     status = "RENDERING_MP4",
-                    statusMessage = "Starting ${dna.renderMode.shortBadge} (${durationSec}s)...",
+                    statusMessage = "Starting ${dna.renderMode.shortBadge} (${dna.exportFps}fps)...",
                     progressPercent = 5,
                     modelUsed = modelBadge
                 )
@@ -426,7 +504,8 @@ fun VideoStudioScreen(
                 projectDna = dna,
                 requestedResolution = resolutionTier,
                 useForegroundService = true,
-                exportToGallery = false
+                exportToGallery = false,
+                repository = resolvedRepo
             ) { pct, msg ->
                 scope.launch(Dispatchers.IO) {
                     mediaJobDao.updateProgress(jobId, "RENDERING_MP4", msg, pct)
@@ -446,7 +525,7 @@ fun VideoStudioScreen(
                         title = dna.title,
                         prompt = cleanPrompt,
                         genre = selectedGenre.displayLabel,
-                        aspectRatio = aspectRatio,
+                        aspectRatio = effectiveRatioLabel,
                         targetDurationMs = durationSec * 1_000L,
                         actualDurationMs = out.durationSec * 1_000L,
                         filePath = out.outputMp4File.absolutePath,
@@ -461,15 +540,28 @@ fun VideoStudioScreen(
     }
 
     fun submitVideoJob() {
-        val clean = prompt.trim()
+        val clean = prompt.trim().ifBlank {
+            carbonState.storyboardScenes.firstOrNull()?.prompt.orEmpty()
+        }
         if (clean.isEmpty()) return
         requestNotifPermissionIfNeeded()
 
         val attachedVideoRef = carbonState.references.firstOrNull { it.type == CarbonReferenceType.VIDEO }?.localUri
+        val hasProOverrides =
+            carbonState.storyboardScenes.isNotEmpty() ||
+                carbonState.lottieOverlayChoice != LottieOverlayChoice.NONE ||
+                carbonState.subtitleWatermarkConfig.watermarkText.isNotBlank() ||
+                carbonState.subtitleWatermarkConfig.showReelsSafeZoneGuide ||
+                carbonState.audioMixSettings.foleyPrompt.isNotBlank() ||
+                carbonState.audioMixSettings.bgmPrompt.isNotBlank() ||
+                carbonState.audioMixSettings.reverbWet > 0.12f ||
+                carbonState.audioMixSettings.pitchFactor != 1.0f ||
+                carbonState.videoExportProfile.hdrMode
         val shouldUseChapteredEngine =
             sharedRenderMode == RenderMode.OFFLINE_SHADOW_PUPPET_VECTOR ||
                 (sharedRenderMode == RenderMode.CLOUD_GPU_CLIP_HYBRID && !attachedVideoRef.isNullOrBlank()) ||
-                (handoffDepthMapPath != null && effectiveFreeCinemaEnabled)
+                (handoffDepthMapPath != null && effectiveFreeCinemaEnabled) ||
+                hasProOverrides
         if (shouldUseChapteredEngine) {
             launchChapteredHybridRender(clean, attachedVideoRef)
             return
@@ -488,6 +580,7 @@ fun VideoStudioScreen(
         val chosenThinking = autoTier.toThinkingLevelOption()
         val ctrl = carbonController
         if (ctrl != null) {
+            ctrl.clearDraftAfterSubmit()
             ctrl.submitGenerate(
                 prompt = clean,
                 durationSec = durationSec,
@@ -668,6 +761,172 @@ fun VideoStudioScreen(
             }
         }
 
+        // Video Pro Studio Strip: Preset Packs, Storyboard, 3-Track Audio, Beat-Sync, Motion Brush, Captions, Grade+Lottie, Export Profile
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 12.dp, vertical = 4.dp)
+                .testTag("video_pro_tools_strip"),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            FilterChip(
+                selected = false,
+                onClick = { showPresetPacksDialog = true },
+                label = { Text(stringResource(R.string.studio_preset_packs_title), style = MaterialTheme.typography.labelSmall) },
+                modifier = Modifier.minimumInteractiveComponentSize().testTag("video_preset_packs_chip")
+            )
+            FilterChip(
+                selected = carbonState.storyboardScenes.isNotEmpty(),
+                onClick = {
+                    carbonController?.ensureStoryboardInitialized(
+                        prompt = prompt,
+                        totalSec = durationSec,
+                        cameraMotion = selectedCameraMotion,
+                        sfxCue = selectedSfxCue,
+                        stillUri = handoffStillPath ?: carbonState.references.firstOrNull { it.type == CarbonReferenceType.IMAGE }?.localUri,
+                        depthUri = handoffDepthMapPath
+                    )
+                    showStoryboardDialog = true
+                },
+                label = {
+                    val countSuffix = if (carbonState.storyboardScenes.isNotEmpty()) " (${carbonState.storyboardScenes.size})" else ""
+                    Text("${stringResource(R.string.video_tool_storyboard)}$countSuffix", style = MaterialTheme.typography.labelSmall)
+                },
+                modifier = Modifier.minimumInteractiveComponentSize().testTag("video_storyboard_chip")
+            )
+            FilterChip(
+                selected = carbonState.audioMixSettings.foleyPrompt.isNotBlank() || carbonState.audioMixSettings.bgmPrompt.isNotBlank(),
+                onClick = { showAudioMixerDialog = true },
+                label = { Text(stringResource(R.string.video_tool_audio_mix), style = MaterialTheme.typography.labelSmall) },
+                modifier = Modifier.minimumInteractiveComponentSize().testTag("video_audio_mix_chip")
+            )
+            FilterChip(
+                selected = carbonState.beatAnalysis != null,
+                onClick = { showBeatSyncDialog = true },
+                label = {
+                    val bpmSuffix = carbonState.beatAnalysis?.let { " (${it.estimatedBpm} BPM)" }.orEmpty()
+                    Text("${stringResource(R.string.video_tool_beat_sync)}$bpmSuffix", style = MaterialTheme.typography.labelSmall)
+                },
+                modifier = Modifier.minimumInteractiveComponentSize().testTag("video_beat_sync_chip")
+            )
+            FilterChip(
+                selected = carbonState.storyboardScenes.any { it.motionBrush.enabled },
+                onClick = {
+                    carbonController?.ensureStoryboardInitialized(
+                        prompt = prompt,
+                        totalSec = durationSec,
+                        cameraMotion = selectedCameraMotion,
+                        sfxCue = selectedSfxCue,
+                        stillUri = handoffStillPath ?: carbonState.references.firstOrNull { it.type == CarbonReferenceType.IMAGE }?.localUri,
+                        depthUri = handoffDepthMapPath
+                    )
+                    motionBrushTargetIndex = 0
+                },
+                label = { Text(stringResource(R.string.video_tool_motion_brush), style = MaterialTheme.typography.labelSmall) },
+                modifier = Modifier.minimumInteractiveComponentSize().testTag("video_motion_brush_chip")
+            )
+            FilterChip(
+                selected = carbonState.subtitleWatermarkConfig.watermarkText.isNotBlank() || carbonState.alignedCaptions.isNotEmpty(),
+                onClick = { showCaptionsDialog = true },
+                label = { Text(stringResource(R.string.video_tool_captions), style = MaterialTheme.typography.labelSmall) },
+                modifier = Modifier.minimumInteractiveComponentSize().testTag("video_captions_chip")
+            )
+            FilterChip(
+                selected = carbonState.lottieOverlayChoice != LottieOverlayChoice.NONE || sharedVfxConfig.exposure != 0f || sharedVfxConfig.shakeIntensity > 0f,
+                onClick = { showGradeLottieDialog = true },
+                label = { Text(stringResource(R.string.video_tool_grade_lottie), style = MaterialTheme.typography.labelSmall) },
+                modifier = Modifier.minimumInteractiveComponentSize().testTag("video_grade_lottie_chip")
+            )
+            FilterChip(
+                selected = carbonState.videoExportProfile.hdrMode || carbonState.videoExportProfile.fps != 30,
+                onClick = { showExportProfileDialog = true },
+                label = { Text(stringResource(R.string.video_tool_export_profile), style = MaterialTheme.typography.labelSmall) },
+                modifier = Modifier.minimumInteractiveComponentSize().testTag("video_export_profile_chip")
+            )
+        }
+
+        // SYS-02: Resume saved studio draft banner
+        carbonState.pendingDraftBanner?.let { draft ->
+            Surface(
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                    .testTag("video_resume_draft_banner")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.studio_resume_draft_banner),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                        Text(
+                            text = draft.prompt,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    TextButton(
+                        onClick = {
+                            carbonController?.consumePendingDraft()?.let { (restoredPrompt, cfg) ->
+                                prompt = restoredPrompt
+                                cfg?.optString("aspect_ratio")?.takeIf { it.isNotBlank() }?.let { aspectRatio = it }
+                                cfg?.optInt("duration_sec")?.takeIf { it in 5..600 }?.let { durationSec = it }
+                                cfg?.optString("resolution_tier")?.takeIf { it.isNotBlank() }?.let { resolutionTier = it }
+                                cfg?.optString("camera_motion")?.takeIf { it.isNotBlank() }?.let { selectedCameraMotion = CameraMotion.fromWire(it) }
+                            }
+                        },
+                        modifier = Modifier.minimumInteractiveComponentSize().testTag("video_resume_draft_btn")
+                    ) { Text(stringResource(R.string.studio_resume_draft_action)) }
+                    TextButton(
+                        onClick = { carbonController?.discardPendingDraft() },
+                        modifier = Modifier.minimumInteractiveComponentSize().testTag("video_discard_draft_btn")
+                    ) { Text(stringResource(R.string.studio_discard_draft_action)) }
+                }
+            }
+        }
+
+        carbonState.statusNotice?.let { noticeText ->
+            Surface(
+                color = MaterialTheme.colorScheme.primaryContainer,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 2.dp)
+                    .testTag("video_status_notice_banner")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = noticeText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        onClick = { carbonController?.dismissNotice() },
+                        modifier = Modifier.minimumInteractiveComponentSize()
+                    ) { Text("OK", style = MaterialTheme.typography.labelSmall) }
+                }
+            }
+        }
+
         carbonState.errorBanner?.let { errText ->
             Surface(
                 color = MaterialTheme.colorScheme.errorContainer,
@@ -756,8 +1015,23 @@ fun VideoStudioScreen(
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
-                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Row(
+                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
                                     if (mp4.exists() && mp4.length() > 10_000L) {
+                                        TextButton(
+                                            onClick = { carbonController?.extractLastFrameAndAttachContinuity(mp4) },
+                                            modifier = Modifier.minimumInteractiveComponentSize().testTag("video_library_continue_last_frame_button")
+                                        ) {
+                                            Text(stringResource(R.string.video_continue_last_frame), style = MaterialTheme.typography.labelSmall)
+                                        }
+                                        TextButton(
+                                            onClick = { carbonController?.exportVideoToMovies(mp4, item.title.ifBlank { item.prompt }) },
+                                            modifier = Modifier.minimumInteractiveComponentSize().testTag("video_library_save_movies_button")
+                                        ) {
+                                            Text(stringResource(R.string.video_save_movies), style = MaterialTheme.typography.labelSmall)
+                                        }
                                         TextButton(
                                             onClick = {
                                                 scrubberTarget = android.net.Uri.fromFile(mp4) to (item.prompt.ifBlank { item.title })
@@ -989,9 +1263,29 @@ fun VideoStudioScreen(
 
                             if (mp4.exists() && mp4.length() > 10_000L) {
                                 Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.End
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End)
                                 ) {
+                                    OutlinedButton(
+                                        onClick = { carbonController?.extractLastFrameAndAttachContinuity(mp4) },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("video_continue_last_frame_button")
+                                    ) {
+                                        Text(stringResource(R.string.video_continue_last_frame), style = MaterialTheme.typography.labelSmall)
+                                    }
+                                    OutlinedButton(
+                                        onClick = { carbonController?.exportVideoToMovies(mp4, job.prompt) },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .testTag("video_save_movies_button")
+                                    ) {
+                                        Text(stringResource(R.string.video_save_movies), style = MaterialTheme.typography.labelSmall)
+                                    }
                                     OutlinedButton(
                                         onClick = {
                                             scrubberTarget = android.net.Uri.fromFile(mp4) to job.prompt
@@ -1270,11 +1564,14 @@ fun VideoStudioScreen(
 
     if (showVideoSettingsSheet) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        @OptIn(ExperimentalComposeUiApi::class)
         ModalBottomSheet(
             onDismissRequest = { showVideoSettingsSheet = false },
             sheetState = sheetState,
             containerColor = MaterialTheme.colorScheme.background,
-            modifier = Modifier.testTag("video_settings_sheet")
+            modifier = Modifier
+                .semantics { testTagsAsResourceId = true }
+                .testTag("video_settings_sheet")
         ) {
             Column(
                 modifier = Modifier
@@ -1303,24 +1600,16 @@ fun VideoStudioScreen(
 
                 HorizontalDivider(color = MaterialTheme.colorScheme.outline)
 
-                Text("Engine Mode", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    FilterChip(
-                        selected = carbonState.selectedProviderMode == CarbonVideoUiState.PROVIDER_AUTO,
-                        onClick = { carbonController?.selectProviderMode(CarbonVideoUiState.PROVIDER_AUTO) },
-                        label = { Text("Auto Carbon Fusion") },
-                        modifier = Modifier.minimumInteractiveComponentSize().testTag("video_engine_auto")
-                    )
-                    FilterChip(
-                        selected = carbonState.selectedProviderMode == CarbonVideoUiState.PROVIDER_FREE_STORYBOARD,
-                        onClick = { carbonController?.selectProviderMode(CarbonVideoUiState.PROVIDER_FREE_STORYBOARD) },
-                        label = { Text("Free Director ($0.00)") },
-                        modifier = Modifier.minimumInteractiveComponentSize().testTag("video_engine_free")
-                    )
-                }
+                UnifiedSixSlotModelSelector(
+                    dropdown = carbonState.videoSixSlotDropdown,
+                    selectedSlotId = carbonState.selectedSlotId,
+                    freeOnlyMode = carbonState.freeOnlyMode,
+                    rescueBanner = carbonState.rescueBanner,
+                    executionTrace = carbonState.latestExecutionTrace,
+                    testTagPrefix = "video",
+                    onSelectSlot = { slot -> carbonController?.selectUnifiedSlot(slot) },
+                    onToggleFreeOnly = { enabled -> carbonController?.setFreeOnlyMode(enabled) }
+                )
 
                 Text("Thinking Tier (L1–L7)", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
                 FlowRow(
@@ -1579,6 +1868,164 @@ fun VideoStudioScreen(
                 onCaptureSceneAsMasterStill?.invoke(payload)
             },
             onDismiss = { scrubberTarget = null }
+        )
+    }
+
+    if (showPresetPacksDialog) {
+        SharedPresetPacksDialog(
+            packs = carbonState.presetPacks,
+            currentPromptPrefix = prompt.take(120),
+            currentNegativePrompt = "",
+            currentBrandHexCsv = carbonState.subtitleWatermarkConfig.highlightColorHex,
+            onApplyPack = { pack ->
+                if (pack.promptPrefix.isNotBlank()) {
+                    prompt = if (prompt.isBlank()) pack.promptPrefix else "${pack.promptPrefix}, $prompt"
+                }
+                val mappedLut = CinemaLutPreset.entries.firstOrNull {
+                    it.name.equals(pack.lutPreset, ignoreCase = true) || pack.lutPreset in it.name
+                } ?: sharedVfxConfig.lutPreset
+                val mappedCam = CameraMotion.fromWire(pack.cameraRig)
+                selectedCameraMotion = mappedCam
+                UnifiedStudioSessionBus.updateVfxConfig(sharedVfxConfig.copy(lutPreset = mappedLut))
+                if (pack.characterSeedNote.isNotBlank()) {
+                    UnifiedStudioSessionBus.pinCharacter(
+                        CharacterDNA(
+                            name = pack.name.take(24),
+                            promptAnchor = pack.characterSeedNote,
+                            paletteHex = pack.brandHexCsv.ifBlank { "#1A73E8,#0F172A,#E2E8F0" }
+                        )
+                    )
+                }
+                showPresetPacksDialog = false
+            },
+            onSaveNewPack = { name, category, desc ->
+                carbonController?.saveCurrentAsPresetPack(
+                    name = name,
+                    category = category,
+                    description = desc,
+                    currentPromptPrefix = prompt.take(140),
+                    currentCameraMotion = selectedCameraMotion,
+                    currentLut = sharedVfxConfig.lutPreset
+                )
+            },
+            onDeletePack = { id -> carbonController?.deletePresetPack(id) },
+            onImportJson = { raw -> carbonController?.importPresetPacksJson(raw) },
+            onRequestExportJson = { carbonController?.exportPresetPacksJson() ?: "{}" },
+            onDismiss = { showPresetPacksDialog = false }
+        )
+    }
+
+    if (showStoryboardDialog) {
+        StoryboardDirectorDialog(
+            scenes = carbonState.storyboardScenes,
+            rerenderingIndex = carbonState.isRerenderingSceneIdx,
+            onUpdateScene = { idx, updated -> carbonController?.updateStoryboardScene(idx, updated) },
+            onReorderScene = { from, to -> carbonController?.reorderStoryboardScene(from, to) },
+            onAddScene = { carbonController?.addStoryboardScene() },
+            onRemoveScene = { idx -> carbonController?.removeStoryboardScene(idx) },
+            onRerenderScene = { idx ->
+                carbonController?.rerenderSingleScene(
+                    sceneIndex = idx,
+                    promptTitle = prompt.take(48),
+                    resolution = resolutionTier,
+                    vfxConfig = sharedVfxConfig,
+                    renderMode = sharedRenderMode,
+                    genre = selectedGenre,
+                    characterSheets = pinnedCharacters
+                )
+            },
+            onOpenMotionBrushForScene = { idx -> motionBrushTargetIndex = idx },
+            onDismiss = { showStoryboardDialog = false }
+        )
+    }
+
+    motionBrushTargetIndex?.let { targetIdx ->
+        val sceneBrush = carbonState.storyboardScenes.getOrNull(targetIdx)?.motionBrush
+            ?: com.sandyos.studio.core.MotionBrushFlow()
+        MotionBrushDialog(
+            initialFlow = sceneBrush,
+            onApply = { updatedBrush ->
+                val cur = carbonState.storyboardScenes.getOrNull(targetIdx)
+                if (cur != null) {
+                    carbonController?.updateStoryboardScene(targetIdx, cur.copy(motionBrush = updatedBrush))
+                }
+                motionBrushTargetIndex = null
+            },
+            onDismiss = { motionBrushTargetIndex = null }
+        )
+    }
+
+    if (showAudioMixerDialog) {
+        ThreeTrackAudioMixerDialog(
+            mix = carbonState.audioMixSettings,
+            isGeneratingAudio = carbonState.isFoleyGenerating,
+            lastResult = carbonState.lastFoleyResult,
+            onUpdateMix = { carbonController?.updateAudioMix(it) },
+            onGenerateFoleyOrBgm = { mode, audioPrompt ->
+                carbonController?.generateFoleyOrBgm(mode = mode, prompt = audioPrompt, durationSec = durationSec.coerceIn(4, 15))
+            },
+            onDismiss = { showAudioMixerDialog = false }
+        )
+    }
+
+    if (showBeatSyncDialog) {
+        BeatSyncDialog(
+            analysis = carbonState.beatAnalysis,
+            isAnalyzing = carbonState.isAnalyzingBeats,
+            onPickAudioTrack = { audioBeatPicker.launch(arrayOf("audio/*")) },
+            onSnapStoryboardToBeats = {
+                carbonController?.snapStoryboardToBeats(
+                    defaultPrompt = prompt,
+                    defaultCam = selectedCameraMotion,
+                    defaultCue = selectedSfxCue
+                )
+                showBeatSyncDialog = false
+                showStoryboardDialog = true
+            },
+            onDismiss = { showBeatSyncDialog = false }
+        )
+    }
+
+    if (showCaptionsDialog) {
+        KaraokeSubtitleWatermarkDialog(
+            config = carbonState.subtitleWatermarkConfig,
+            isAligning = carbonState.isAligningCaptions,
+            alignedWordCount = carbonState.alignedCaptions.sumOf { it.words.size },
+            onUpdateConfig = { carbonController?.updateSubtitleConfig(it) },
+            onRunAiAlign = { carbonController?.runKaraokeCaptionAlign(prompt) },
+            onDismiss = { showCaptionsDialog = false }
+        )
+    }
+
+    if (showGradeLottieDialog) {
+        ColorGradingAndLottieDialog(
+            vfxConfig = sharedVfxConfig,
+            lottieChoice = carbonState.lottieOverlayChoice,
+            onUpdateVfx = { UnifiedStudioSessionBus.updateVfxConfig(it) },
+            onSelectLottie = { carbonController?.selectLottieOverlay(it) },
+            onDismiss = { showGradeLottieDialog = false }
+        )
+    }
+
+    if (showExportProfileDialog) {
+        val latestMp4 = remember(jobs, savedHistory) {
+            jobs.firstOrNull { it.status == "COMPLETED" && !it.outputFilePath.isNullOrBlank() }?.outputFilePath
+                ?.let { File(it) }?.takeIf { it.exists() && it.length() > 10_000L }
+                ?: savedHistory.firstOrNull()?.filePath?.let { File(it) }?.takeIf { it.exists() && it.length() > 10_000L }
+        }
+        VideoExportProfileDialog(
+            profile = carbonState.videoExportProfile,
+            isLowRamDevice = carbonState.isLowRamDevice,
+            hasCompletedMp4 = latestMp4 != null,
+            onUpdateProfile = { prof ->
+                carbonController?.updateVideoExportProfile(prof)
+                aspectRatio = prof.aspectRatio
+                videoPrefs.edit().putString("aspect_ratio", prof.aspectRatio).apply()
+            },
+            onExportLatestToMovies = {
+                latestMp4?.let { carbonController?.exportVideoToMovies(it, prompt.ifBlank { "SandyVideo" }) }
+            },
+            onDismiss = { showExportProfileDialog = false }
         )
     }
 }

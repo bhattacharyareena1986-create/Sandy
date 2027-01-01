@@ -88,6 +88,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
@@ -102,6 +103,8 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -122,6 +125,8 @@ import com.example.media.ImageAspectRatio
 import com.example.media.ImageStylePreset
 import com.example.media.LuminaImageWorker
 import com.example.media.MediaExportHelper
+import androidx.compose.foundation.horizontalScroll
+import com.example.multimodal.image.CarbonImageQaReport
 import com.example.multimodal.image.CarbonImageReferenceRole
 import com.example.multimodal.image.CarbonImageRepository
 import com.example.multimodal.image.CarbonImageRoutingMode
@@ -129,15 +134,28 @@ import com.example.multimodal.image.ImageProviderRouter
 import com.example.multimodal.image.LuminaApexXEngine
 import com.example.multimodal.image.VisionQualityRefiner
 import com.example.multimodal.image.VisualThinkingMode
+import com.example.ui.components.BeforeAfterWipeDialog
+import com.example.ui.components.BokehRelightDialog
+import com.example.ui.components.BrandHexColorPickerDialog
 import com.example.ui.components.CarbonImageCostApprovalDialog
 import com.example.ui.components.CarbonImageProjectsSheet
 import com.example.ui.components.CarbonImageQaAndHandoffStrip
 import com.example.ui.components.CarbonImageReferenceTray
 import com.example.ui.components.CinematicGenerationLoaderCard
+import com.example.ui.components.CustomImageExportDialog
 import com.example.ui.components.EnhancerMode
 import com.example.ui.components.IMAGE_STARTERS
 import com.example.ui.components.MagicEnhanceButton
+import com.example.ui.components.MaskPainterSheet
+import com.example.ui.components.OutpaintDialog
+import com.example.ui.components.PosterTypographyEditorDialog
+import com.example.ui.components.ProTuningBottomSheet
+import com.example.ui.components.SemanticVaultSearchDialog
+import com.example.ui.components.SharedPresetPacksDialog
 import com.example.ui.components.StarterTemplateGrid
+import com.example.ui.components.StructuredPromptBuilderSheet
+import com.example.ui.components.UnifiedSixSlotModelSelector
+import com.example.ui.components.VisionQaInspectorDialog
 import com.example.ui.components.VoiceInputButton
 import com.example.ui.state.CarbonImageController
 import com.example.ui.state.CarbonImageUiState
@@ -156,6 +174,8 @@ import com.sandyos.studio.ui.ThreePathModeSelector
 import com.sandyos.studio.ui.UnifiedVfxAndDepthSheet
 import com.sandyos.studio.ui.VideoFrameScrubberDialog
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -229,6 +249,7 @@ fun ImageStudioScreen(
     }
     LaunchedEffect(carbonController) {
         carbonController?.refreshProviders()
+        carbonController?.syncLiveQuota()
     }
     val carbonState by (carbonController?.uiState ?: remember {
         kotlinx.coroutines.flow.MutableStateFlow(CarbonImageUiState())
@@ -244,6 +265,19 @@ fun ImageStudioScreen(
     var showImageSettingsSheet by remember { mutableStateOf(false) }
     var showUnifiedVfxSheet by remember { mutableStateOf(false) }
     var showCloudGuideDialog by remember { mutableStateOf(false) }
+    var showBrandHexDialog by remember { mutableStateOf(false) }
+    var showStructuredPromptSheet by remember { mutableStateOf(false) }
+    var showProTuningSheet by remember { mutableStateOf(false) }
+    var showSemanticSearchDialog by remember { mutableStateOf(false) }
+    var semanticQuery by remember { mutableStateOf("") }
+    var showPresetPacksDialog by remember { mutableStateOf(false) }
+    var maskPaintJob by remember { mutableStateOf<MediaJobEntity?>(null) }
+    var outpaintJob by remember { mutableStateOf<MediaJobEntity?>(null) }
+    var bokehRelightJob by remember { mutableStateOf<MediaJobEntity?>(null) }
+    var posterTypographyJob by remember { mutableStateOf<MediaJobEntity?>(null) }
+    var wipeComparePair by remember { mutableStateOf<Pair<File, File>?>(null) }
+    var customExportFile by remember { mutableStateOf<File?>(null) }
+    var qaInspectorPair by remember { mutableStateOf<Pair<MediaJobEntity, CarbonImageQaReport>?>(null) }
     var scrubberClipUri by remember { mutableStateOf<android.net.Uri?>(null) }
     var compareCandidatesJobId by remember { mutableStateOf<String?>(null) }
 
@@ -302,6 +336,30 @@ fun ImageStudioScreen(
     }
     var selectedPowerTierWire by remember(studioPrefs) {
         mutableStateOf(studioPrefs.getString("selected_power_tier", "AUTO") ?: "AUTO")
+    }
+
+    // SYS-02: Auto-save Image Studio draft on changes and every 15 seconds
+    LaunchedEffect(
+        prompt,
+        aspectSelection,
+        stylePreset,
+        selectedModelId,
+        carbonState.brandHexColors,
+        carbonState.structuredPrompt,
+        carbonState.proTuning
+    ) {
+        if (prompt.isNotBlank() || carbonState.brandHexColors.isNotEmpty() || !carbonState.structuredPrompt.isEmpty) {
+            delay(1500L)
+            carbonController?.saveDraftSnapshot(prompt, aspectSelection, stylePreset.name, selectedModelId)
+        }
+    }
+    LaunchedEffect(carbonController) {
+        while (isActive) {
+            delay(15_000L)
+            if (prompt.isNotBlank()) {
+                carbonController?.saveDraftSnapshot(prompt, aspectSelection, stylePreset.name, selectedModelId)
+            }
+        }
     }
 
     val resolvedGatewayReady = hasGatewayCredential ?: (
@@ -492,7 +550,7 @@ fun ImageStudioScreen(
             chosenModel != ImageProviderRouter.GEMINI_BYOK_MODEL_SELECTION &&
             !chosenModel.startsWith("@cf/")
 
-        if (useGatewayCarbonPath && ctrl != null) {
+        if (useGatewayCarbonPath) {
             ctrl.submitCarbonGenerate(
                 prompt = promptWithStyle,
                 aspectRatio = effectiveAspect.label,
@@ -730,6 +788,147 @@ fun ImageStudioScreen(
             onSwitchToOfflinePath2 = { UnifiedStudioSessionBus.updateRenderMode(RenderMode.OFFLINE_SHADOW_PUPPET_VECTOR) }
         )
 
+        // Pro Tools Strip: Shared Preset Packs, Semantic Search, Brand Hex, Structured JSON, Pro Tuning
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 12.dp, vertical = 4.dp)
+                .testTag("image_pro_tools_strip"),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            FilterChip(
+                selected = false,
+                onClick = { showPresetPacksDialog = true },
+                label = { Text(stringResource(R.string.studio_preset_packs_title), style = MaterialTheme.typography.labelSmall) },
+                modifier = Modifier.minimumInteractiveComponentSize().testTag("image_preset_packs_chip")
+            )
+            FilterChip(
+                selected = carbonState.semanticMatchingJobIds != null,
+                onClick = { showSemanticSearchDialog = true },
+                label = { Text(stringResource(R.string.image_semantic_search_title), style = MaterialTheme.typography.labelSmall) },
+                modifier = Modifier.minimumInteractiveComponentSize().testTag("image_semantic_search_chip")
+            )
+            if (carbonState.semanticMatchingJobIds != null) {
+                FilterChip(
+                    selected = true,
+                    onClick = { carbonController?.applySemanticFilter(null) },
+                    label = { Text("Clear Match", style = MaterialTheme.typography.labelSmall) },
+                    modifier = Modifier.minimumInteractiveComponentSize().testTag("image_clear_semantic_filter")
+                )
+            }
+            FilterChip(
+                selected = carbonState.brandHexColors.isNotEmpty(),
+                onClick = { showBrandHexDialog = true },
+                label = {
+                    val suffix = if (carbonState.brandHexColors.isNotEmpty()) " (${carbonState.brandHexColors.size})" else ""
+                    Text("${stringResource(R.string.image_brand_hex_label)}$suffix", style = MaterialTheme.typography.labelSmall)
+                },
+                modifier = Modifier.minimumInteractiveComponentSize().testTag("image_brand_hex_chip")
+            )
+            FilterChip(
+                selected = !carbonState.structuredPrompt.isEmpty,
+                onClick = { showStructuredPromptSheet = true },
+                label = { Text(stringResource(R.string.image_structured_json_label), style = MaterialTheme.typography.labelSmall) },
+                modifier = Modifier.minimumInteractiveComponentSize().testTag("image_structured_json_chip")
+            )
+            FilterChip(
+                selected = carbonState.proTuning.seedLocked || carbonState.proTuning.seed != null,
+                onClick = { showProTuningSheet = true },
+                label = { Text(stringResource(R.string.image_pro_tuning_label), style = MaterialTheme.typography.labelSmall) },
+                modifier = Modifier.minimumInteractiveComponentSize().testTag("image_pro_tuning_chip")
+            )
+        }
+
+        // SYS-02: Resume saved studio draft banner
+        carbonState.pendingDraftToResume?.let { draft ->
+            Surface(
+                color = MaterialTheme.colorScheme.secondaryContainer,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                    .testTag("image_resume_draft_banner")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.studio_resume_draft_banner),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                        Text(
+                            text = draft.prompt,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    TextButton(
+                        onClick = {
+                            carbonController?.consumePendingDraft()?.let { (restoredPrompt, cfg) ->
+                                prompt = restoredPrompt
+                                cfg?.optString("aspect_selection")?.takeIf { it.isNotBlank() }?.let { aspectSelection = it }
+                                cfg?.optString("style_preset")?.takeIf { it.isNotBlank() }?.let { presetName ->
+                                    stylePreset = ImageStylePreset.entries.firstOrNull { it.name == presetName } ?: stylePreset
+                                }
+                                cfg?.optString("selected_model_id")?.takeIf { it.isNotBlank() }?.let { selectedModelId = it }
+                            }
+                        },
+                        modifier = Modifier.minimumInteractiveComponentSize().testTag("image_resume_draft_button")
+                    ) {
+                        Text(stringResource(R.string.studio_resume_draft_action))
+                    }
+                    TextButton(
+                        onClick = { carbonController?.discardPendingDraft() },
+                        modifier = Modifier.minimumInteractiveComponentSize().testTag("image_discard_draft_button")
+                    ) {
+                        Text(stringResource(R.string.studio_discard_draft_action))
+                    }
+                }
+            }
+        }
+
+        // IMG-04: Translated Prompt Sent Banner for Bengali / Hindi / Indic inputs
+        carbonState.latestTranslation?.takeIf { it.wasTranslated }?.let { tr ->
+            Surface(
+                color = MaterialTheme.colorScheme.primaryContainer,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                    .testTag("image_translated_prompt_banner")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "${stringResource(R.string.image_translated_prompt_prefix)} (${tr.sourceLanguage} -> EN) ${tr.translatedText}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        onClick = { carbonController?.clearTranslationBanner() },
+                        modifier = Modifier.minimumInteractiveComponentSize()
+                    ) {
+                        Text(stringResource(R.string.image_neurons_exhausted_dismiss))
+                    }
+                }
+            }
+        }
+
         val workerQuotaBanner = remember(jobs) {
             jobs.firstOrNull {
                 it.statusMessage.contains("00:00 UTC", ignoreCase = true) ||
@@ -811,7 +1010,12 @@ fun ImageStudioScreen(
             }
         }
 
-        if (jobs.isEmpty()) {
+        val displayedJobs = remember(jobs, carbonState.semanticMatchingJobIds) {
+            val filterIds = carbonState.semanticMatchingJobIds
+            if (filterIds == null) jobs else jobs.filter { it.id in filterIds }
+        }
+
+        if (displayedJobs.isEmpty()) {
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -885,7 +1089,7 @@ fun ImageStudioScreen(
                         )
                     }
                 }
-                items(jobs, key = { it.id }) { job ->
+                items(displayedJobs, key = { it.id }) { job ->
                     val ratioFloat = ImageAspectRatio.entries.find { it.label == job.aspectRatio }?.ratioFloat ?: 1f
                     if (job.isActive) {
                         val parts = job.statusMessage.split("||", limit = 2)
@@ -1081,11 +1285,103 @@ fun ImageStudioScreen(
                                         }
                                     }
                                     carbonController?.let { ctrl ->
+                                        // IMG-02, 06, 07, 08, 09, 10, 15, 03 Pro Editing & Export Strip
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .horizontalScroll(rememberScrollState())
+                                                .testTag("image_card_pro_tools_${job.id}"),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            OutlinedButton(
+                                                onClick = { maskPaintJob = job },
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                                modifier = Modifier.minimumInteractiveComponentSize().testTag("image_mask_inpaint_btn")
+                                            ) {
+                                                Text(stringResource(R.string.image_tool_mask_inpaint), style = MaterialTheme.typography.labelSmall)
+                                            }
+                                            OutlinedButton(
+                                                onClick = { outpaintJob = job },
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                                modifier = Modifier.minimumInteractiveComponentSize().testTag("image_outpaint_btn")
+                                            ) {
+                                                Text(stringResource(R.string.image_tool_outpaint), style = MaterialTheme.typography.labelSmall)
+                                            }
+                                            OutlinedButton(
+                                                onClick = { ctrl.runLocalCutout(job) },
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                                modifier = Modifier.minimumInteractiveComponentSize().testTag("image_cutout_btn")
+                                            ) {
+                                                Text(stringResource(R.string.image_tool_cutout), style = MaterialTheme.typography.labelSmall)
+                                            }
+                                            OutlinedButton(
+                                                onClick = { bokehRelightJob = job },
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                                modifier = Modifier.minimumInteractiveComponentSize().testTag("image_bokeh_relight_btn")
+                                            ) {
+                                                Text(stringResource(R.string.image_tool_bokeh_relight), style = MaterialTheme.typography.labelSmall)
+                                            }
+                                            OutlinedButton(
+                                                onClick = { ctrl.runLocalSuperResolution(job, 2) },
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                                modifier = Modifier.minimumInteractiveComponentSize().testTag("image_upscale_2x_btn")
+                                            ) {
+                                                Text(stringResource(R.string.image_tool_upscale_2x), style = MaterialTheme.typography.labelSmall)
+                                            }
+                                            OutlinedButton(
+                                                onClick = { ctrl.runLocalSuperResolution(job, 4) },
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                                modifier = Modifier.minimumInteractiveComponentSize().testTag("image_upscale_4x_btn")
+                                            ) {
+                                                Text(stringResource(R.string.image_tool_upscale_4x), style = MaterialTheme.typography.labelSmall)
+                                            }
+                                            OutlinedButton(
+                                                onClick = { posterTypographyJob = job },
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                                modifier = Modifier.minimumInteractiveComponentSize().testTag("image_poster_text_btn")
+                                            ) {
+                                                Text(stringResource(R.string.image_tool_poster_text), style = MaterialTheme.typography.labelSmall)
+                                            }
+                                            val beforeCandidatePath = carbonState.beforeAfterSourceByJobId[job.id]
+                                                ?: job.referenceImagePath
+                                                ?: jobs.firstOrNull { it.id != job.id && it.status == "COMPLETED" && !it.outputFilePath.isNullOrBlank() }?.outputFilePath
+                                            if (!beforeCandidatePath.isNullOrBlank() && File(beforeCandidatePath).exists()) {
+                                                OutlinedButton(
+                                                    onClick = { wipeComparePair = File(beforeCandidatePath) to file },
+                                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                                    modifier = Modifier.minimumInteractiveComponentSize().testTag("image_wipe_compare_btn")
+                                                ) {
+                                                    Text(stringResource(R.string.image_tool_wipe_compare), style = MaterialTheme.typography.labelSmall)
+                                                }
+                                            }
+                                            OutlinedButton(
+                                                onClick = { customExportFile = file },
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                                modifier = Modifier.minimumInteractiveComponentSize().testTag("image_custom_export_btn")
+                                            ) {
+                                                Text(stringResource(R.string.image_tool_custom_export), style = MaterialTheme.typography.labelSmall)
+                                            }
+                                            carbonState.latestQaByJobId[job.id]?.let { qaReport ->
+                                                OutlinedButton(
+                                                    onClick = { qaInspectorPair = job to qaReport },
+                                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                                    modifier = Modifier.minimumInteractiveComponentSize().testTag("image_qa_inspect_btn")
+                                                ) {
+                                                    Text(stringResource(R.string.image_tool_qa_inspect), style = MaterialTheme.typography.labelSmall)
+                                                }
+                                            }
+                                        }
                                         CarbonImageQaAndHandoffStrip(
                                             qa = carbonState.latestQaByJobId[job.id],
                                             exactText = carbonState.exactText,
                                             onApplyCanvasTextOverlay = { txt -> ctrl.applyCanvasTextOverlay(job, txt) },
                                             onSaveSubjectSheet = { ctrl.saveAsSubjectSheet(job) },
+                                            onInspectQa = {
+                                                carbonState.latestQaByJobId[job.id]?.let { qaReport ->
+                                                    qaInspectorPair = job to qaReport
+                                                }
+                                            },
+                                            onSurgicalRefine = { fixPrompt -> ctrl.applySurgicalRefine(job, fixPrompt) },
                                             onAnimateInVideoStudio = {
                                                 val (handoffPrompt, handoffPath) = ctrl.buildL7VideoHandoff(job)
                                                 val resolvedImgPath = handoffPath.ifBlank { file.absolutePath }
@@ -1277,11 +1573,14 @@ fun ImageStudioScreen(
 
     if (showImageSettingsSheet) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        @OptIn(ExperimentalComposeUiApi::class)
         ModalBottomSheet(
             onDismissRequest = { showImageSettingsSheet = false },
             sheetState = sheetState,
             containerColor = MaterialTheme.colorScheme.background,
-            modifier = Modifier.testTag("image_settings_sheet")
+            modifier = Modifier
+                .semantics { testTagsAsResourceId = true }
+                .testTag("image_settings_sheet")
         ) {
             Column(
                 modifier = Modifier
@@ -1429,28 +1728,32 @@ fun ImageStudioScreen(
                     }
                 }
 
-                Text("Engine Mode", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    ImageProviderRouter.SELECTABLE_OPTIONS.forEach { option ->
-                        if (option.id == ImageProviderRouter.GEMINI_BYOK_MODEL_SELECTION && !resolvedByokReady) {
-                            return@forEach
+                UnifiedSixSlotModelSelector(
+                    dropdown = carbonState.imageSixSlotDropdown,
+                    selectedSlotId = carbonState.selectedSlotId,
+                    freeOnlyMode = carbonState.freeOnlyMode,
+                    rescueBanner = carbonState.rescueBanner ?: carbonState.neuronsQuotaFallbackBanner,
+                    executionTrace = carbonState.latestExecutionTrace,
+                    testTagPrefix = "image",
+                    onSelectSlot = { slot ->
+                        carbonController?.selectUnifiedSlot(slot)
+                        val localRouterId = when (slot.slotId) {
+                            "lumina_supermix", "auto" -> ImageProviderRouter.LUMINA_MODEL_AUTO
+                            "cf_flux2_klein_9b" -> ImageProviderRouter.CF_FLUX_KLEIN_9B
+                            "cf_flux2_dev" -> ImageProviderRouter.CF_FLUX_2_DEV
+                            "cf_lucid_origin" -> ImageProviderRouter.CF_LUCID_ORIGIN
+                            "cf_flux2_klein" -> ImageProviderRouter.CF_FLUX_KLEIN
+                            "cf_flux_schnell" -> ImageProviderRouter.CF_FLUX_SCHNELL
+                            "nano_banana_3" -> if (resolvedByokReady) ImageProviderRouter.GEMINI_BYOK_MODEL_SELECTION else ImageProviderRouter.LUMINA_MODEL_AUTO
+                            else -> ImageProviderRouter.LUMINA_MODEL_AUTO
                         }
-                        FilterChip(
-                            selected = selectedModelId == option.id,
-                            onClick = {
-                                selectedModelId = option.id
-                                studioPrefs.edit().putString("last_selected_model_id", option.id).apply()
-                            },
-                            label = { Text(option.displayLabel) },
-                            modifier = Modifier
-                                .minimumInteractiveComponentSize()
-                                .testTag("image_engine_${option.tagSuffix}")
-                        )
+                        selectedModelId = localRouterId
+                        studioPrefs.edit().putString("last_selected_model_id", localRouterId).apply()
+                    },
+                    onToggleFreeOnly = { enabled ->
+                        carbonController?.setFreeOnlyMode(enabled)
                     }
-                }
+                )
 
                 FilterChip(
                     selected = carbonState.enableCompareTwoEngines,
@@ -1713,6 +2016,204 @@ fun ImageStudioScreen(
             },
             onDismiss = { scrubberClipUri = null }
         )
+    }
+
+    if (showBrandHexDialog) {
+        BrandHexColorPickerDialog(
+            initialHexSlots = carbonState.brandHexColors,
+            onDismiss = { showBrandHexDialog = false },
+            onApply = { colors ->
+                carbonController?.setBrandHexColors(colors)
+                showBrandHexDialog = false
+            }
+        )
+    }
+
+    if (showStructuredPromptSheet) {
+        StructuredPromptBuilderSheet(
+            initialSpec = carbonState.structuredPrompt,
+            onDismiss = { showStructuredPromptSheet = false },
+            onApplySpec = { spec, syncToComposerText ->
+                carbonController?.setStructuredPrompt(spec)
+                if (syncToComposerText) {
+                    val compiled = spec.toComposerPrompt()
+                    if (compiled.isNotBlank()) prompt = compiled
+                }
+                showStructuredPromptSheet = false
+            }
+        )
+    }
+
+    if (showProTuningSheet) {
+        val isFluxSelected = selectedModelId == ImageProviderRouter.LUMINA_MODEL_AUTO ||
+            selectedModelId.contains("flux", ignoreCase = true) ||
+            carbonState.routingMode.wireName.contains("flux") ||
+            carbonState.routingMode == CarbonImageRoutingMode.AUTO
+        ProTuningBottomSheet(
+            initialConfig = carbonState.proTuning,
+            isFluxModelSelected = isFluxSelected,
+            onDismiss = { showProTuningSheet = false },
+            onApply = { cfg ->
+                carbonController?.setProTuning(cfg)
+                showProTuningSheet = false
+            }
+        )
+    }
+
+    if (showSemanticSearchDialog) {
+        SemanticVaultSearchDialog(
+            query = semanticQuery,
+            isSearching = carbonState.isSemanticSearching,
+            results = carbonState.semanticSearchResults,
+            onQueryChange = { semanticQuery = it },
+            onRunSearch = { carbonController?.searchSemanticVault(semanticQuery) },
+            onSelectMatch = { match ->
+                carbonController?.applySemanticFilter(match.entity.jobId)
+                showSemanticSearchDialog = false
+            },
+            onDismiss = { showSemanticSearchDialog = false }
+        )
+    }
+
+    if (showPresetPacksDialog) {
+        SharedPresetPacksDialog(
+            packs = carbonState.presetPacks,
+            currentPromptPrefix = prompt,
+            currentNegativePrompt = carbonState.proTuning.negativePrompt,
+            currentBrandHexCsv = carbonState.brandHexColors.joinToString(","),
+            onApplyPack = { pack ->
+                carbonController?.applyPresetPack(pack)
+                if (pack.promptPrefix.isNotBlank()) {
+                    prompt = if (prompt.isBlank()) pack.promptPrefix else "${pack.promptPrefix}, $prompt"
+                }
+                showPresetPacksDialog = false
+            },
+            onSaveNewPack = { name, category, desc ->
+                carbonController?.saveCurrentAsPresetPack(name, category, desc, prompt)
+            },
+            onDeletePack = { id -> carbonController?.deletePresetPack(id) },
+            onImportJson = { json -> carbonController?.importPresetPacksJson(json) },
+            onRequestExportJson = { carbonController?.exportPresetPacksJson() ?: "{}" },
+            onDismiss = { showPresetPacksDialog = false }
+        )
+    }
+
+    maskPaintJob?.let { job ->
+        val srcFile = job.outputFilePath?.let { File(it) }
+        if (srcFile != null && srcFile.exists()) {
+            MaskPainterSheet(
+                sourceImageFile = srcFile,
+                outputDir = MediaExportHelper.imagesDir(context),
+                initialPrompt = job.prompt,
+                onDismiss = { maskPaintJob = null },
+                onApplyMaskInpaint = { editPrompt, maskFile, maskGrayscale ->
+                    maskPaintJob = null
+                    carbonController?.submitMaskOrOutpaintEdit(
+                        job = job,
+                        operation = "inpaint",
+                        editPrompt = editPrompt,
+                        maskFile = maskFile,
+                        maskGrayscale = maskGrayscale
+                    )
+                }
+            )
+        } else {
+            maskPaintJob = null
+        }
+    }
+
+    outpaintJob?.let { job ->
+        val srcFile = job.outputFilePath?.let { File(it) }
+        if (srcFile != null && srcFile.exists()) {
+            OutpaintDialog(
+                sourceImageFile = srcFile,
+                outputDir = MediaExportHelper.imagesDir(context),
+                initialPrompt = job.prompt,
+                onDismiss = { outpaintJob = null },
+                onDispatchOutpaint = { editPrompt, expandedBaseFile, outpaintMaskFile, maskGrayscale ->
+                    outpaintJob = null
+                    carbonController?.submitMaskOrOutpaintEdit(
+                        job = job,
+                        operation = "outpaint",
+                        editPrompt = editPrompt,
+                        baseFileOverride = expandedBaseFile,
+                        maskFile = outpaintMaskFile,
+                        maskGrayscale = maskGrayscale
+                    )
+                }
+            )
+        } else {
+            outpaintJob = null
+        }
+    }
+
+    bokehRelightJob?.let { job ->
+        val srcFile = job.outputFilePath?.let { File(it) }
+        if (srcFile != null && srcFile.exists()) {
+            BokehRelightDialog(
+                sourceImageFile = srcFile,
+                onDismiss = { bokehRelightJob = null },
+                onApply = { params ->
+                    bokehRelightJob = null
+                    carbonController?.runLocalBokehAndRelight(job, params)
+                }
+            )
+        } else {
+            bokehRelightJob = null
+        }
+    }
+
+    posterTypographyJob?.let { job ->
+        val srcFile = job.outputFilePath?.let { File(it) }
+        if (srcFile != null && srcFile.exists()) {
+            PosterTypographyEditorDialog(
+                sourceImageFile = srcFile,
+                outputDir = MediaExportHelper.imagesDir(context),
+                initialText = carbonState.exactText.ifBlank { job.prompt.take(36) },
+                onDismiss = { posterTypographyJob = null },
+                onSavedOverlay = { overlaidFile ->
+                    posterTypographyJob = null
+                    carbonController?.recordPosterTypographyJob(job, overlaidFile)
+                }
+            )
+        } else {
+            posterTypographyJob = null
+        }
+    }
+
+    wipeComparePair?.let { (beforeFile, afterFile) ->
+        BeforeAfterWipeDialog(
+            beforeFile = beforeFile,
+            afterFile = afterFile,
+            onDismiss = { wipeComparePair = null }
+        )
+    }
+
+    customExportFile?.let { fileToExport ->
+        CustomImageExportDialog(
+            sourceFile = fileToExport,
+            onDismiss = { customExportFile = null },
+            onExportedMessage = { msg ->
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+            }
+        )
+    }
+
+    qaInspectorPair?.let { (job, qaReport) ->
+        val file = job.outputFilePath?.let { File(it) }
+        if (file != null && file.exists()) {
+            VisionQaInspectorDialog(
+                imageFile = file,
+                report = qaReport,
+                onDismiss = { qaInspectorPair = null },
+                onSurgicalRefine = { fixPrompt ->
+                    qaInspectorPair = null
+                    carbonController?.applySurgicalRefine(job, fixPrompt)
+                }
+            )
+        } else {
+            qaInspectorPair = null
+        }
     }
 }
 

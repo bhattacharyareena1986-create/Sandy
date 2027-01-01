@@ -614,4 +614,249 @@ object ChronosAudioMixer {
             }
         } ?: false
     }
+
+    /**
+     * **VID-13: Time-preserving pitch shifter (OLA granular phase-overlap)** keeping spoken duration locked
+     * at 100% while shifting pitch cleanly across `[0.75f .. 1.35f]`.
+     */
+    fun applyPitchShift(pcm: DecodedPcm, pitchFactor: Float): DecodedPcm {
+        val factor = pitchFactor.coerceIn(0.75f, 1.35f)
+        if (abs(factor - 1.0f) < 0.015f || pcm.samples.isEmpty()) return pcm
+        val stereo = resampleTo48000Stereo(pcm)
+        val totalFrames = stereo.size / 2
+        if (totalFrames < 1024) return DecodedPcm(STANDARD_SAMPLE_RATE, 2, stereo)
+
+        val grainFrames = 2048
+        val hopFrames = 512
+        val accL = DoubleArray(totalFrames)
+        val accR = DoubleArray(totalFrames)
+        val normWeight = DoubleArray(totalFrames)
+        var pos = 0
+        while (pos < totalFrames) {
+            for (g in 0 until grainFrames) {
+                val dstIdx = pos + g
+                if (dstIdx >= totalFrames) break
+                val hann = 0.5 * (1.0 - cos((2.0 * PI * g) / (grainFrames - 1).coerceAtLeast(1)))
+                val srcPos = pos + g * factor.toDouble()
+                val s0 = srcPos.toInt().coerceIn(0, totalFrames - 1)
+                val s1 = (s0 + 1).coerceIn(0, totalFrames - 1)
+                val frac = (srcPos - s0).coerceIn(0.0, 1.0)
+                val vL = stereo[s0 * 2] * (1.0 - frac) + stereo[s1 * 2] * frac
+                val vR = stereo[s0 * 2 + 1] * (1.0 - frac) + stereo[s1 * 2 + 1] * frac
+                accL[dstIdx] += vL * hann
+                accR[dstIdx] += vR * hann
+                normWeight[dstIdx] += hann
+            }
+            pos += hopFrames
+        }
+
+        val out = ShortArray(totalFrames * 2)
+        for (i in 0 until totalFrames) {
+            val w = normWeight[i].coerceAtLeast(0.05)
+            out[i * 2] = (accL[i] / w).roundToInt().coerceIn(-32767, 32767).toShort()
+            out[i * 2 + 1] = (accR[i] / w).roundToInt().coerceIn(-32767, 32767).toShort()
+        }
+        return DecodedPcm(STANDARD_SAMPLE_RATE, 2, out)
+    }
+
+    /**
+     * **VID-13: 4-Comb + 2-AllPass Schroeder Stereo Reverb** calibrated for 48 kHz studio dialogue polish.
+     */
+    fun applySchroederReverb(interleavedStereo48k: ShortArray, wetMix: Float): ShortArray {
+        val wet = wetMix.coerceIn(0f, 0.7f).toDouble()
+        if (wet <= 0.01 || interleavedStereo48k.isEmpty()) return interleavedStereo48k
+        val frames = interleavedStereo48k.size / 2
+        val dry = 1.0 - wet * 0.45
+
+        val combDelaysL = intArrayOf(1557, 1617, 1491, 1422)
+        val combDelaysR = intArrayOf(1580, 1640, 1514, 1445)
+        val combGains = doubleArrayOf(0.805, 0.827, 0.783, 0.764)
+        val combBufsL = Array(4) { DoubleArray(combDelaysL[it]) }
+        val combBufsR = Array(4) { DoubleArray(combDelaysR[it]) }
+        val combPosL = IntArray(4)
+        val combPosR = IntArray(4)
+
+        val apDelays = intArrayOf(225, 556)
+        val apBufL = Array(2) { DoubleArray(apDelays[it]) }
+        val apBufR = Array(2) { DoubleArray(apDelays[it]) }
+        val apPos = IntArray(2)
+
+        val out = ShortArray(interleavedStereo48k.size)
+        val ceiling = 32767.0 * LIMITER_CEILING_LINEAR
+
+        for (i in 0 until frames) {
+            val inL = interleavedStereo48k[i * 2].toDouble()
+            val inR = interleavedStereo48k[i * 2 + 1].toDouble()
+            var revL = 0.0
+            var revR = 0.0
+            for (c in 0 until 4) {
+                val pL = combPosL[c]
+                val dL = combBufsL[c][pL]
+                combBufsL[c][pL] = inL * 0.25 + dL * combGains[c]
+                combPosL[c] = (pL + 1) % combDelaysL[c]
+                revL += dL
+
+                val pR = combPosR[c]
+                val dR = combBufsR[c][pR]
+                combBufsR[c][pR] = inR * 0.25 + dR * combGains[c]
+                combPosR[c] = (pR + 1) % combDelaysR[c]
+                revR += dR
+            }
+            for (a in 0 until 2) {
+                val p = apPos[a]
+                val bufOutL = apBufL[a][p]
+                apBufL[a][p] = revL + bufOutL * 0.5
+                revL = bufOutL - revL * 0.5
+
+                val bufOutR = apBufR[a][p]
+                apBufR[a][p] = revR + bufOutR * 0.5
+                revR = bufOutR - revR * 0.5
+
+                apPos[a] = (p + 1) % apDelays[a]
+            }
+            out[i * 2] = softLimitSample(inL * dry + revL * wet * 0.45, ceiling)
+            out[i * 2 + 1] = softLimitSample(inR * dry + revR * wet * 0.45, ceiling)
+        }
+        return out
+    }
+
+    /**
+     * **VID-02 / VID-03 / VID-13: 3-Track Studio Mixer**
+     * Combines Track 1 (Voiceover with optional pitch shift & Schroeder reverb),
+     * Track 2 (BGM bed with configurable `-4 dB` to `-14 dB` sidechain ducking under active dialogue),
+     * and Track 3 (Per-scene Foley/SFX stems), optionally normalized to `-14.0 LUFS / <= -1.0 dBTP`.
+     */
+    fun buildThreeTrackStudioMix(
+        voicePcmList: List<DecodedPcm?>,
+        sceneDurationsMs: List<Long>,
+        bgmPcm: DecodedPcm? = null,
+        foleyPcmList: List<DecodedPcm?> = emptyList(),
+        sfxCues: List<com.sandyos.studio.core.SfxCue> = emptyList(),
+        voiceGain: Float = 1.0f,
+        bgmGain: Float = 0.42f,
+        foleyGain: Float = 0.55f,
+        duckingDb: Float = -8.0f,
+        pitchFactor: Float = 1.0f,
+        reverbWet: Float = 0.08f,
+        normalizeLufs: Boolean = true
+    ): ByteArray {
+        val totalMs = sceneDurationsMs.sum().coerceAtLeast(1_000L)
+        val totalFrames = ((totalMs * STANDARD_SAMPLE_RATE) / 1_000L).toInt().coerceAtLeast(1)
+        val voiceTrack = ShortArray(totalFrames * STANDARD_CHANNELS)
+        val foleyTrack = ShortArray(totalFrames * STANDARD_CHANNELS)
+        val speechMask = BooleanArray(totalFrames)
+
+        val fadeInFrames = ((STANDARD_SAMPLE_RATE * FADE_MS) / 1_000L).toInt().coerceAtLeast(1)
+        val fadeOutFrames = ((STANDARD_SAMPLE_RATE * TAIL_FADE_MS) / 1_000L).toInt().coerceAtLeast(1)
+        val ceiling = 32767.0 * LIMITER_CEILING_LINEAR
+        val targetRms = 32767.0 * 0.24
+
+        var cursor = 0
+        for ((idx, durMs) in sceneDurationsMs.withIndex()) {
+            val sceneFrames = ((durMs * STANDARD_SAMPLE_RATE) / 1_000L).toInt().coerceAtLeast(1)
+            val rawVoice = voicePcmList.getOrNull(idx)
+            if (rawVoice != null && rawVoice.samples.isNotEmpty() && voiceGain > 0.01f) {
+                val pitched = applyPitchShift(rawVoice, pitchFactor)
+                val resampled = resampleTo48000Stereo(pitched)
+                val copyFrames = minOf(sceneFrames, resampled.size / 2, totalFrames - cursor)
+                if (copyFrames > 0) {
+                    var peak = 0
+                    var sumSq = 0.0
+                    val count = copyFrames * 2
+                    for (f in 0 until count) {
+                        val v = resampled[f].toDouble()
+                        peak = maxOf(peak, abs(v).toInt())
+                        sumSq += v * v
+                    }
+                    if (peak > 0) {
+                        val rms = sqrt(sumSq / count.coerceAtLeast(1))
+                        val peakNorm = if (peak > 400) (ceiling * 0.90) / peak else 1.0
+                        val rmsNorm = if (rms > 250.0) (targetRms / rms) else peakNorm
+                        val gain = minOf(peakNorm, rmsNorm).coerceIn(0.25, 3.2) * voiceGain.toDouble()
+                        val effFadeOut = minOf(fadeOutFrames, copyFrames / 3).coerceAtLeast(1)
+                        for (f in 0 until copyFrames) {
+                            val envIn = (f.toDouble() / fadeInFrames).coerceIn(0.0, 1.0)
+                            val rem = copyFrames - 1 - f
+                            val envOut = if (rem < effFadeOut) {
+                                val n = (rem.toDouble() / effFadeOut).coerceIn(0.0, 1.0)
+                                n * n
+                            } else 1.0
+                            val env = minOf(envIn, envOut)
+                            val l = resampled[f * 2] * gain * env
+                            val r = resampled[f * 2 + 1] * gain * env
+                            if (abs(l) + abs(r) > 140.0) speechMask[cursor + f] = true
+                            voiceTrack[(cursor + f) * 2] = softLimitSample(l, ceiling)
+                            voiceTrack[(cursor + f) * 2 + 1] = softLimitSample(r, ceiling)
+                        }
+                    }
+                }
+            }
+
+            // Track 3: Explicit Foley WAV or Procedural SFX Cue
+            val foleySrc = foleyPcmList.getOrNull(idx) ?: run {
+                val cue = sfxCues.getOrNull(idx) ?: com.sandyos.studio.core.SfxCue.NONE
+                generateProceduralSfxStem(cue, durMs)
+            }
+            if (foleySrc != null && foleySrc.samples.isNotEmpty() && foleyGain > 0.01f) {
+                val resampledFoley = resampleTo48000Stereo(foleySrc)
+                val foleyAvail = (resampledFoley.size / 2).coerceAtLeast(1)
+                val fill = minOf(sceneFrames, totalFrames - cursor)
+                for (f in 0 until fill) {
+                    val sIdx = (f % foleyAvail) * 2
+                    val envIn = (f.toDouble() / fadeInFrames).coerceIn(0.0, 1.0)
+                    val rem = fill - 1 - f
+                    val envOut = (rem.toDouble() / fadeOutFrames).coerceIn(0.0, 1.0)
+                    val env = minOf(envIn, envOut) * foleyGain.toDouble()
+                    foleyTrack[(cursor + f) * 2] = softLimitSample(resampledFoley[sIdx] * env, ceiling)
+                    foleyTrack[(cursor + f) * 2 + 1] = softLimitSample(resampledFoley[sIdx + 1] * env, ceiling)
+                }
+            }
+
+            cursor += sceneFrames
+            if (cursor >= totalFrames) break
+        }
+
+        // Apply Schroeder Reverb exclusively on Track 1 (Dialogue)
+        val processedVoice = if (reverbWet > 0.015f) {
+            applySchroederReverb(voiceTrack, reverbWet)
+        } else {
+            voiceTrack
+        }
+
+        // Mix Track 1 + Auto-ducked Track 2 (BGM) + Track 3 (Foley)
+        val duckFactor = Math.pow(10.0, duckingDb.coerceIn(-14f, -4f).toDouble() / 20.0)
+        val bgmStereo = bgmPcm?.takeIf { it.samples.isNotEmpty() }?.let { resampleTo48000Stereo(it) }
+        val bgmFrames = (bgmStereo?.size ?: 0) / 2
+        val mixedShorts = ShortArray(totalFrames * STANDARD_CHANNELS)
+        var smoothBgmGain = bgmGain.toDouble()
+
+        for (f in 0 until totalFrames) {
+            val targetDuck = if (speechMask[f]) bgmGain.toDouble() * duckFactor else bgmGain.toDouble()
+            smoothBgmGain += (targetDuck - smoothBgmGain) * 0.008
+
+            var l = processedVoice[f * 2].toDouble() + foleyTrack[f * 2].toDouble() * (if (speechMask[f]) 0.65 else 1.0)
+            var r = processedVoice[f * 2 + 1].toDouble() + foleyTrack[f * 2 + 1].toDouble() * (if (speechMask[f]) 0.65 else 1.0)
+            if (bgmStereo != null && bgmFrames > 0 && bgmGain > 0.01f) {
+                val bIdx = (f % bgmFrames) * 2
+                l += bgmStereo[bIdx].toDouble() * smoothBgmGain
+                r += bgmStereo[bIdx + 1].toDouble() * smoothBgmGain
+            }
+            mixedShorts[f * 2] = softLimitSample(l, ceiling)
+            mixedShorts[f * 2 + 1] = softLimitSample(r, ceiling)
+        }
+
+        val finalShorts = if (normalizeLufs) {
+            FoleyAndBgmEngine.normalizeLufsAndTruePeak(
+                interleavedStereo48k = mixedShorts,
+                targetLufs = FoleyAndBgmEngine.TARGET_INTEGRATED_LUFS,
+                maxTruePeakDbtp = FoleyAndBgmEngine.TRUE_PEAK_CEILING_DBTP
+            )
+        } else {
+            mixedShorts
+        }
+
+        val byteOut = ByteArray(finalShorts.size * 2)
+        ByteBuffer.wrap(byteOut).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().put(finalShorts)
+        return byteOut
+    }
 }

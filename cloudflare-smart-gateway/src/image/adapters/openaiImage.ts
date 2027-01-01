@@ -15,6 +15,31 @@ import {
 } from "./adapterTypes.js";
 
 const DEFAULT_OPENAI_BASE = "https://api.openai.com/v1";
+export const OPENAI_DEFAULT_IMAGE_MODEL = "gpt-image-2.6-sunburst";
+export const DEPRECATED_OPENAI_IMAGE_MODELS = new Set([
+  "gpt-image-1",
+  "gpt-image-1.5",
+  "dall-e-2",
+  "dall-e-3"
+]);
+
+export function resolveOpenAiImageModel(
+  env: GatewayEnv,
+  requestedModelId?: string
+): string {
+  const candidate = (
+    env.OPENAI_IMAGE_MODEL_ID?.trim() ||
+    requestedModelId?.trim() ||
+    OPENAI_DEFAULT_IMAGE_MODEL
+  );
+  if (DEPRECATED_OPENAI_IMAGE_MODELS.has(candidate.toLowerCase())) {
+    throw new Error(
+      `Deprecated OpenAI image model "${candidate}" is shut down and blocked. Use "${OPENAI_DEFAULT_IMAGE_MODEL}" or "gpt-image-2.6-flare".`
+    );
+  }
+  if (candidate === "gpt-image-2.6-flare") return "gpt-image-2.6-flare";
+  return candidate;
+}
 
 function resolveSizeString(aspectRatio: string, resolution: string): string {
   const is2k = resolution === "2K" || resolution === "4K" || resolution === "8K";
@@ -41,8 +66,7 @@ export async function generateWithOpenAiGptImage26(
   if (!apiKey) throw new Error("OPENAI_API_KEY not configured on Cloudflare Worker.");
 
   const baseUrl = (env.OPENAI_BASE_URL?.trim() || DEFAULT_OPENAI_BASE).replace(/\/+$/, "");
-  const modelId =
-    params.modelId === "gpt-image-2.6-flare" ? "gpt-image-2.6-flare" : "gpt-image-2.6-sunburst";
+  const modelId = resolveOpenAiImageModel(env, params.modelId);
   const outputFormat = params.outputFormat === "svg" ? "png" : params.outputFormat;
   const allowTransparent = outputFormat === "png" || outputFormat === "webp";
   const background =
@@ -132,8 +156,7 @@ export async function editWithOpenAiGptImage26(
   if (!apiKey) throw new Error("OPENAI_API_KEY not configured on Cloudflare Worker.");
 
   const baseUrl = (env.OPENAI_BASE_URL?.trim() || DEFAULT_OPENAI_BASE).replace(/\/+$/, "");
-  const modelId =
-    params.modelId === "gpt-image-2.6-flare" ? "gpt-image-2.6-flare" : "gpt-image-2.6-sunburst";
+  const modelId = resolveOpenAiImageModel(env, params.modelId);
   const outputFormat = params.outputFormat === "svg" ? "png" : params.outputFormat;
 
   const body: Record<string, unknown> = {

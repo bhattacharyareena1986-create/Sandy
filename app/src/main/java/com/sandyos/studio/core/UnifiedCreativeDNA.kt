@@ -67,11 +67,20 @@ enum class CameraMotion(val wireName: String, val label: String) {
     PAN_RIGHT("pan_right", "Pan Right"),
     ORBIT_SUBTLE("orbit_subtle", "Subtle Orbit"),
     HANDHELD_BREATHE("handheld_breathe", "Handheld Breathe"),
-    STATIC_STILL("static_still", "Static Still");
+    STATIC_STILL("static_still", "Static Still"),
+    TRUCK_LEFT("truck_left", "Truck Left"),
+    TRUCK_RIGHT("truck_right", "Truck Right"),
+    ORBIT_360("orbit_360", "Orbit 360"),
+    DUTCH_TILT("dutch_tilt", "Dutch Tilt"),
+    CRANE_UP("crane_up", "Crane Up"),
+    HANDHELD("handheld", "Handheld Rig");
 
     companion object {
         fun fromWire(wire: String?): CameraMotion =
-            entries.firstOrNull { it.wireName == wire || it.name == wire } ?: DOLLY_IN
+            entries.firstOrNull {
+                it.wireName.equals(wire?.trim(), ignoreCase = true) ||
+                    it.name.equals(wire?.trim(), ignoreCase = true)
+            } ?: DOLLY_IN
     }
 }
 
@@ -95,7 +104,11 @@ enum class CinemaLutPreset(val id: Int, val label: String) {
     TEAL_ORANGE(1, "Teal & Orange"),
     HORROR_NOIR(2, "Horror Noir"),
     ANIME_VIBRANT(3, "Anime Sakuga"),
-    GOLDEN_HOUR(4, "Golden Dusk");
+    GOLDEN_HOUR(4, "Golden Dusk"),
+    NATURAL(5, "Natural"),
+    CYBERPUNK_NEON(6, "Cyberpunk Neon"),
+    NOIR_BW(7, "Noir B&W"),
+    KODAK_2383(8, "Kodak 2383 Film Print");
 
     companion object {
         fun fromId(id: Int): CinemaLutPreset =
@@ -107,6 +120,143 @@ enum class CinemaLutPreset(val id: Int, val label: String) {
             ChronosGenre.CINEMATIC_MOVIE -> TEAL_ORANGE
             ChronosGenre.THREE_D_ANIMATION -> GOLDEN_HOUR
             ChronosGenre.DOCUMENTARY, ChronosGenre.AUTO -> NEUTRAL_FILMIC
+        }
+    }
+}
+
+enum class LottieOverlayChoice(val wireId: String, val label: String) {
+    NONE("none", "None"),
+    LOWER_THIRD("lower_third", "Lower-Third Accent"),
+    CINEMATIC_STING("cinematic_sting", "Cinematic Pulse Sting");
+
+    companion object {
+        fun fromWire(wire: String?): LottieOverlayChoice =
+            entries.firstOrNull { it.wireId.equals(wire?.trim(), ignoreCase = true) || it.name.equals(wire?.trim(), ignoreCase = true) } ?: NONE
+    }
+}
+
+data class SubtitleWatermarkConfig(
+    val enabled: Boolean = true,
+    val fontId: String = "montserrat",
+    val textColorHex: String = "#FFFFFF",
+    val highlightColorHex: String = "#FFD54F",
+    val showBackdropBox: Boolean = true,
+    val verticalPositionFrac: Float = 0.84f,
+    val watermarkText: String = "",
+    val watermarkOpacity: Float = 0.65f,
+    val watermarkCorner: String = "BOTTOM_RIGHT",
+    val showReelsSafeZoneGuide: Boolean = false
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("enabled", enabled)
+        put("fontId", fontId)
+        put("textColorHex", textColorHex)
+        put("highlightColorHex", highlightColorHex)
+        put("showBackdropBox", showBackdropBox)
+        put("verticalPositionFrac", verticalPositionFrac.toDouble())
+        put("watermarkText", watermarkText)
+        put("watermarkOpacity", watermarkOpacity.toDouble())
+        put("watermarkCorner", watermarkCorner)
+        put("showReelsSafeZoneGuide", showReelsSafeZoneGuide)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject?): SubtitleWatermarkConfig {
+            if (obj == null) return SubtitleWatermarkConfig()
+            return SubtitleWatermarkConfig(
+                enabled = obj.optBoolean("enabled", true),
+                fontId = obj.optString("fontId", "montserrat").ifBlank { "montserrat" },
+                textColorHex = obj.optString("textColorHex", "#FFFFFF").ifBlank { "#FFFFFF" },
+                highlightColorHex = obj.optString("highlightColorHex", "#FFD54F").ifBlank { "#FFD54F" },
+                showBackdropBox = obj.optBoolean("showBackdropBox", true),
+                verticalPositionFrac = obj.optDouble("verticalPositionFrac", 0.84).toFloat().coerceIn(0.18f, 0.92f),
+                watermarkText = obj.optString("watermarkText", ""),
+                watermarkOpacity = obj.optDouble("watermarkOpacity", 0.65).toFloat().coerceIn(0f, 1f),
+                watermarkCorner = obj.optString("watermarkCorner", "BOTTOM_RIGHT"),
+                showReelsSafeZoneGuide = obj.optBoolean("showReelsSafeZoneGuide", false)
+            )
+        }
+    }
+}
+
+data class MotionBrushFlow(
+    val enabled: Boolean = false,
+    val centerX: Float = 0.5f,
+    val centerY: Float = 0.5f,
+    val radius: Float = 0.28f,
+    val vectorX: Float = 0.22f,
+    val vectorY: Float = 0.0f,
+    val pinStaticMask: Boolean = false,
+    val strength: Float = 0.55f
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("enabled", enabled)
+        put("centerX", centerX.toDouble())
+        put("centerY", centerY.toDouble())
+        put("radius", radius.toDouble())
+        put("vectorX", vectorX.toDouble())
+        put("vectorY", vectorY.toDouble())
+        put("pinStaticMask", pinStaticMask)
+        put("strength", strength.toDouble())
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject?): MotionBrushFlow {
+            if (obj == null) return MotionBrushFlow()
+            return MotionBrushFlow(
+                enabled = obj.optBoolean("enabled", false),
+                centerX = obj.optDouble("centerX", 0.5).toFloat().coerceIn(0f, 1f),
+                centerY = obj.optDouble("centerY", 0.5).toFloat().coerceIn(0f, 1f),
+                radius = obj.optDouble("radius", 0.28).toFloat().coerceIn(0.05f, 0.9f),
+                vectorX = obj.optDouble("vectorX", 0.22).toFloat().coerceIn(-1f, 1f),
+                vectorY = obj.optDouble("vectorY", 0.0).toFloat().coerceIn(-1f, 1f),
+                pinStaticMask = obj.optBoolean("pinStaticMask", false),
+                strength = obj.optDouble("strength", 0.55).toFloat().coerceIn(0f, 1f)
+            )
+        }
+    }
+}
+
+data class AudioMixSettings(
+    val voiceGain: Float = 1.0f,
+    val bgmGain: Float = 0.42f,
+    val foleyGain: Float = 0.55f,
+    val duckingDb: Float = -8.0f,
+    val pitchFactor: Float = 1.0f,
+    val reverbWet: Float = 0.08f,
+    val normalizeLufs: Boolean = true,
+    val speakerVoiceId: String = "aria",
+    val foleyPrompt: String = "",
+    val bgmPrompt: String = ""
+) {
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("voiceGain", voiceGain.toDouble())
+        put("bgmGain", bgmGain.toDouble())
+        put("foleyGain", foleyGain.toDouble())
+        put("duckingDb", duckingDb.toDouble())
+        put("pitchFactor", pitchFactor.toDouble())
+        put("reverbWet", reverbWet.toDouble())
+        put("normalizeLufs", normalizeLufs)
+        put("speakerVoiceId", speakerVoiceId)
+        put("foleyPrompt", foleyPrompt)
+        put("bgmPrompt", bgmPrompt)
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject?): AudioMixSettings {
+            if (obj == null) return AudioMixSettings()
+            return AudioMixSettings(
+                voiceGain = obj.optDouble("voiceGain", 1.0).toFloat().coerceIn(0f, 2f),
+                bgmGain = obj.optDouble("bgmGain", 0.42).toFloat().coerceIn(0f, 2f),
+                foleyGain = obj.optDouble("foleyGain", 0.55).toFloat().coerceIn(0f, 2f),
+                duckingDb = obj.optDouble("duckingDb", -8.0).toFloat().coerceIn(-14f, -4f),
+                pitchFactor = obj.optDouble("pitchFactor", 1.0).toFloat().coerceIn(0.75f, 1.35f),
+                reverbWet = obj.optDouble("reverbWet", 0.08).toFloat().coerceIn(0f, 0.7f),
+                normalizeLufs = obj.optBoolean("normalizeLufs", true),
+                speakerVoiceId = obj.optString("speakerVoiceId", "aria").ifBlank { "aria" },
+                foleyPrompt = obj.optString("foleyPrompt", ""),
+                bgmPrompt = obj.optString("bgmPrompt", "")
+            )
         }
     }
 }
@@ -155,7 +305,10 @@ data class ChronosVfxConfig(
     val filmGrain: Float = 0.03f,
     val chromaticAberration: Float = 0.0022f,
     val vignette: Float = 0.32f,
-    val burnSubtitles: Boolean = true
+    val burnSubtitles: Boolean = true,
+    val exposure: Float = 0.0f,
+    val contrast: Float = 1.0f,
+    val shakeIntensity: Float = 0.0f
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("lutPresetId", lutPreset.id)
@@ -173,6 +326,9 @@ data class ChronosVfxConfig(
         put("chromaticAberration", chromaticAberration.toDouble())
         put("vignette", vignette.toDouble())
         put("burnSubtitles", burnSubtitles)
+        put("exposure", exposure.toDouble())
+        put("contrast", contrast.toDouble())
+        put("shakeIntensity", shakeIntensity.toDouble())
     }
 
     companion object {
@@ -193,7 +349,10 @@ data class ChronosVfxConfig(
                 filmGrain = obj.optDouble("filmGrain", 0.03).toFloat(),
                 chromaticAberration = obj.optDouble("chromaticAberration", 0.0022).toFloat(),
                 vignette = obj.optDouble("vignette", 0.32).toFloat(),
-                burnSubtitles = obj.optBoolean("burnSubtitles", true)
+                burnSubtitles = obj.optBoolean("burnSubtitles", true),
+                exposure = obj.optDouble("exposure", 0.0).toFloat().coerceIn(-1.5f, 1.5f),
+                contrast = obj.optDouble("contrast", 1.0).toFloat().coerceIn(0.5f, 1.8f),
+                shakeIntensity = obj.optDouble("shakeIntensity", 0.0).toFloat().coerceIn(0f, 1f)
             )
         }
 
@@ -233,7 +392,12 @@ data class SceneSpec(
     val sfxCue: SfxCue = SfxCue.NONE,
     val depthMapUri: String? = null,
     val stillImageUri: String? = null,
-    val importedClipUri: String? = null
+    val importedClipUri: String? = null,
+    val motionBrush: MotionBrushFlow = MotionBrushFlow(),
+    val transitionShader: String = "dissolve",
+    val transitionDurationSec: Float = 0.6f,
+    val speedFactor: Float = 1.0f,
+    val speakerVoiceId: String = "aria"
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("sceneId", sceneId)
@@ -249,6 +413,11 @@ data class SceneSpec(
         put("depthMapUri", depthMapUri)
         put("stillImageUri", stillImageUri)
         put("importedClipUri", importedClipUri)
+        put("motionBrush", motionBrush.toJson())
+        put("transitionShader", transitionShader)
+        put("transitionDurationSec", transitionDurationSec.toDouble())
+        put("speedFactor", speedFactor.toDouble())
+        put("speakerVoiceId", speakerVoiceId)
     }
 
     companion object {
@@ -265,7 +434,12 @@ data class SceneSpec(
             sfxCue = SfxCue.fromWire(obj.optString("sfxCue")),
             depthMapUri = obj.optString("depthMapUri").takeIf { it.isNotBlank() && it != "null" },
             stillImageUri = obj.optString("stillImageUri").takeIf { it.isNotBlank() && it != "null" },
-            importedClipUri = obj.optString("importedClipUri").takeIf { it.isNotBlank() && it != "null" }
+            importedClipUri = obj.optString("importedClipUri").takeIf { it.isNotBlank() && it != "null" },
+            motionBrush = MotionBrushFlow.fromJson(obj.optJSONObject("motionBrush")),
+            transitionShader = obj.optString("transitionShader", "dissolve").ifBlank { "dissolve" },
+            transitionDurationSec = obj.optDouble("transitionDurationSec", 0.6).toFloat().coerceIn(0.2f, 1.5f),
+            speedFactor = obj.optDouble("speedFactor", 1.0).toFloat().coerceIn(0.25f, 4.0f),
+            speakerVoiceId = obj.optString("speakerVoiceId", "aria").ifBlank { "aria" }
         )
     }
 }
@@ -279,7 +453,13 @@ data class ProjectDNA(
     val characterSheets: List<CharacterDNA> = emptyList(),
     val vfxConfig: ChronosVfxConfig = ChronosVfxConfig(),
     val renderMode: RenderMode = RenderMode.HYBRID_NEURAL_25D,
-    val scenes: List<SceneSpec> = emptyList()
+    val scenes: List<SceneSpec> = emptyList(),
+    val audioMix: AudioMixSettings = AudioMixSettings(),
+    val subtitleConfig: SubtitleWatermarkConfig = SubtitleWatermarkConfig(),
+    val lottieOverlay: LottieOverlayChoice = LottieOverlayChoice.NONE,
+    val exportFps: Int = 30,
+    val hdrExport: Boolean = false,
+    val targetBitrateBps: Int = 4_500_000
 ) {
     fun toJsonString(): String = toJson().toString()
 
@@ -293,6 +473,12 @@ data class ProjectDNA(
         put("vfxConfig", vfxConfig.toJson())
         put("characterSheets", JSONArray().apply { characterSheets.forEach { put(it.toJson()) } })
         put("scenes", JSONArray().apply { scenes.forEach { put(it.toJson()) } })
+        put("audioMix", audioMix.toJson())
+        put("subtitleConfig", subtitleConfig.toJson())
+        put("lottieOverlay", lottieOverlay.wireId)
+        put("exportFps", exportFps)
+        put("hdrExport", hdrExport)
+        put("targetBitrateBps", targetBitrateBps)
     }
 
     companion object {
@@ -320,7 +506,13 @@ data class ProjectDNA(
                 characterSheets = chars,
                 vfxConfig = ChronosVfxConfig.fromJson(obj.optJSONObject("vfxConfig")),
                 renderMode = RenderMode.fromWire(obj.optString("renderMode")),
-                scenes = sceneList
+                scenes = sceneList,
+                audioMix = AudioMixSettings.fromJson(obj.optJSONObject("audioMix")),
+                subtitleConfig = SubtitleWatermarkConfig.fromJson(obj.optJSONObject("subtitleConfig")),
+                lottieOverlay = LottieOverlayChoice.fromWire(obj.optString("lottieOverlay")),
+                exportFps = obj.optInt("exportFps", 30).coerceIn(24, 60),
+                hdrExport = obj.optBoolean("hdrExport", false),
+                targetBitrateBps = obj.optInt("targetBitrateBps", 4_500_000).coerceIn(1_200_000, 12_000_000)
             )
         }
     }

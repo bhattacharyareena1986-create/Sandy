@@ -1,0 +1,97 @@
+appId: com.sandyos.supermixed.app
+name: 04 — Master Recorded End-to-End Journey
+tags:
+  - recorded
+  - full
+---
+- startRecording: "qa-journey-recording"
+
+- launchApp:
+    appId: com.sandyos.supermixed.app
+    clearState: false
+    stopApp: true
+    permissions:
+      all: allow
+
+- waitForAnimationToEnd:
+    timeout: 2500
+- tapOn:
+    id: "startup_splash_skip_button"
+    optional: true
+
+- extendedWaitUntil:
+    visible:
+      id: "playground_greeting"
+    timeout: 20000
+- assertNotVisible:
+    id: "crash_recovery_banner"
+- takeScreenshot: "10_recorded_home"
+
+# Journey Leg 1: Image Studio
+- tapOn:
+    id: "studio_hamburger_button"
+- extendedWaitUntil:
+    visible:
+      id: "nav_tab_image_studio"
+    timeout: 6000
+- tapOn:
+    id: "nav_tab_image_studio"
+- extendedWaitUntil:
+    visible:
+      id: "image_studio_screen"
+    timeout: 12000
+- assertNotVisible:
+    id: "image_error_banner"
+
+# Journey Leg 2: Video Studio
+- tapOn:
+    id: "studio_hamburger_button"
+- extendedWaitUntil:
+    visible:
+      id: "nav_tab_video_studio"
+    timeout: 6000
+- tapOn:
+    id: "nav_tab_video_studio"
+- extendedWaitUntil:
+    visible:
+      id: "video_studio_screen"
+    timeout: 12000
+- assertNotVisible:
+    id: "carbon_error_banner"
+
+# Journey Leg 3: Settings & Back
+- tapOn:
+    id: "studio_settings_button"
+- extendedWaitUntil:
+    visible:
+      id: "settings_list"
+    timeout: 8000
+- scrollUntilVisible:
+    element:
+      id: "gateway_activation_banner"
+    direction: DOWN
+    timeout: 8000
+- tapOn:
+    id: "settings_back_button"
+- extendedWaitUntil:
+    visible:
+      id: "studio_hamburger_button"
+    timeout: 6000
+
+# Journey Leg 4: Background -> Foreground Lifecycle Resume Check
+- pressKey: Home
+- waitForAnimationToEnd:
+    timeout: 2000
+- launchApp:
+    appId: com.sandyos.supermixed.app
+    clearState: false
+    stopApp: false
+- extendedWaitUntil:
+    visible:
+      id: "studio_hamburger_button"
+    timeout: 15000
+- assertNotVisible:
+    id: "crash_recovery_banner"
+- takeScreenshot: "11_recorded_resume_stability"
+
+- stopRecording

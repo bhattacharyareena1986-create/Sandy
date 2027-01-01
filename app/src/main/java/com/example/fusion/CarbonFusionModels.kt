@@ -480,7 +480,9 @@ data class OmniRouteDecision(
     val confidence: Double,
     val reason: String,
     val handoffPlanSummary: String,
-    val isRemoteWorkerClassification: Boolean
+    val isRemoteWorkerClassification: Boolean,
+    val readinessState: CarbonReadinessState = CarbonReadinessState.FREE_ZERO_COST_ACTIVE,
+    val fallbackChain: List<String> = emptyList()
 ) {
     companion object {
         fun fromJson(obj: JSONObject): OmniRouteDecision {
@@ -496,7 +498,280 @@ data class OmniRouteDecision(
                 confidence = obj.optDouble("confidence", 0.78),
                 reason = obj.optString("reason").ifBlank { obj.optString("rationale") },
                 handoffPlanSummary = obj.optString("handoff_plan_summary").ifBlank { summaryFallback },
-                isRemoteWorkerClassification = true
+                isRemoteWorkerClassification = true,
+                readinessState = CarbonReadinessState.fromWire(obj.optString("readiness_state")),
+                fallbackChain = obj.optJSONArray("fallback_chain").toFusionStringList()
+            )
+        }
+    }
+}
+
+enum class CarbonReadinessState(val wireName: String, val badgeLabel: String) {
+    FREE_ZERO_COST_ACTIVE("FREE_ZERO_COST_ACTIVE", "Free $0.00 Active"),
+    CONFIGURED_LIVE("CONFIGURED_LIVE", "Configured Live"),
+    BYOK_REQUIRES_KEY("BYOK_REQUIRES_KEY", "BYOK Key Required"),
+    QUOTA_EXHAUSTED("QUOTA_EXHAUSTED", "Quota Hit (Cooling Down)");
+
+    companion object {
+        fun fromWire(raw: String?): CarbonReadinessState {
+            val clean = raw?.trim()?.uppercase().orEmpty()
+            return entries.firstOrNull { it.wireName == clean } ?: FREE_ZERO_COST_ACTIVE
+        }
+    }
+}
+
+data class FallbackHopEntry(
+    val modelId: String,
+    val provider: String,
+    val reason: String,
+    val statusCode: Int? = null
+) {
+    companion object {
+        fun fromJson(obj: JSONObject): FallbackHopEntry = FallbackHopEntry(
+            modelId = obj.optString("model_id"),
+            provider = obj.optString("provider"),
+            reason = obj.optString("reason"),
+            statusCode = if (obj.has("status_code") && !obj.isNull("status_code")) obj.optInt("status_code") else null
+        )
+    }
+}
+
+data class ExecutionTraceSummary(
+    val requestedSlot: String,
+    val winningModel: String,
+    val tierUsed: String,
+    val parallelCandidatesEvaluated: Int,
+    val fallbackHops: List<FallbackHopEntry> = emptyList(),
+    val latencyMs: Long = 0L,
+    val qaScore: Int? = null,
+    val estimatedCostUsd: Double = 0.0
+) {
+    companion object {
+        fun fromJson(obj: JSONObject): ExecutionTraceSummary {
+            val hopsArr = obj.optJSONArray("fallbackHops") ?: obj.optJSONArray("fallback_hops") ?: JSONArray()
+            val hops = buildList {
+                for (i in 0 until hopsArr.length()) {
+                    hopsArr.optJSONObject(i)?.let { add(FallbackHopEntry.fromJson(it)) }
+                }
+            }
+            return ExecutionTraceSummary(
+                requestedSlot = obj.optString("requestedSlot").ifBlank { obj.optString("requested_slot") },
+                winningModel = obj.optString("winningModel").ifBlank { obj.optString("winning_model") },
+                tierUsed = obj.optString("tierUsed").ifBlank { obj.optString("tier_used", "TIER_4_FREE_FLOOR") },
+                parallelCandidatesEvaluated = obj.optInt("parallelCandidatesEvaluated", 1),
+                fallbackHops = hops,
+                latencyMs = obj.optLong("latencyMs", obj.optLong("latency_ms", 0L)),
+                qaScore = if (obj.has("qaScore") && !obj.isNull("qaScore")) obj.optInt("qaScore") else null,
+                estimatedCostUsd = obj.optDouble("estimatedCostUsd", obj.optDouble("estimated_cost_usd", 0.0))
+            )
+        }
+    }
+}
+
+data class UnifiedDropdownSlot(
+    val slotNumber: Int,
+    val slotId: String,
+    val provider: String,
+    val modelId: String,
+    val displayName: String,
+    val subtitle: String,
+    val modality: String,
+    val tier: String,
+    val costTier: String,
+    val capabilityScore: Int,
+    val readinessState: CarbonReadinessState,
+    val isFree: Boolean,
+    val authEnvKey: String? = null
+) {
+    val isExecutable: Boolean
+        get() = readinessState == CarbonReadinessState.FREE_ZERO_COST_ACTIVE ||
+            readinessState == CarbonReadinessState.CONFIGURED_LIVE
+
+    companion object {
+        fun fromJson(obj: JSONObject): UnifiedDropdownSlot = UnifiedDropdownSlot(
+            slotNumber = obj.optInt("slot_number", 0),
+            slotId = obj.optString("slot_id"),
+            provider = obj.optString("provider"),
+            modelId = obj.optString("model_id"),
+            displayName = obj.optString("display_name"),
+            subtitle = obj.optString("subtitle"),
+            modality = obj.optString("modality"),
+            tier = obj.optString("tier", "TIER_4_FREE_FLOOR"),
+            costTier = obj.optString("cost_tier", "FREE_ZERO_COST"),
+            capabilityScore = obj.optInt("capability_score", 70),
+            readinessState = CarbonReadinessState.fromWire(obj.optString("readiness_state")),
+            isFree = obj.optBoolean("is_free", false),
+            authEnvKey = obj.optString("auth_env_key").takeIf { it.isNotBlank() }
+        )
+    }
+}
+
+data class UnifiedStudioDropdown(
+    val modality: String,
+    val supermix: UnifiedDropdownSlot,
+    val top5LiveModels: List<UnifiedDropdownSlot>,
+    val lockedProModels: List<UnifiedDropdownSlot>
+) {
+    val activeSixSlots: List<UnifiedDropdownSlot>
+        get() = listOf(supermix) + top5LiveModels
+            .filter { it.isExecutable && it.modality.equals(modality, ignoreCase = true) }
+            .take(5)
+
+    companion object {
+        fun fromJson(obj: JSONObject): UnifiedStudioDropdown? {
+            val supermixObj = obj.optJSONObject("supermix") ?: return null
+            val topArr = obj.optJSONArray("top5_live_models") ?: JSONArray()
+            val lockedArr = obj.optJSONArray("locked_pro_models") ?: JSONArray()
+            val mod = obj.optString("modality", "image")
+            val top5 = buildList {
+                for (i in 0 until topArr.length()) {
+                    topArr.optJSONObject(i)?.let {
+                        val slot = UnifiedDropdownSlot.fromJson(it)
+                        if (slot.isExecutable && slot.modality.equals(mod, ignoreCase = true)) add(slot)
+                    }
+                }
+            }.take(5)
+            val locked = buildList {
+                for (i in 0 until lockedArr.length()) {
+                    lockedArr.optJSONObject(i)?.let { add(UnifiedDropdownSlot.fromJson(it)) }
+                }
+            }
+            return UnifiedStudioDropdown(
+                modality = mod,
+                supermix = UnifiedDropdownSlot.fromJson(supermixObj),
+                top5LiveModels = top5,
+                lockedProModels = locked
+            )
+        }
+
+        fun defaultImageFreeDropdown(): UnifiedStudioDropdown = UnifiedStudioDropdown(
+            modality = "image",
+            supermix = UnifiedDropdownSlot(
+                slotNumber = 1,
+                slotId = "lumina_supermix",
+                provider = "lumina_supermix",
+                modelId = "lumina-apex-x-supermix",
+                displayName = "LUMINA APEX-X SuperMix (All-In-One)",
+                subtitle = "Best-First Router + Parallel Racing + Vision QA + Auto Quota Waterfall",
+                modality = "image",
+                tier = "SUPERMIX_FLAGSHIP",
+                costTier = "FREE_ZERO_COST",
+                capabilityScore = 100,
+                readinessState = CarbonReadinessState.FREE_ZERO_COST_ACTIVE,
+                isFree = true
+            ),
+            top5LiveModels = listOf(
+                UnifiedDropdownSlot(2, "cf_flux2_klein_9b", "cloudflare_flux", "@cf/black-forest-labs/flux-2-klein-9b", "FLUX.2 Klein 9B (Free $0.00)", "Deep reasoning & crisp multi-ref composition", "image", "TIER_4_FREE_FLOOR", "FREE_ZERO_COST", 76, CarbonReadinessState.FREE_ZERO_COST_ACTIVE, true, "env.AI (Built-in Binding)"),
+                UnifiedDropdownSlot(3, "cf_flux2_dev", "cloudflare_flux", "@cf/black-forest-labs/flux-2-dev", "FLUX.2 Dev (Free $0.00)", "High-detail photorealism via Workers AI", "image", "TIER_4_FREE_FLOOR", "FREE_ZERO_COST", 75, CarbonReadinessState.FREE_ZERO_COST_ACTIVE, true, "env.AI (Built-in Binding)"),
+                UnifiedDropdownSlot(4, "cf_lucid_origin", "cloudflare_flux", "@cf/leonardo/lucid-origin", "Leonardo Lucid Origin (Free $0.00)", "Posters, anime, illustration & crisp typography", "image", "TIER_4_FREE_FLOOR", "FREE_ZERO_COST", 74, CarbonReadinessState.FREE_ZERO_COST_ACTIVE, true, "env.AI (Built-in Binding)"),
+                UnifiedDropdownSlot(5, "cf_flux2_klein", "cloudflare_flux", "@cf/black-forest-labs/flux-2-klein-4b", "FLUX.2 Klein 4B (Free $0.00)", "Balanced fast multi-reference image synthesis", "image", "TIER_4_FREE_FLOOR", "FREE_ZERO_COST", 73, CarbonReadinessState.FREE_ZERO_COST_ACTIVE, true, "env.AI (Built-in Binding)"),
+                UnifiedDropdownSlot(6, "cf_flux_schnell", "cloudflare_flux", "@cf/black-forest-labs/flux-1-schnell", "FLUX 1 Schnell (Free $0.00)", "Ultra-fast guaranteed draft engine", "image", "TIER_4_FREE_FLOOR", "FREE_ZERO_COST", 71, CarbonReadinessState.FREE_ZERO_COST_ACTIVE, true, "env.AI (Built-in Binding)")
+            ),
+            lockedProModels = listOf(
+                UnifiedDropdownSlot(0, "gpt_image_2_6", "openai_gpt_image", "gpt-image-2.6-sunburst", "GPT Image 2.6 Sunburst", "Native RGBA, editing & crisp typography", "image", "TIER_1_FRONTIER", "PREMIUM", 98, CarbonReadinessState.BYOK_REQUIRES_KEY, false, "OPENAI_API_KEY"),
+                UnifiedDropdownSlot(0, "flux_3_1", "flux_bfl", "flux-3.1-pro", "BFL FLUX 3.1 Pro", "Editorial photorealism & raw lighting", "image", "TIER_1_FRONTIER", "PREMIUM", 95, CarbonReadinessState.BYOK_REQUIRES_KEY, false, "BFL_API_KEY"),
+                UnifiedDropdownSlot(0, "nano_banana_3", "nano_banana_3", "gemini-image-preview", "Nano Banana 3 (Gemini)", "Search-grounded 4K/8K & layered SVG", "image", "TIER_1_FRONTIER", "PREMIUM", 93, CarbonReadinessState.BYOK_REQUIRES_KEY, false, "GEMINI_NANO_BANANA_KEY"),
+                UnifiedDropdownSlot(0, "ideogram_4_6", "ideogram_4_6", "ideogram-4.6", "Ideogram 4.6", "Precision poster & brand typography", "image", "TIER_2_SPECIALIST", "STANDARD", 90, CarbonReadinessState.BYOK_REQUIRES_KEY, false, "IDEOGRAM_API_KEY")
+            )
+        )
+
+        fun defaultVideoFreeDropdown(): UnifiedStudioDropdown = UnifiedStudioDropdown(
+            modality = "video",
+            supermix = UnifiedDropdownSlot(
+                slotNumber = 1,
+                slotId = "chronos_supermix",
+                provider = "chronos_supermix",
+                modelId = "chronos-apex-v-supermix",
+                displayName = "CHRONOS APEX-V SuperMix (All-In-One)",
+                subtitle = "Dual-Director + Best-First Waterfall + Media3 GLSL + TTS + QA Auditor",
+                modality = "video",
+                tier = "SUPERMIX_FLAGSHIP",
+                costTier = "FREE_ZERO_COST",
+                capabilityScore = 100,
+                readinessState = CarbonReadinessState.FREE_ZERO_COST_ACTIVE,
+                isFree = true
+            ),
+            top5LiveModels = listOf(
+                UnifiedDropdownSlot(2, "chronos_cinema_1080p", "android_media3_local", "chronos-hybrid-cinema-1080p", "CHRONOS Cinema 1080p GLSL (Free $0.00)", "On-device Media3 + GLSL shaders + AI keyframes + TTS", "video", "TIER_4_FREE_FLOOR", "FREE_ZERO_COST", 76, CarbonReadinessState.FREE_ZERO_COST_ACTIVE, true, "On-Device (No Key Needed)"),
+                UnifiedDropdownSlot(3, "chronos_anime_motion", "android_media3_local", "chronos-hybrid-anime-motion", "CHRONOS Anime Keyframe Motion (Free $0.00)", "Stylized parallax motion, LUTs & kinetic captions", "video", "TIER_4_FREE_FLOOR", "FREE_ZERO_COST", 74, CarbonReadinessState.FREE_ZERO_COST_ACTIVE, true, "On-Device (No Key Needed)"),
+                UnifiedDropdownSlot(4, "chronos_reel_9_16", "android_media3_local", "chronos-hybrid-fast-reel-9-16", "CHRONOS Fast Reel 9:16 (Free $0.00)", "Vertical Shorts/Reels with karaoke captions", "video", "TIER_4_FREE_FLOOR", "FREE_ZERO_COST", 72, CarbonReadinessState.FREE_ZERO_COST_ACTIVE, true, "On-Device (No Key Needed)"),
+                UnifiedDropdownSlot(5, "chronos_storyboard_doc", "android_media3_local", "chronos-hybrid-storyboard-narrator", "CHRONOS Narrated Documentary (Free $0.00)", "Chaptered multi-scene voiceover & crossfades", "video", "TIER_4_FREE_FLOOR", "FREE_ZERO_COST", 70, CarbonReadinessState.FREE_ZERO_COST_ACTIVE, true, "On-Device (No Key Needed)"),
+                UnifiedDropdownSlot(6, "chronos_music_beat_sync", "android_media3_local", "chronos-hybrid-beat-sync", "CHRONOS Beat-Sync Montage (Free $0.00)", "Dynamic whip-pan transitions & audio ducking", "video", "TIER_4_FREE_FLOOR", "FREE_ZERO_COST", 68, CarbonReadinessState.FREE_ZERO_COST_ACTIVE, true, "On-Device (No Key Needed)")
+            ),
+            lockedProModels = listOf(
+                UnifiedDropdownSlot(0, "veo", "veo", "veo-3.1-generate-preview", "Google Veo 3.1", "Cinema 4K + native audio (veo-2.0 fallback)", "video", "TIER_1_FRONTIER", "PREMIUM", 99, CarbonReadinessState.BYOK_REQUIRES_KEY, false, "GEMINI_VEO_API_KEY"),
+                UnifiedDropdownSlot(0, "runway", "runway", "gen4.5", "Runway Gen-4.5", "High-motion T2V/I2V studio flagship", "video", "TIER_1_FRONTIER", "PREMIUM", 96, CarbonReadinessState.BYOK_REQUIRES_KEY, false, "RUNWAY_API_KEY"),
+                UnifiedDropdownSlot(0, "seedance", "seedance", "seedance-2.5-pro", "ByteDance Seedance 2.6 / 2.5", "Multi-shot cinema & native audio up to 30s", "video", "TIER_1_FRONTIER", "PREMIUM", 94, CarbonReadinessState.BYOK_REQUIRES_KEY, false, "SEEDANCE_API_KEY"),
+                UnifiedDropdownSlot(0, "sora", "sora", "sora-2", "OpenAI Sora 2", "Synced audio & first/last frame cinema", "video", "TIER_2_SPECIALIST", "PREMIUM", 91, CarbonReadinessState.BYOK_REQUIRES_KEY, false, "OPENAI_API_KEY")
+            )
+        )
+    }
+}
+
+data class CapabilityRegistryEntry(
+    val id: String,
+    val provider: String,
+    val displayName: String,
+    val modality: String,
+    val capabilities: List<String>,
+    val supportedAspectRatios: List<String>,
+    val maxDurationSec: Int?,
+    val costTier: String,
+    val authEnvKey: String,
+    val deprecationStatus: String,
+    val readinessState: CarbonReadinessState,
+    val notes: String
+) {
+    companion object {
+        fun fromJson(obj: JSONObject): CapabilityRegistryEntry = CapabilityRegistryEntry(
+            id = obj.optString("id"),
+            provider = obj.optString("provider"),
+            displayName = obj.optString("display_name"),
+            modality = obj.optString("modality"),
+            capabilities = obj.optJSONArray("capabilities").toFusionStringList(),
+            supportedAspectRatios = obj.optJSONArray("supported_aspect_ratios").toFusionStringList(),
+            maxDurationSec = if (obj.has("max_duration_sec") && !obj.isNull("max_duration_sec")) obj.optInt("max_duration_sec") else null,
+            costTier = obj.optString("cost_tier", "FREE_ZERO_COST"),
+            authEnvKey = obj.optString("auth_env_key"),
+            deprecationStatus = obj.optString("deprecation_status", "ACTIVE"),
+            readinessState = CarbonReadinessState.fromWire(obj.optString("readiness_state")),
+            notes = obj.optString("notes")
+        )
+    }
+}
+
+data class CapabilityRegistrySnapshot(
+    val engine: String,
+    val orchestrationTruth: String,
+    val totalModels: Int,
+    val freeZeroCostActive: Int,
+    val configuredLive: Int,
+    val byokRequiresKey: Int,
+    val quotaExhausted: Int = 0,
+    val models: List<CapabilityRegistryEntry>,
+    val imageDropdown: UnifiedStudioDropdown? = null,
+    val videoDropdown: UnifiedStudioDropdown? = null
+) {
+    companion object {
+        fun fromJson(obj: JSONObject): CapabilityRegistrySnapshot {
+            val summary = obj.optJSONObject("summary") ?: JSONObject()
+            val arr = obj.optJSONArray("models") ?: JSONArray()
+            val list = buildList {
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.let { add(CapabilityRegistryEntry.fromJson(it)) }
+                }
+            }
+            return CapabilityRegistrySnapshot(
+                engine = obj.optString("engine", "CARBON_FUSION_AI_4_LAYER_ORCHESTRATOR"),
+                orchestrationTruth = obj.optString("orchestration_truth"),
+                totalModels = summary.optInt("total_models", list.size),
+                freeZeroCostActive = summary.optInt("free_zero_cost_active", 0),
+                configuredLive = summary.optInt("configured_live", 0),
+                byokRequiresKey = summary.optInt("byok_requires_key", 0),
+                quotaExhausted = summary.optInt("quota_exhausted", 0),
+                models = list,
+                imageDropdown = obj.optJSONObject("image_dropdown")?.let { UnifiedStudioDropdown.fromJson(it) },
+                videoDropdown = obj.optJSONObject("video_dropdown")?.let { UnifiedStudioDropdown.fromJson(it) }
             )
         }
     }

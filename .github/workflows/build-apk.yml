@@ -4,6 +4,10 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+      - '.gitignore'
   workflow_dispatch:
     inputs:
       upload_actions_artifact:
@@ -13,18 +17,67 @@ on:
         type: boolean
 
 permissions:
-  contents: write
-  actions: write
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
+  cloudflare-gateway-verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+        working-directory: cloudflare-smart-gateway
+    steps:
+      - name: Checkout repository
+        timeout-minutes: 5
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Node.js 22
+        timeout-minutes: 5
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: cloudflare-smart-gateway/package-lock.json
+
+      - name: Install dependencies, typecheck, test, and dry-run deploy
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund
+          npm run typecheck
+          npm test
+          npm run deploy:dry-run
+
   build-and-release:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: write
+    defaults:
+      run:
+        shell: bash
 
     steps:
       - name: Checkout repository
+        timeout-minutes: 5
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+          persist-credentials: false
 
       - name: Set up Temurin Java 17
+        timeout-minutes: 5
         uses: actions/setup-java@v6
         with:
           distribution: 'temurin'
@@ -45,11 +98,27 @@ jobs:
             exit 1
           fi
 
+      - name: Verify Gradle wrapper configuration
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          WRAPPER_PROPS="gradle/wrapper/gradle-wrapper.properties"
+          if [ ! -f "$WRAPPER_PROPS" ]; then
+            echo "::error::Missing $WRAPPER_PROPS"
+            exit 1
+          fi
+          cat "$WRAPPER_PROPS"
+          if ! grep -q "gradle-9.3.1-bin.zip" "$WRAPPER_PROPS"; then
+            echo "::warning::gradle-wrapper.properties does not reference gradle-9.3.1-bin.zip; verify alignment with setup-gradle."
+          fi
+
       - name: Set up Gradle 9.3.1
+        timeout-minutes: 5
         uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: '9.3.1'
-          cache-disabled: true
+          cache-disabled: false
+          cache-cleanup: 'on-success'
           add-job-summary: 'never'
 
       - name: Restore or generate debug keystore
@@ -215,6 +284,7 @@ jobs:
           fi
 
       - name: Run Sandy OS Forensic Guard
+        timeout-minutes: 5
         env:
           MISSING_GS: ${{ steps.google-services.outputs.missing_google_services }}
         run: |
@@ -226,9 +296,36 @@ jobs:
           fi
 
       - name: Build debug APK
+        timeout-minutes: 20
+        env:
+          GRADLE_OPTS: "-Dorg.gradle.internal.http.connectionTimeout=60000 -Dorg.gradle.internal.http.socketTimeout=120000 -Dorg.gradle.internal.repository.max.retries=5 -Dorg.gradle.internal.repository.initial.backoff=500"
         run: |
           set -euo pipefail
-          gradle :app:assembleDebug --stacktrace --no-daemon
+          echo "Runner disk and memory before Gradle build:"
+          df -h / || true
+          free -h || true
+          if [ -f "./gradlew" ]; then
+            chmod +x ./gradlew
+            GRADLE_CMD="./gradlew"
+          else
+            echo "::warning::./gradlew not found; falling back to preinstalled gradle."
+            GRADLE_CMD="gradle"
+          fi
+          MAX_ATTEMPTS=2
+          ATTEMPT=1
+          while true; do
+            echo "Running ${GRADLE_CMD} :app:testDebugUnitTest :app:assembleDebug (attempt ${ATTEMPT}/${MAX_ATTEMPTS})..."
+            if "$GRADLE_CMD" :app:testDebugUnitTest :app:assembleDebug --stacktrace --no-daemon; then
+              break
+            fi
+            if [ "$ATTEMPT" -ge "$MAX_ATTEMPTS" ]; then
+              echo "::error::${GRADLE_CMD} :app:testDebugUnitTest :app:assembleDebug failed after ${MAX_ATTEMPTS} attempts."
+              exit 1
+            fi
+            echo "::warning::Gradle build attempt ${ATTEMPT} failed; retrying in 15s (transient network/download safeguard)..."
+            sleep 15
+            ATTEMPT=$((ATTEMPT + 1))
+          done
 
       - name: Verify APK
         run: |
@@ -248,9 +345,12 @@ jobs:
 
       - name: Prepare APK release asset
         id: prepare-asset
+        timeout-minutes: 3
         run: |
           set -euo pipefail
-          RUN_DIR=$(mktemp -d)
+          RUN_DIR="${RUNNER_TEMP:-/tmp}/sandy-release-asset"
+          rm -rf "$RUN_DIR"
+          mkdir -p "$RUN_DIR"
           ASSET_PATH="$RUN_DIR/app-debug.apk"
           cp app/build/outputs/apk/debug/app-debug.apk "$ASSET_PATH"
           if [ ! -f "$ASSET_PATH" ] || [ ! -s "$ASSET_PATH" ]; then
@@ -268,6 +368,7 @@ jobs:
 
       - name: Publish APK to GitHub Releases
         id: publish-release
+        timeout-minutes: 5
         continue-on-error: false
         env:
           GH_TOKEN: ${{ github.token }}
@@ -284,13 +385,7 @@ jobs:
           fi
           TAG_NAME="debug-apk-build-${{ github.run_number }}-${{ github.run_attempt }}"
           RELEASE_TITLE="Debug APK Build #${{ github.run_number }}"
-
-          echo "Creating GitHub Release $TAG_NAME..."
-          gh release create "$TAG_NAME" \
-            --title "$RELEASE_TITLE" \
-            --target "${{ github.sha }}" \
-            --latest \
-            --notes "Automatically generated debug APK built by GitHub Actions.
+          RELEASE_NOTES="Automatically generated debug APK built by GitHub Actions.
 
           - Run Number: ${{ github.run_number }}
           - Run Attempt: ${{ github.run_attempt }}
@@ -298,10 +393,40 @@ jobs:
           - Purpose: Testing / Non-production
           - Signing Source: $KEYSTORE_SOURCE
           - APK Size: $APK_SIZE_HUMAN
-          - APK SHA-256: \`$APK_SHA256\`" \
-            "$ASSET_PATH#app-debug.apk"
+          - APK SHA-256: \`$APK_SHA256\`"
+
+          MAX_ATTEMPTS=3
+          ATTEMPT=1
+          while true; do
+            if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+              echo "Release $TAG_NAME already exists — uploading asset idempotently (--clobber) (attempt ${ATTEMPT}/${MAX_ATTEMPTS})..."
+              if gh release upload "$TAG_NAME" "$ASSET_PATH#app-debug.apk" --clobber \
+                && gh release edit "$TAG_NAME" --title "$RELEASE_TITLE" --latest --notes "$RELEASE_NOTES"; then
+                break
+              fi
+            else
+              echo "Creating GitHub Release $TAG_NAME (attempt ${ATTEMPT}/${MAX_ATTEMPTS})..."
+              if gh release create "$TAG_NAME" \
+                --title "$RELEASE_TITLE" \
+                --target "${{ github.sha }}" \
+                --latest \
+                --notes "$RELEASE_NOTES" \
+                "$ASSET_PATH#app-debug.apk"; then
+                break
+              fi
+            fi
+            if [ "$ATTEMPT" -ge "$MAX_ATTEMPTS" ]; then
+              echo "::error::Failed to publish GitHub Release $TAG_NAME after ${MAX_ATTEMPTS} attempts."
+              exit 1
+            fi
+            SLEEP_SEC=$((ATTEMPT * 5))
+            echo "::warning::Release publish attempt ${ATTEMPT} failed; retrying in ${SLEEP_SEC}s..."
+            sleep "$SLEEP_SEC"
+            ATTEMPT=$((ATTEMPT + 1))
+          done
 
       - name: Prune previous app-debug artifacts (best-effort)
+        timeout-minutes: 3
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.upload_actions_artifact }}
         continue-on-error: true
         env:
@@ -322,6 +447,7 @@ jobs:
           done <<< "$OLD_IDS"
 
       - name: Upload debug APK artifact (opt-in)
+        timeout-minutes: 5
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.upload_actions_artifact }}
         continue-on-error: true
         uses: actions/upload-artifact@v7
@@ -333,6 +459,7 @@ jobs:
           if-no-files-found: warn
 
       - name: Report APK download result
+        timeout-minutes: 3
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
@@ -440,3 +567,53 @@ jobs:
           print(f"APK SHA-256: {apk_sha256}")
           print("Summary Markdown GFM hyperlink self-check: PASS")
           PY
+
+      - name: Write cancellation or failure diagnostic summary
+        if: ${{ cancelled() || failure() }}
+        timeout-minutes: 2
+        env:
+          JOB_STATUS: ${{ job.status }}
+          RUN_NUMBER: ${{ github.run_number }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          REF_NAME: ${{ github.ref }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          {
+            echo "## ⚠️ Sandy OS Build Did Not Complete (\`${JOB_STATUS}\`)"
+            echo ""
+            echo "| Field | Value |"
+            echo "| :--- | :--- |"
+            echo "| **Run** | \`#${RUN_NUMBER}\` (attempt \`${RUN_ATTEMPT}\`) |"
+            echo "| **Ref / SHA** | \`${REF_NAME}\` (\`${COMMIT_SHA:0:7}\`) |"
+            echo "| **Job Status** | \`${JOB_STATUS}\` |"
+            echo ""
+            if [ "${JOB_STATUS}" = "cancelled" ]; then
+              echo "- **Cause:** Cancelled manually or superseded by a newer commit on the same branch (\`concurrency.cancel-in-progress: true\`)."
+              echo "- **Recovery:** Use the latest active run on \`${REF_NAME}\`, or trigger **Run workflow** manually."
+            else
+              echo "- **Cause:** A workflow step failed or hit its timeout guard."
+              echo "- **Recovery:** Open the first red step above, fix the root cause (or re-run if it was a transient network stall)."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Cleanup temporary assets and decoded secrets
+        if: always()
+        timeout-minutes: 2
+        env:
+          KEYSTORE_SOURCE: ${{ steps.keystore.outputs.keystore_source }}
+          FIREBASE_STATUS: ${{ steps.google-services.outputs.firebase_status }}
+        run: |
+          set -euo pipefail
+          rm -rf "${RUNNER_TEMP:-/tmp}/sandy-release-asset"
+          case "${KEYSTORE_SOURCE:-}" in
+            "fixed DEBUG_KEYSTORE_BASE64 keystore"|"temporary debug keystore")
+              rm -f ./debug.keystore
+              ;;
+          esac
+          case "${FIREBASE_STATUS:-}" in
+            *"secret (GOOGLE_SERVICES_JSON"*)
+              rm -f app/google-services.json
+              ;;
+          esac
+          echo "Cleanup complete."

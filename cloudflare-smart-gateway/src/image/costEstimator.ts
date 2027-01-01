@@ -19,7 +19,8 @@ const DEFAULT_MODEL_BY_PROVIDER: Record<ImageProviderId, string> = {
   flux_bfl: "flux-3.1-quality",
   recraft: "recraftv4_1",
   meta_muse_image: "muse-image-2.0",
-  kling_image: "kling-image-4.0"
+  kling_image: "kling-image-4.0",
+  seedream: "seedream-5-5-261101"
 };
 
 function roundUsd(value: number): number {
@@ -47,6 +48,8 @@ export function normalizeResolutionForImageProvider(
       return requested === "4K" || requested === "8K" ? "2K" : requested;
     case "kling_image":
       return requested; // Supports up to native 8K
+    case "seedream":
+      return requested === "8K" ? "4K" : requested;
   }
 }
 
@@ -111,6 +114,9 @@ export function estimateCloudflareImageNeurons(params: {
     const steps = Math.max(8, Math.min(35, Math.round(params.steps ?? 24)));
     perImageNeurons = Math.round(636 * tileUnits + 12 * steps);
     notes = `Workers AI Lucid Origin (${steps} steps, ${tileUnits}x512 tiles: ~${perImageNeurons} Neurons)`;
+  } else if (modelId.includes("dreamshaper")) {
+    perImageNeurons = Math.round(280 * areaRatio);
+    notes = `Workers AI DreamShaper 8 LCM inpainting (~${perImageNeurons} Neurons at ${width}x${height})`;
   } else if (modelId.includes("phoenix-1.0") || modelId.includes("phoenix")) {
     const steps = Math.max(8, Math.min(35, Math.round(params.steps ?? 24)));
     perImageNeurons = Math.round(530 * tileUnits + 10 * steps);
@@ -260,6 +266,11 @@ export function estimateImageCost(params: {
               ? 0.09
               : 0.07;
       billingNotes = `Kling Image 4.0 (${res}, series/multi-@id continuity) estimate.`;
+      break;
+    }
+    case "seedream": {
+      unitCost = res === "4K" ? 0.08 : res === "2K" ? 0.05 : 0.03;
+      billingNotes = `ByteDance Seedream 5.5 (${modelId}, ${res}) estimated per image.`;
       break;
     }
   }

@@ -41,16 +41,24 @@ export async function submitVeoJob(
         : params.modelId;
   const modelId =
     envOverride ||
-    (normalizedRequested === "veo-3.1-fast-generate-001" ||
+    (normalizedRequested === "veo-2.0-generate-001" ||
+    normalizedRequested === "veo-3.1-fast-generate-001" ||
     normalizedRequested === "veo-3.1-lite-generate-001" ||
     normalizedRequested === "veo-3.1-generate-001"
       ? normalizedRequested
       : "veo-3.1-generate-001");
 
+  const isVeo2 = modelId.startsWith("veo-2.0");
   const durationSeconds = normalizeVeoDuration(params.durationSec);
   const aspectRatio = params.aspectRatio === "9:16" || params.aspectRatio === "3:4" ? "9:16" : "16:9";
   const resolution =
-    params.resolution === "4k" ? "4k" : params.resolution === "1080p" ? "1080p" : "720p";
+    isVeo2 && params.resolution === "4k"
+      ? "1080p"
+      : params.resolution === "4k"
+        ? "4k"
+        : params.resolution === "1080p"
+          ? "1080p"
+          : "720p";
 
   const imgRefs = params.references.filter((r) => r.type === "image");
   const instance: Record<string, unknown> = { prompt: params.prompt };
@@ -81,7 +89,7 @@ export async function submitVeoJob(
         aspectRatio,
         durationSeconds,
         resolution,
-        generateAudio: params.includeAudio
+        ...(isVeo2 ? {} : { generateAudio: params.includeAudio })
       }
     })
   });

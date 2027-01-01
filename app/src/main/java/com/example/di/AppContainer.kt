@@ -82,6 +82,12 @@ class AppContainer(context: Context) {
         get() = com.example.crash.CrashGuard.isSafeModeEnabled(appContext)
 
     val database: SuperMixedDatabase by lazy { SuperMixedDatabase.getInstance(appContext) }
+    val studioVaultDatabase: com.example.database.StudioVaultDatabase by lazy {
+        com.example.database.StudioVaultDatabase.getInstance(appContext)
+    }
+    val studioVaultRepository: com.example.database.StudioVaultRepository by lazy {
+        com.example.database.StudioVaultRepository(studioVaultDatabase)
+    }
     val preferencesRepository: AppPreferencesRepository by lazy {
         AppPreferencesRepository(appContext)
     }

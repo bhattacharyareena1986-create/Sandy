@@ -8,9 +8,25 @@
 import type { FailoverRuntimeOptions } from "../failover.js";
 import type { GatewayEnv } from "../providers.js";
 import { jsonResponse } from "../security.js";
+import { buildUnifiedCapabilityRegistry } from "./capabilityRegistry.js";
 import { buildFusionHandoffPayload, buildUnifiedEngineRegistry, classifyOmniRoute } from "./omniRouter.js";
 import { CARBON_THINKING_TIERS } from "./thinking.js";
 import type { FusionHandoffRequestBody, OmniRouteRequestBody } from "./types.js";
+
+export function handleGetFusionRegistry(
+  env: GatewayEnv,
+  authHeaders: Record<string, string>
+): Response {
+  const registry = buildUnifiedCapabilityRegistry(env);
+  return jsonResponse(
+    {
+      ...registry,
+      timestamp: new Date().toISOString()
+    },
+    200,
+    authHeaders
+  );
+}
 
 export function handleGetFusionModels(
   env: GatewayEnv,

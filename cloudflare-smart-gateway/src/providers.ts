@@ -66,6 +66,10 @@ export interface GatewayEnv {
   // Optional Carbon Fusion Image Provider Secrets (Tier 1+ Paid APIs — Tier 0 Workers AI needs none)
   OPENAI_API_KEY?: string;
   OPENAI_BASE_URL?: string;
+  OPENAI_IMAGE_MODEL_ID?: string;
+  SEEDREAM_API_KEY?: string;
+  SEEDREAM_MODEL_ID?: string;
+  SEEDREAM_BASE_URL?: string;
   GEMINI_IMAGE_MODEL?: string;
   GEMINI_NANO_BANANA_KEY?: string;
   GEMINI_NANO_BANANA_BASE_URL?: string;
@@ -79,6 +83,7 @@ export interface GatewayEnv {
   ELEVENLABS_API_KEY?: string;
   VIDEO_JOBS_KV?: KVNamespace;
   RATE_LIMITER?: RateLimiterBinding;
+  MY_RATE_LIMITER?: RateLimiterBinding;
   AI?: {
     run(model: string, input: Record<string, unknown>): Promise<unknown>;
   };
@@ -218,6 +223,7 @@ export function collectAllConfiguredSecrets(env: GatewayEnv): string[] {
     env.RUNWAY_API_KEY,
     env.HF_TOKEN,
     env.OPENAI_API_KEY,
+    env.SEEDREAM_API_KEY,
     env.GEMINI_NANO_BANANA_KEY,
     env.IDEOGRAM_API_KEY,
     env.BFL_API_KEY,

@@ -187,6 +187,61 @@ export function classifyOmniRoute(
     extraBrief: rationale
   });
 
+  const hasAnyFreeFallback = Boolean(env.AI && typeof env.AI.run === "function");
+  const readinessState =
+    target === "VIDEO_CHRONOS"
+      ? configuredVideos.length > 0
+        ? "CONFIGURED_LIVE"
+        : "FREE_ZERO_COST_ACTIVE"
+      : target === "IMAGE_LUMINA"
+        ? configuredImages.some((i) => i.tier === "tier_0_free")
+          ? "FREE_ZERO_COST_ACTIVE"
+          : configuredImages.length > 0
+            ? "CONFIGURED_LIVE"
+            : "BYOK_REQUIRES_KEY"
+        : hasAnyFreeFallback
+          ? "FREE_ZERO_COST_ACTIVE"
+          : "BYOK_REQUIRES_KEY";
+
+  const imageRank = new Map<string, number>([
+    ["openai_gpt_image", 98],
+    ["flux_bfl", 95],
+    ["nano_banana_3", 93],
+    ["ideogram_4_6", 90],
+    ["seedream", 88],
+    ["recraft", 86],
+    ["kling_image", 84],
+    ["meta_muse_image", 82],
+    ["cloudflare_flux", 72]
+  ]);
+  const videoRank = new Map<string, number>([
+    ["sora", 98],
+    ["veo", 96],
+    ["runway", 94],
+    ["kling", 91],
+    ["seedance", 88],
+    ["gemini_omni", 86],
+    ["meta_muse", 84],
+    ["wan", 82],
+    ["huggingface", 74]
+  ]);
+  const rankedImages = [...configuredImages].sort(
+    (a, b) => (imageRank.get(b.provider) ?? 70) - (imageRank.get(a.provider) ?? 70)
+  );
+  const rankedVideos = [...configuredVideos].sort(
+    (a, b) => (videoRank.get(b.provider) ?? 70) - (videoRank.get(a.provider) ?? 70)
+  );
+
+  const fallbackChain =
+    target === "VIDEO_CHRONOS"
+      ? [...rankedVideos.map((v) => v.model_id), "chronos-hybrid-media3-ondevice"]
+      : target === "IMAGE_LUMINA"
+        ? [
+            ...rankedImages.map((i) => i.default_model_id),
+            "@cf/black-forest-labs/flux-1-schnell"
+          ].filter((v, idx, arr) => arr.indexOf(v) === idx)
+        : ["super_mixed_core", "chronos-hybrid-media3-ondevice"];
+
   return {
     selected_engine: requestedEngine,
     target,
@@ -194,8 +249,10 @@ export function classifyOmniRoute(
     confidence,
     rationale,
     requires_joint_handoff: target === "OMNI_IMAGE_TO_VIDEO",
-    recommended_image_routing: configuredImages[0]?.default_model_id ?? "@cf/black-forest-labs/flux-1-schnell",
-    recommended_video_mode: configuredVideos.length > 0 ? "LIVE_VIDEO_RENDER" : "FREE_DIRECTOR_STORYBOARD_MODE",
+    recommended_image_routing: rankedImages[0]?.default_model_id ?? "@cf/black-forest-labs/flux-1-schnell",
+    recommended_video_mode: rankedVideos.length > 0 ? "LIVE_VIDEO_RENDER" : "FREE_DIRECTOR_STORYBOARD_MODE",
+    readiness_state: readinessState,
+    fallback_chain: fallbackChain,
     thinking_trace: trace
   };
 }

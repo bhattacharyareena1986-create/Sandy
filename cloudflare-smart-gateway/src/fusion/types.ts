@@ -99,6 +99,8 @@ export interface OmniRouteResponse {
   requires_joint_handoff: boolean;
   recommended_image_routing: string;
   recommended_video_mode: string;
+  readiness_state?: "FREE_ZERO_COST_ACTIVE" | "CONFIGURED_LIVE" | "BYOK_REQUIRES_KEY" | "QUOTA_EXHAUSTED";
+  fallback_chain?: string[];
   thinking_trace: CarbonThinkingTrace;
 }
 

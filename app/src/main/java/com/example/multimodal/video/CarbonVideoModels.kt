@@ -237,7 +237,10 @@ data class CarbonShotSpec(
     val physicsConstraints: String,
     val dialogueWithSpeaker: String,
     val sfxAndAmbience: String,
-    val transitionToNext: String
+    val transitionToNext: String,
+    val speakerName: String = "Narrator",
+    val speedFactor: Float = 1.0f,
+    val transitionDurationSec: Float = 0.6f
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("shot_id", shotId)
@@ -248,6 +251,9 @@ data class CarbonShotSpec(
         put("dialogue_with_speaker", dialogueWithSpeaker)
         put("sfx_and_ambience", sfxAndAmbience)
         put("transition_to_next", transitionToNext)
+        put("speaker_name", speakerName)
+        put("speed_factor", speedFactor.toDouble())
+        put("transition_duration_sec", transitionDurationSec.toDouble())
     }
 
     companion object {
@@ -259,8 +265,138 @@ data class CarbonShotSpec(
             physicsConstraints = obj.optString("physics_constraints"),
             dialogueWithSpeaker = obj.optString("dialogue_with_speaker"),
             sfxAndAmbience = obj.optString("sfx_and_ambience"),
-            transitionToNext = obj.optString("transition_to_next")
+            transitionToNext = obj.optString("transition_to_next"),
+            speakerName = obj.optString("speaker_name", "Narrator").ifBlank { "Narrator" },
+            speedFactor = obj.optDouble("speed_factor", 1.0).toFloat().coerceIn(0.25f, 4.0f),
+            transitionDurationSec = obj.optDouble("transition_duration_sec", 0.6).toFloat().coerceIn(0.2f, 1.5f)
         )
+    }
+}
+
+enum class AuraVoiceOption(
+    val voiceId: String,
+    val displayName: String,
+    val bcp47Language: String,
+    val auraModelId: String
+) {
+    ASTERIA_EN_IN("aria", "Aria (Asteria en-IN)", "en-IN", "@cf/deepgram/aura-2-en"),
+    APOLLO_EN_US("vikram", "Vikram (Apollo en-US)", "en-US", "@cf/deepgram/aura-2-en"),
+    ESTRELLA_ES("zara", "Zara (Estrella es-ES)", "es-ES", "@cf/deepgram/aura-2-es"),
+    ANANYA_BN_IN("ananya", "Ananya (bn-IN / hi-IN)", "bn-IN", "@cf/myshell-ai/melotts"),
+    KABIR_HI_IN("kabir", "Kabir (hi-IN Storyteller)", "hi-IN", "@cf/myshell-ai/melotts");
+
+    companion object {
+        fun fromId(raw: String?): AuraVoiceOption =
+            entries.firstOrNull { it.voiceId.equals(raw?.trim(), ignoreCase = true) } ?: ASTERIA_EN_IN
+    }
+}
+
+data class SfxGenerationResult(
+    val mode: String,
+    val source: String,
+    val modelUsed: String,
+    val durationSec: Int,
+    val format: String,
+    val localWavFilePath: String? = null,
+    val integratedLufs: Double = -14.0,
+    val truePeakDbtp: Double = -1.0
+)
+
+data class WordAlignmentTiming(
+    val word: String,
+    val startMs: Long,
+    val endMs: Long
+) {
+    companion object {
+        fun fromJson(obj: JSONObject): WordAlignmentTiming = WordAlignmentTiming(
+            word = obj.optString("word"),
+            startMs = obj.optLong("start_ms", 0L).coerceAtLeast(0L),
+            endMs = obj.optLong("end_ms", 300L).coerceAtLeast(50L)
+        )
+    }
+}
+
+data class AlignedCaptionSegment(
+    val text: String,
+    val startMs: Long,
+    val endMs: Long,
+    val words: List<WordAlignmentTiming>
+)
+
+data class SpeedRampKeyframe(
+    val startFrac: Float = 0f,
+    val endFrac: Float = 1f,
+    val speedMultiplier: Float = 1.0f,
+    val easeCurve: Boolean = true
+)
+
+enum class TransitionShaderType(
+    val wireId: String,
+    val label: String,
+    val shaderModeIndex: Int
+) {
+    DISSOLVE("dissolve", "Dissolve", 0),
+    GLITCH_CUT("glitch_cut", "Glitch Cut", 1),
+    WHIP_PAN("whip_pan", "Whip Pan", 2),
+    FILM_BURN("film_burn", "Film Burn", 3),
+    INK_BLEED("ink_bleed", "Ink Bleed", 4),
+    ZOOM_THROUGH("zoom_through", "Zoom-Through", 5),
+    CROSS_WARP("cross_warp", "Cross-Warp", 6);
+
+    companion object {
+        fun fromWire(raw: String?): TransitionShaderType =
+            entries.firstOrNull {
+                it.wireId.equals(raw?.trim(), ignoreCase = true) ||
+                    it.label.equals(raw?.trim(), ignoreCase = true)
+            } ?: DISSOLVE
+    }
+}
+
+enum class VideoCameraRig(val wireId: String, val label: String) {
+    DOLLY_IN("DOLLY_IN", "Dolly In"),
+    DOLLY_OUT("DOLLY_OUT", "Dolly Out"),
+    TRUCK_LEFT("TRUCK_LEFT", "Truck Left"),
+    TRUCK_RIGHT("TRUCK_RIGHT", "Truck Right"),
+    ORBIT_360("ORBIT_360", "Orbit 360"),
+    DUTCH_TILT("DUTCH_TILT", "Dutch Tilt"),
+    CRANE_UP("CRANE_UP", "Crane Up"),
+    HANDHELD("HANDHELD", "Handheld");
+
+    companion object {
+        fun fromWire(raw: String?): VideoCameraRig =
+            entries.firstOrNull { it.wireId.equals(raw?.trim(), ignoreCase = true) } ?: DOLLY_IN
+    }
+}
+
+enum class VideoBitrateTier(val label: String, val targetBps: Int) {
+    HIGH("High (8 Mbps)", 8_000_000),
+    MEDIUM("Medium (4.5 Mbps)", 4_500_000),
+    WEB_SAVER("Web-Saver (2.2 Mbps)", 2_200_000)
+}
+
+data class VideoExportProfile(
+    val aspectRatio: String = "16:9",
+    val fps: Int = 30,
+    val bitrateTier: VideoBitrateTier = VideoBitrateTier.MEDIUM,
+    val hdrMode: Boolean = false,
+    val lowRamAutoCapped: Boolean = false
+) {
+    fun effectiveDimensions(isLowRamDevice: Boolean): Pair<Int, Int> {
+        val base = when (aspectRatio) {
+            "9:16" -> 720 to 1280
+            "1:1" -> 720 to 720
+            "4:5" -> 720 to 900
+            "2.39:1" -> 1280 to 536
+            else -> 1280 to 720
+        }
+        return if (isLowRamDevice) {
+            // Safe ceiling for 4 GB RAM MediaTek Dimensity 6300 / Mali-G57 MC2
+            val w = base.first.coerceAtMost(960)
+            val h = base.second.coerceAtMost(960)
+            ((w + 15) / 16 * 16).coerceAtMost(960) to ((h + 15) / 16 * 16).coerceAtMost(960)
+        } else {
+            base
+        }
     }
 }
 

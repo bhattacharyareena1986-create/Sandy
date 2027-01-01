@@ -159,21 +159,54 @@ export function structuredErrorResponse(
   );
 }
 
+const FALLBACK_RATE_WINDOW_MS = 60_000;
+const FALLBACK_RATE_MAX_REQUESTS = 60;
+const FALLBACK_RATE_MAX_KEYS = 1024;
+const fallbackRateBuckets = new Map<string, { windowStartMs: number; count: number }>();
+
+function consumeFallbackRateLimit(key: string, nowMs: number = Date.now()): boolean {
+  const existing = fallbackRateBuckets.get(key);
+  if (!existing || nowMs - existing.windowStartMs >= FALLBACK_RATE_WINDOW_MS) {
+    if (fallbackRateBuckets.has(key)) {
+      fallbackRateBuckets.delete(key);
+    }
+    fallbackRateBuckets.set(key, { windowStartMs: nowMs, count: 1 });
+    while (fallbackRateBuckets.size > FALLBACK_RATE_MAX_KEYS) {
+      const oldest = fallbackRateBuckets.keys().next().value;
+      if (oldest === undefined) break;
+      fallbackRateBuckets.delete(oldest);
+    }
+    return true;
+  }
+  if (existing.count >= FALLBACK_RATE_MAX_REQUESTS) {
+    return false;
+  }
+  existing.count += 1;
+  return true;
+}
+
+export function clearFallbackRateLimitForTest(): void {
+  fallbackRateBuckets.clear();
+}
+
 /**
- * Checks optional Cloudflare Workers Rate Limiting binding keyed by verified uidHash.
- * Fails open gracefully when the binding is not attached.
+ * Checks Cloudflare Workers Rate Limiting binding keyed by verified uidHash.
+ * Falls back to a bounded in-isolate fixed-window limiter (60 req / 60s, max 1024 keys)
+ * when the optional dashboard binding is not attached.
  */
 export async function checkEdgeRateLimit(
   rateLimiter: { limit(input: { key: string }): Promise<{ success: boolean }> } | undefined,
   uidHash: string
 ): Promise<boolean> {
-  if (!rateLimiter || typeof rateLimiter.limit !== "function") return true;
+  const key = (uidHash || "anon").slice(0, 64);
+  if (!rateLimiter || typeof rateLimiter.limit !== "function") {
+    return consumeFallbackRateLimit(key);
+  }
   try {
-    const key = (uidHash || "anon").slice(0, 64);
     const result = await rateLimiter.limit({ key });
     return result?.success !== false;
   } catch {
-    return true;
+    return consumeFallbackRateLimit(key);
   }
 }
 

@@ -26,6 +26,8 @@ export interface ImageAdapterGenerateParams {
   steps?: number;
   guidance?: number;
   seed?: number;
+  strength?: number;
+  negativePrompt?: string;
   magicPrompt?: boolean;
   useSearchGrounding?: boolean;
   thinkingLevel?: "minimal" | "medium" | "high";
@@ -39,6 +41,9 @@ export interface ImageAdapterEditParams {
   modelId: string;
   baseImageBase64: string;
   maskImageBase64?: string;
+  maskGrayscale?: number[];
+  negativePrompt?: string;
+  strength?: number;
   references: ImageReferenceInput[];
   outputFormat: ImageOutputFormat;
   resolution: ImageResolutionTier;

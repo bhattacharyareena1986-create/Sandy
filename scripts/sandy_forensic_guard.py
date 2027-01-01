@@ -317,18 +317,39 @@ def main() -> int:
         "actions/checkout@v7" in build_apk_yml
         and "actions/setup-java@v6" in build_apk_yml
         and "gradle/actions/setup-gradle@v6" in build_apk_yml
-        and "cache-disabled: true" in build_apk_yml
+        and "cache-disabled: false" in build_apk_yml
+        and "cache-cleanup: 'on-success'" in build_apk_yml
         and "add-job-summary: 'never'" in build_apk_yml
+        and "concurrency:" in build_apk_yml
+        and "cancel-in-progress: true" in build_apk_yml
+        and "timeout-minutes: 30" in build_apk_yml
+        and "runs-on: ubuntu-24.04" in build_apk_yml
+        and "paths-ignore:" in build_apk_yml
+        and "cancelled() || failure()" in build_apk_yml
+        and "gh release upload" in build_apk_yml
         and "set -euo pipefail" in build_apk_yml
         and "project_info" in build_apk_yml
         and "apk_sha256" in build_apk_yml,
-        "build-apk.yml enforces Node 24 actions, cache-disabled, set -euo pipefail, project_id check, and APK SHA-256 summary"
+        "build-apk.yml enforces REQ-CI-01..08 (concurrency, timeouts, cache-cleanup, ubuntu-24.04, paths-ignore, idempotent release, cancel/failure summary)"
     )
     check(
         re.search(r"actions/upload-artifact@v[1-6]\b", build_apk_yml) is None
         and "default: false" in build_apk_yml,
         "build-apk.yml keeps upload-artifact strictly opt-in (default: false) and off legacy majors"
     )
+    yaml_ok = False
+    yaml_detail = ""
+    try:
+        import yaml as _pyyaml  # type: ignore
+        parsed_yml = _pyyaml.safe_load(build_apk_yml)
+        yaml_ok = isinstance(parsed_yml, dict) and "jobs" in parsed_yml and "concurrency" in parsed_yml
+        yaml_detail = "pyyaml"
+    except ImportError:
+        no_tabs = "\t" not in build_apk_yml
+        top_keys = [ln.split(":", 1)[0] for ln in build_apk_yml.splitlines() if ln and not ln[0].isspace() and not ln.startswith("#")]
+        yaml_ok = no_tabs and all(k in top_keys for k in ("name", "on", "permissions", "concurrency", "jobs"))
+        yaml_detail = f"structural (PyYAML unavailable, top_keys={top_keys})"
+    check(yaml_ok, "build-apk.yml passes YAML syntax/structure validation", yaml_detail)
 
     # 12. Build #15 Regression Guard: GFM Clickable Links, Primary Release & Safe Optional Artifact
     broken_unbracketed = re.findall(r"\)\s*\(https://", build_apk_yml)
@@ -532,6 +553,37 @@ def main() -> int:
         and "BoundedBitmapDecoder." in carbon_img_repo
         and "recycleIfIntermediate(" in carbon_img_repo,
         "ImageProviderRouter & CarbonImageRepository route all BitmapFactory decodes through BoundedBitmapDecoder with deterministic recycling",
+    )
+
+    # 15. Studio Isolation & Zero-Stub Guard
+    img_pkg_dir = ROOT / "app/src/main/java/com/example/multimodal/image"
+    img_imports_video: list[str] = []
+    if img_pkg_dir.exists():
+        for kf in sorted(img_pkg_dir.glob("*.kt")):
+            if "import com.example.multimodal.video." in kf.read_text(encoding="utf-8", errors="replace"):
+                img_imports_video.append(kf.name)
+    check(
+        len(img_imports_video) == 0,
+        "Image Studio package (multimodal/image) has ZERO imports from Video Studio (multimodal/video)",
+        str(img_imports_video),
+    )
+
+    studio_stub_hits: list[str] = []
+    for sdir in (
+        ROOT / "app/src/main/java/com/example/multimodal/image",
+        ROOT / "app/src/main/java/com/example/multimodal/video",
+        ROOT / "app/src/main/java/com/sandyos/studio/core",
+    ):
+        if not sdir.exists():
+            continue
+        for kf in sorted(sdir.glob("*.kt")):
+            txt = kf.read_text(encoding="utf-8", errors="replace")
+            if re.search(r"\bTODO\(|FIXME|NotImplementedError", txt):
+                studio_stub_hits.append(kf.relative_to(ROOT).as_posix())
+    check(
+        len(studio_stub_hits) == 0,
+        "Studio modules contain ZERO TODO/FIXME/NotImplementedError stubs",
+        str(studio_stub_hits),
     )
 
     print(f"Sandy OS Forensic Guard: {len(passes)} passed, {len(failures)} failed")

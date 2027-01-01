@@ -1,0 +1,44 @@
+appId: com.sandyos.supermixed.app
+name: 01 — Cold Start & Crash Recovery Guard
+tags:
+  - smoke
+  - full
+---
+- launchApp:
+    appId: com.sandyos.supermixed.app
+    clearState: true
+    stopApp: true
+    permissions:
+      all: allow
+
+- waitForAnimationToEnd:
+    timeout: 2500
+- tapOn:
+    id: "startup_splash_skip_button"
+    optional: true
+
+- extendedWaitUntil:
+    visible:
+      id: "playground_greeting"
+    timeout: 20000
+
+- takeScreenshot: "01_cold_start_home"
+
+# Fail immediately if a startup crash recovery banner appears on clean launch
+- assertNotVisible:
+    id: "crash_recovery_banner"
+
+# Verify home shell remains alive and interactive under touch swipe
+- swipe:
+    start: "50%, 60%"
+    end: "50%, 40%"
+    duration: 350
+- swipe:
+    start: "50%, 40%"
+    end: "50%, 60%"
+    duration: 350
+
+- assertVisible:
+    id: "studio_hamburger_button"
+- assertVisible:
+    id: "playground_prompt_input"

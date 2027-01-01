@@ -46,7 +46,7 @@ test("GET /v1/image/providers reports Tier 0 free active and all optional paid p
   const cf = data.providers.find((p) => p.provider === "cloudflare_flux");
   assert.equal(cf.configured, true);
   assert.equal(cf.tier, "tier_0_free");
-  assert.equal(data.providers.length, 8);
+  assert.equal(data.providers.length, 9);
 });
 
 test("POST /v1/image/plan compiles spatial scene graph, typography lock, non-Latin flag, and $0 cost for Tier 0", async () => {
