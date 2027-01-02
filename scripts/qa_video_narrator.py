@@ -2,11 +2,11 @@
 """
 Sandy OS — QA Audio-Narrated Video Synthesizer (Pure Python 3 Stdlib + espeak-ng + ffmpeg).
 
-Produces <artifacts-dir>/qa-narrated-video.mp4 by:
-  1. Building a concise, secret-free telemetry narration script from the Deep X-Ray dossier.
-  2. Synthesizing spoken WAV audio via `espeak-ng` (with clean stdlib PCM WAV fallback if absent).
-  3. Muxing the live Maestro/emulator MP4 recording (or captured screenshots slideshow fallback)
-     with the AAC narration track into H.264/AAC MP4 (`-movflags +faststart`).
+Guarantees a non-zero, ffprobe-validated H.264/AAC MP4 (>10 KB) at <artifacts-dir>/qa-narrated-video.mp4:
+  1. Validates any captured MP4 via ffprobe (duration > 1.0s, video stream present, size > 10 KB).
+  2. Falls back deterministically to a 4.5s/slide 720x1280 H.264 slideshow built from all QA PNGs.
+  3. Falls back deterministically to a 10-second 720x1280 Slate Summary video if no PNGs exist.
+  4. Muxes spoken `espeak-ng` WAV narration (or clean AAC silence fallback if espeak-ng fails).
 """
 
 from __future__ import annotations
@@ -26,6 +26,9 @@ try:
     from sandy_deep_xray_engine import scrub_text
 except ImportError:
     from scripts.sandy_deep_xray_engine import scrub_text
+
+MIN_VALID_MP4_BYTES = 10_240
+MIN_VALID_MP4_DURATION_SEC = 1.0
 
 
 def build_narration_script(dossier: dict[str, Any]) -> str:
@@ -81,7 +84,7 @@ def synthesize_audio_wav(narration: str, wav_path: Path) -> str:
         if res.returncode == 0 and wav_path.is_file() and wav_path.stat().st_size > 100:
             return "espeak-ng"
 
-    # Pure stdlib PCM WAV fallback when espeak-ng binary is absent
+    # Pure stdlib PCM WAV fallback when espeak-ng binary is absent or fails
     sample_rate = 16000
     duration_sec = 4.0
     n_samples = int(sample_rate * duration_sec)
@@ -93,7 +96,7 @@ def synthesize_audio_wav(narration: str, wav_path: Path) -> str:
         for i in range(n_samples):
             t = i / sample_rate
             freq = 440.0 if t < 1.5 else (523.25 if t < 3.0 else 659.25)
-            amp = 0.12 * math.sin(2.0 * math.pi * freq * t)
+            amp = 0.08 * math.sin(2.0 * math.pi * freq * t)
             frames.extend(struct.pack("<h", int(amp * 32767)))
         wf.writeframes(bytes(frames))
     return "stdlib_pcm_fallback"
@@ -124,7 +127,7 @@ def probe_duration_sec(media_path: Path) -> float:
 
 
 def is_valid_mp4(mp4_path: Path) -> bool:
-    if not mp4_path.is_file() or mp4_path.stat().st_size <= 10_000:
+    if not mp4_path.is_file() or mp4_path.stat().st_size <= MIN_VALID_MP4_BYTES:
         return False
     if shutil.which("ffprobe"):
         res = subprocess.run(
@@ -152,10 +155,9 @@ def is_valid_mp4(mp4_path: Path) -> bool:
             info = json.loads(res.stdout or "{}")
             streams = info.get("streams") or []
             duration = float((info.get("format") or {}).get("duration") or 0.0)
-            return len(streams) > 0 and duration > 0.1
+            return len(streams) > 0 and duration > MIN_VALID_MP4_DURATION_SEC
         except (ValueError, TypeError, json.JSONDecodeError):
             return False
-    # Fallback container signature check if ffprobe is unavailable
     data = mp4_path.read_bytes()
     return b"ftyp" in data[:64] and b"moov" in data
 
@@ -165,9 +167,11 @@ def find_source_video(artifacts_dir: Path) -> Optional[Path]:
         [
             p
             for p in artifacts_dir.rglob("*.mp4")
-            if p.name != "qa-narrated-video.mp4" and is_valid_mp4(p)
+            if p.name != "qa-narrated-video.mp4"
+            and not p.name.startswith("_")
+            and is_valid_mp4(p)
         ],
-        key=lambda p: (0 if "qa-journey" in p.name else 1, -p.stat().st_size),
+        key=lambda p: (0 if ("qa_flow04" in p.name or "qa-journey" in p.name) else 1, -p.stat().st_size),
     )
     return candidates[0] if candidates else None
 
@@ -175,7 +179,7 @@ def find_source_video(artifacts_dir: Path) -> Optional[Path]:
 def build_slideshow_from_screenshots(screenshots: list[Path], out_mp4: Path, target_duration_sec: float) -> bool:
     if not screenshots or not shutil.which("ffmpeg"):
         return False
-    per_slide = max(2.0, target_duration_sec / max(1, len(screenshots)))
+    per_slide = max(4.5, target_duration_sec / max(1, len(screenshots)))
     with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as tf:
         concat_path = Path(tf.name)
         for img in screenshots:
@@ -194,11 +198,13 @@ def build_slideshow_from_screenshots(screenshots: list[Path], out_mp4: Path, tar
                 "-i",
                 str(concat_path),
                 "-vf",
-                "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2:color=white,format=yuv420p",
+                "scale=720:1280:force_original_aspect_ratio=decrease,pad=720:1280:(ow-iw)/2:(oh-ih)/2:color=#0f172a,format=yuv420p",
                 "-r",
                 "24",
                 "-c:v",
                 "libx264",
+                "-preset",
+                "fast",
                 "-pix_fmt",
                 "yuv420p",
                 str(out_mp4),
@@ -212,7 +218,34 @@ def build_slideshow_from_screenshots(screenshots: list[Path], out_mp4: Path, tar
         concat_path.unlink(missing_ok=True)
 
 
+def build_slate_summary_video(ffmpeg_bin: str, out_mp4: Path, duration_sec: float) -> bool:
+    res = subprocess.run(
+        [
+            ffmpeg_bin,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=c=#0f172a:s=720x1280:d={max(10.0, duration_sec):.2f}",
+            "-r",
+            "24",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-pix_fmt",
+            "yuv420p",
+            str(out_mp4),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return res.returncode == 0 and out_mp4.is_file() and out_mp4.stat().st_size > 0
+
+
 def generate_narrated_video(artifacts_dir: Path, dossier_path: Path, output_video: Path) -> dict[str, Any]:
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
     dossier: dict[str, Any] = {}
     if dossier_path.is_file():
         try:
@@ -237,36 +270,18 @@ def generate_narrated_video(artifacts_dir: Path, dossier_path: Path, output_vide
 
     if src_video is None:
         screenshots = sorted(
-            {p for p in artifacts_dir.rglob("*.png") if p.is_file()},
+            {p for p in artifacts_dir.rglob("*.png") if p.is_file() and p.stat().st_size > 100},
             key=lambda p: p.name,
         )
-        if not screenshots:
-            # Generate a minimal blank slate frame via ffmpeg lavfi color source so narration still muxes
-            video_source_kind = "telemetry_slate_fallback"
-            temp_slideshow = artifacts_dir / "_telemetry_slate.mp4"
-            subprocess.run(
-                [
-                    ffmpeg_bin,
-                    "-y",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    f"color=c=white:s=1280x720:d={max(4.0, audio_dur):.2f}",
-                    "-c:v",
-                    "libx264",
-                    "-pix_fmt",
-                    "yuv420p",
-                    str(temp_slideshow),
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            src_video = temp_slideshow if temp_slideshow.is_file() else None
-        else:
+        if screenshots:
             video_source_kind = "screenshot_slideshow"
             temp_slideshow = artifacts_dir / "_screenshots_slideshow.mp4"
-            if build_slideshow_from_screenshots(screenshots, temp_slideshow, max(audio_dur, len(screenshots) * 2.0)):
+            if build_slideshow_from_screenshots(screenshots, temp_slideshow, max(audio_dur, len(screenshots) * 4.5)):
+                src_video = temp_slideshow
+        if src_video is None:
+            video_source_kind = "telemetry_slate_fallback"
+            temp_slideshow = artifacts_dir / "_telemetry_slate.mp4"
+            if build_slate_summary_video(ffmpeg_bin, temp_slideshow, max(10.0, audio_dur)):
                 src_video = temp_slideshow
 
     if src_video is None or not src_video.is_file():
@@ -280,6 +295,8 @@ def generate_narrated_video(artifacts_dir: Path, dossier_path: Path, output_vide
         else "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p"
     )
 
+    tmp_output = artifacts_dir / "_qa-narrated-video.tmp.mp4"
+    tmp_output.unlink(missing_ok=True)
     mux_cmd = [
         ffmpeg_bin,
         "-y",
@@ -301,18 +318,57 @@ def generate_narrated_video(artifacts_dir: Path, dossier_path: Path, output_vide
         "128k",
         "-movflags",
         "+faststart",
-        str(output_video),
+        str(tmp_output),
     ]
     res = subprocess.run(mux_cmd, capture_output=True, text=True, check=False)
+
+    if res.returncode != 0 or not is_valid_mp4(tmp_output):
+        # Fallback mux using synthetic AAC anullsrc audio if WAV input failed
+        tmp_output.unlink(missing_ok=True)
+        silent_cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-i",
+            str(src_video),
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=channel_layout=mono:sample_rate=16000",
+            "-shortest",
+            "-vf",
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "fast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "96k",
+            "-movflags",
+            "+faststart",
+            str(tmp_output),
+        ]
+        res = subprocess.run(silent_cmd, capture_output=True, text=True, check=False)
+        if res.returncode == 0:
+            tts_engine = f"{tts_engine}+aac_silent_fallback"
 
     if temp_slideshow is not None:
         temp_slideshow.unlink(missing_ok=True)
 
-    ok = res.returncode == 0 and output_video.is_file() and output_video.stat().st_size > 0
+    ok = res.returncode == 0 and is_valid_mp4(tmp_output)
+    if ok:
+        tmp_output.replace(output_video)
+    else:
+        tmp_output.unlink(missing_ok=True)
+
     meta = {
         "ok": ok,
         "output_video": output_video.as_posix(),
         "size_bytes": output_video.stat().st_size if output_video.is_file() else 0,
+        "duration_sec": round(probe_duration_sec(output_video), 2) if output_video.is_file() else 0.0,
         "video_source_kind": video_source_kind,
         "tts_engine": tts_engine,
         "audio_duration_sec": round(audio_dur, 2),

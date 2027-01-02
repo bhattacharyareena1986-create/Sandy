@@ -81,11 +81,14 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -2821,8 +2824,10 @@ fun SettingsScreen(
     }
 
     uiState.honestReportMarkdown?.let { report ->
+        @OptIn(ExperimentalComposeUiApi::class)
         AlertDialog(
             onDismissRequest = { viewModel.dismissHonestReport() },
+            modifier = Modifier.semantics { testTagsAsResourceId = true },
             title = { Text("Honest V3 Diagnostic Report") },
             text = {
                 Text(
@@ -2854,8 +2859,10 @@ fun SettingsScreen(
     }
 
     if (showDeleteHistoryConfirm) {
+        @OptIn(ExperimentalComposeUiApi::class)
         AlertDialog(
             onDismissRequest = { showDeleteHistoryConfirm = false },
+            modifier = Modifier.semantics { testTagsAsResourceId = true },
             title = { Text("Delete All Conversations?") },
             text = { Text("This permanently deletes all locally saved conversations and messages from Room storage.") },
             confirmButton = {
@@ -2877,8 +2884,10 @@ fun SettingsScreen(
     }
 
     if (showClearMemoriesConfirm) {
+        @OptIn(ExperimentalComposeUiApi::class)
         AlertDialog(
             onDismissRequest = { showClearMemoriesConfirm = false },
+            modifier = Modifier.semantics { testTagsAsResourceId = true },
             title = { Text("Clear All Memories?") },
             text = { Text("This permanently deletes all saved personal memory facts from local Room storage.") },
             confirmButton = {
@@ -2903,8 +2912,10 @@ fun SettingsScreen(
     }
 
     pendingFrameworkSwitch?.let { targetFw ->
+        @OptIn(ExperimentalComposeUiApi::class)
         AlertDialog(
             onDismissRequest = { pendingFrameworkSwitch = null },
+            modifier = Modifier.semantics { testTagsAsResourceId = true },
             title = { Text("Switch Framework to ${targetFw.label}?") },
             text = {
                 Text(
@@ -2984,9 +2995,11 @@ private fun ModelDetailInspectorDialog(
         }
     }
 
+    @OptIn(ExperimentalComposeUiApi::class)
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = tokens.colors.surfaceBackground,
+        modifier = Modifier.semantics { testTagsAsResourceId = true },
         title = {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(

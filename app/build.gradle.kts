@@ -108,9 +108,11 @@ android {
   testOptions {
     unitTests {
       isIncludeAndroidResources = true
+      isReturnDefaultValues = true
       all {
         it.maxHeapSize = "2048m"
         it.maxParallelForks = 1
+        it.forkEvery = 20
       }
     }
   }

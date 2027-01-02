@@ -41,6 +41,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
@@ -48,6 +49,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpOffset
@@ -405,12 +407,14 @@ fun ModelSelectorDropdownPill(
             }
         }
 
+        @OptIn(ExperimentalComposeUiApi::class)
         DropdownMenu(
             expanded = expanded,
             onDismissRequest = { expanded = false },
             scrollState = menuScrollState,
             offset = DpOffset(0.dp, 6.dp),
             modifier = Modifier
+                .semantics { testTagsAsResourceId = true }
                 .statusBarsPadding()
                 .background(tokens.colors.elevatedBackground)
                 .widthIn(min = 320.dp, max = 400.dp)
@@ -418,7 +422,7 @@ fun ModelSelectorDropdownPill(
         ) {
             DropdownMenuItem(
                 enabled = false,
-                onClick = {},
+                onClick = { /* intentional-noop: disabled section header */ },
                 text = {
                     Text(
                         text = "Select model to use in Chat",
@@ -432,7 +436,7 @@ fun ModelSelectorDropdownPill(
             if (showTriCoreEngines && onSelectTriCoreEngine != null) {
                 DropdownMenuItem(
                     enabled = false,
-                    onClick = {},
+                    onClick = { /* intentional-noop: disabled section header */ },
                     text = {
                         Text(
                             text = "CARBON FUSION TRI-CORE ENGINES",
@@ -515,7 +519,7 @@ fun ModelSelectorDropdownPill(
             // SECTION 1 (FIRST): DIRECT BEST FREE API MODELS ($0.00) — Strictly 4 Top Flagships
             DropdownMenuItem(
                 enabled = false,
-                onClick = {},
+                onClick = { /* intentional-noop: disabled section header */ },
                 text = {
                     Text(
                         text = "DIRECT BEST FREE API MODELS ($0.00)",
@@ -619,7 +623,7 @@ fun ModelSelectorDropdownPill(
             // SECTION 2 (LAST): MADE BY THE OWNER • CREATOR — Strictly 6 Elite Owner Models
             DropdownMenuItem(
                 enabled = false,
-                onClick = {},
+                onClick = { /* intentional-noop: disabled section header */ },
                 text = {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -883,7 +887,7 @@ fun ModelSelectorDropdownPill(
 
                 DropdownMenuItem(
                     enabled = false,
-                    onClick = {},
+                    onClick = { /* intentional-noop: disabled section header */ },
                     text = {
                         Text(
                             text = "FRONTIER RESEARCH MODELS (AUTHORIZED)",
@@ -1004,11 +1008,14 @@ fun ThinkingModeDropdownPill(
             }
         }
 
+        @OptIn(ExperimentalComposeUiApi::class)
         DropdownMenu(
             expanded = expanded,
             onDismissRequest = { expanded = false },
             offset = DpOffset(0.dp, 6.dp),
-            modifier = Modifier.background(tokens.colors.elevatedBackground)
+            modifier = Modifier
+                .semantics { testTagsAsResourceId = true }
+                .background(tokens.colors.elevatedBackground)
         ) {
             ThinkingModeManager.allModes().forEach { mode ->
                 val isSelected = mode == thinkingMode
@@ -1084,11 +1091,13 @@ private fun TopFusedModelsDropdownPill(
             }
         }
 
+        @OptIn(ExperimentalComposeUiApi::class)
         DropdownMenu(
             expanded = expanded,
             onDismissRequest = { expanded = false },
             offset = DpOffset(0.dp, 6.dp),
             modifier = Modifier
+                .semantics { testTagsAsResourceId = true }
                 .background(tokens.colors.elevatedBackground)
                 .widthIn(min = 260.dp, max = 360.dp)
                 .heightIn(max = 360.dp)
@@ -1096,7 +1105,7 @@ private fun TopFusedModelsDropdownPill(
         ) {
             DropdownMenuItem(
                 enabled = false,
-                onClick = {},
+                onClick = { /* intentional-noop: disabled section header */ },
                 text = {
                     Text(
                         text = "Active Free Models in SUPER MIXED (${fusedModelNames.size})",

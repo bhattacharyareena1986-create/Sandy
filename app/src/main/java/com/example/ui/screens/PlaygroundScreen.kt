@@ -75,6 +75,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -83,6 +84,8 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -713,9 +716,11 @@ fun PlaygroundScreen(
                             )
                         }
 
+                        @OptIn(ExperimentalComposeUiApi::class)
                         DropdownMenu(
                             expanded = showAttachMenu,
-                            onDismissRequest = { showAttachMenu = false }
+                            onDismissRequest = { showAttachMenu = false },
+                            modifier = Modifier.semantics { testTagsAsResourceId = true }
                         ) {
                             DropdownMenuItem(
                                 text = { Text("Camera") },
@@ -887,8 +892,10 @@ fun PlaygroundScreen(
     }
 
     if (showDriveDialog) {
+        @OptIn(ExperimentalComposeUiApi::class)
         AlertDialog(
             onDismissRequest = { showDriveDialog = false },
+            modifier = Modifier.semantics { testTagsAsResourceId = true },
             title = { Text("Google Drive Import") },
             text = {
                 Column(

@@ -1462,9 +1462,11 @@ fun VideoStudioScreen(
                         ) {
                             Icon(Icons.Outlined.Add, contentDescription = "Attach reference media")
                         }
+                        @OptIn(ExperimentalComposeUiApi::class)
                         DropdownMenu(
                             expanded = showAttachMenu,
-                            onDismissRequest = { showAttachMenu = false }
+                            onDismissRequest = { showAttachMenu = false },
+                            modifier = Modifier.semantics { testTagsAsResourceId = true }
                         ) {
                             DropdownMenuItem(
                                 text = { Text("Attach Image Reference") },

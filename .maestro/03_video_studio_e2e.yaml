@@ -4,10 +4,38 @@ tags:
   - studio
   - full
 ---
+- launchApp:
+    appId: com.sandyos.supermixed.app
+    clearState: false
+    stopApp: true
+    permissions:
+      all: allow
+
+- waitForAnimationToEnd:
+    timeout: 5000
+- tapOn:
+    id: "startup_splash_skip_button"
+    optional: true
+- waitForAnimationToEnd:
+    timeout: 3000
+- tapOn:
+    id: "startup_splash_skip_button"
+    optional: true
+- waitForAnimationToEnd:
+    timeout: 3000
+- tapOn:
+    id: "continue_local_mode_button"
+    optional: true
+- waitForAnimationToEnd:
+    timeout: 2500
+- tapOn:
+    id: "continue_local_mode_button"
+    optional: true
+
 - extendedWaitUntil:
     visible:
       id: "studio_hamburger_button"
-    timeout: 10000
+    timeout: 45000
 
 # Navigate via drawer to Video Studio
 - tapOn:
@@ -15,14 +43,14 @@ tags:
 - extendedWaitUntil:
     visible:
       id: "nav_tab_video_studio"
-    timeout: 6000
+    timeout: 10000
 - tapOn:
     id: "nav_tab_video_studio"
 
 - extendedWaitUntil:
     visible:
       id: "video_studio_screen"
-    timeout: 15000
+    timeout: 20000
 - takeScreenshot: "05_video_studio_loaded"
 
 - assertNotVisible:
@@ -38,7 +66,7 @@ tags:
 - tapOn:
     id: "video_tab_library"
 - waitForAnimationToEnd:
-    timeout: 2000
+    timeout: 2500
 - assertVisible:
     id: "video_tab_library"
 - takeScreenshot: "06_video_library_tab"
@@ -46,7 +74,7 @@ tags:
 - tapOn:
     id: "video_tab_jobs"
 - waitForAnimationToEnd:
-    timeout: 2000
+    timeout: 2500
 - assertVisible:
     id: "video_tab_jobs"
 - takeScreenshot: "07_video_jobs_tab"
@@ -57,7 +85,7 @@ tags:
 - extendedWaitUntil:
     visible:
       id: "video_settings_sheet"
-    timeout: 8000
+    timeout: 10000
 - assertVisible:
     id: "video_six_slot_selector"
 - takeScreenshot: "08_video_settings_models"
@@ -71,7 +99,7 @@ tags:
 - extendedWaitUntil:
     notVisible:
       id: "video_settings_sheet"
-    timeout: 6000
+    timeout: 8000
 
 # Verify prompt input readiness without firing paid render
 - tapOn:

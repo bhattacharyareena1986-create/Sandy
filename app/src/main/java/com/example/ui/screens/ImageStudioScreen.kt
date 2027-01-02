@@ -1854,11 +1854,14 @@ fun ImageStudioScreen(
         val candidates = carbonState.candidatesByJobId[cmpJobId].orEmpty()
         if (candidates.isNotEmpty()) {
             val compareSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+            @OptIn(ExperimentalComposeUiApi::class)
             ModalBottomSheet(
                 onDismissRequest = { compareCandidatesJobId = null },
                 sheetState = compareSheetState,
                 containerColor = MaterialTheme.colorScheme.background,
-                modifier = Modifier.testTag("image_compare_candidates_sheet")
+                modifier = Modifier
+                    .semantics { testTagsAsResourceId = true }
+                    .testTag("image_compare_candidates_sheet")
             ) {
                 Column(
                     modifier = Modifier
@@ -2296,11 +2299,17 @@ private fun FullScreenImageViewerDialog(
     val strokes = remember { mutableStateListOf<List<Offset>>() }
     var currentStroke by remember { mutableStateOf<List<Offset>>(emptyList()) }
 
+    @OptIn(ExperimentalComposeUiApi::class)
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
-        Column(modifier = Modifier.fillMaxSize().background(Color.White)) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .semantics { testTagsAsResourceId = true }
+                .background(Color.White)
+        ) {
             Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 10.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,

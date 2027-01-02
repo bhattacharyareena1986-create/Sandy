@@ -191,14 +191,16 @@ class V3AuditBenchmarkQuotaPreviewTest {
 
     @Test
     fun `controlled benchmark engine records honest measured score and tracks unconfigured models`() = runBlocking {
-        // Groq has 4 active stable models, each runs 3 benchmark tasks = 12 mock responses
-        repeat(4) {
+        val registry = ModelRegistry()
+        val activeGroqCount = registry.getAllModels().count {
+            it.hostingProvider == HostingProvider.GROQ && it.isStrictlyZeroCost && it.isPromotedStable
+        }.coerceAtLeast(1)
+        // Each active Groq model runs 3 benchmark tasks
+        repeat(activeGroqCount) {
             server.enqueue(MockResponse().setResponseCode(200).setBody("""{"choices":[{"message":{"content":"x = 7"}}]}"""))
             server.enqueue(MockResponse().setResponseCode(200).setBody("""{"choices":[{"message":{"content":"{\"language\":\"Kotlin\",\"cost\":0}"}}]}"""))
             server.enqueue(MockResponse().setResponseCode(200).setBody("""{"choices":[{"message":{"content":"fun isEven(n: Int): Boolean = n % 2 == 0"}}]}"""))
         }
-
-        val registry = ModelRegistry()
         val quotaManager = QuotaManager()
         val capabilityManager = ModelCapabilityManager(registry)
         val evaluator = ModelPerformanceEvaluator(registry, capabilityManager)

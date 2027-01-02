@@ -116,6 +116,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
@@ -126,6 +127,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -719,8 +721,10 @@ fun ChatScreen(
     }
 
     if (showGitHubDialog) {
+        @OptIn(ExperimentalComposeUiApi::class)
         AlertDialog(
             onDismissRequest = { showGitHubDialog = false },
+            modifier = Modifier.semantics { testTagsAsResourceId = true },
             title = { Text("Import from GitHub") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -812,8 +816,10 @@ fun ChatScreen(
     }
 
     if (showDriveDialog) {
+        @OptIn(ExperimentalComposeUiApi::class)
         AlertDialog(
             onDismissRequest = { showDriveDialog = false },
+            modifier = Modifier.semantics { testTagsAsResourceId = true },
             title = { Text("Google Drive Import") },
             text = {
                 Column(
@@ -930,8 +936,10 @@ fun ChatScreen(
     }
 
     if (showCameraDeniedDialog) {
+        @OptIn(ExperimentalComposeUiApi::class)
         AlertDialog(
             onDismissRequest = { showCameraDeniedDialog = false },
+            modifier = Modifier.semantics { testTagsAsResourceId = true },
             title = { Text("Camera Permission Needed") },
             text = {
                 Text("Camera access was not granted. You can still attach any photo from your device without storage permissions using the Android Photo Picker.")
@@ -1011,8 +1019,10 @@ fun ChatScreen(
     }
 
     if (showClearConfirm) {
+        @OptIn(ExperimentalComposeUiApi::class)
         AlertDialog(
             onDismissRequest = { showClearConfirm = false },
+            modifier = Modifier.semantics { testTagsAsResourceId = true },
             title = { Text("Clear Conversation?") },
             text = { Text("Remove all messages from the active conversation? Saved history in other threads remains untouched.") },
             confirmButton = {
@@ -1344,9 +1354,11 @@ private fun ChatConversationPane(
             var showStudioControls by rememberSaveable { mutableStateOf(false) }
 
             if (showStudioControls) {
+                @OptIn(ExperimentalComposeUiApi::class)
                 ModalBottomSheet(
                     onDismissRequest = { showStudioControls = false },
-                    containerColor = MaterialTheme.colorScheme.surface
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    modifier = Modifier.semantics { testTagsAsResourceId = true }
                 ) {
                     Column(
                         modifier = Modifier
@@ -1661,9 +1673,11 @@ private fun EngineBlueprintsDialog(
         }
     }
 
+    @OptIn(ExperimentalComposeUiApi::class)
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = tokens.colors.surfaceBackground,
+        modifier = Modifier.semantics { testTagsAsResourceId = true },
         title = {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
@@ -2496,10 +2510,13 @@ private fun PromptComposer(
                                 )
                             }
 
+                            @OptIn(ExperimentalComposeUiApi::class)
                             DropdownMenu(
                                 expanded = showPlusMenu,
                                 onDismissRequest = { showPlusMenu = false },
-                                modifier = Modifier.background(tokens.colors.elevatedBackground)
+                                modifier = Modifier
+                                    .semantics { testTagsAsResourceId = true }
+                                    .background(tokens.colors.elevatedBackground)
                             ) {
                                 DropdownMenuItem(
                                     text = { Text("Upload files") },
@@ -2604,10 +2621,12 @@ private fun PromptComposer(
                                 }
                             }
 
+                            @OptIn(ExperimentalComposeUiApi::class)
                             DropdownMenu(
                                 expanded = showModeMenu,
                                 onDismissRequest = { showModeMenu = false },
-                                containerColor = tokens.colors.surfaceBackground
+                                containerColor = tokens.colors.surfaceBackground,
+                                modifier = Modifier.semantics { testTagsAsResourceId = true }
                             ) {
                                 val modeItems = listOf(
                                     Triple(PowerStop.DEFAULT, "Default", "Fast & balanced"),
@@ -2733,9 +2752,11 @@ private fun ConversationHistorySheet(
 ) {
     var pendingDeleteConv by remember { mutableStateOf<ConversationEntity?>(null) }
 
+    @OptIn(ExperimentalComposeUiApi::class)
     ModalBottomSheet(
         onDismissRequest = onDismiss,
-        containerColor = MaterialTheme.colorScheme.surface
+        containerColor = MaterialTheme.colorScheme.surface,
+        modifier = Modifier.semantics { testTagsAsResourceId = true }
     ) {
         Column(
             modifier = Modifier
@@ -2867,8 +2888,10 @@ private fun ConversationHistorySheet(
     }
 
     pendingDeleteConv?.let { targetConv ->
+        @OptIn(ExperimentalComposeUiApi::class)
         AlertDialog(
             onDismissRequest = { pendingDeleteConv = null },
+            modifier = Modifier.semantics { testTagsAsResourceId = true },
             title = { Text("Delete Conversation?") },
             text = {
                 Text("Delete \"${targetConv.title}\"? You can immediately restore it using Undo from the bottom bar.")

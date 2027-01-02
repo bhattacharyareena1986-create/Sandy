@@ -51,12 +51,15 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -87,6 +90,7 @@ fun StoryboardDirectorDialog(
     onOpenMotionBrushForScene: (Int) -> Unit,
     onDismiss: () -> Unit
 ) {
+    @OptIn(ExperimentalComposeUiApi::class)
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
@@ -95,7 +99,10 @@ fun StoryboardDirectorDialog(
             shape = RoundedCornerShape(20.dp),
             color = MaterialTheme.colorScheme.surface,
             tonalElevation = 6.dp,
-            modifier = Modifier.fillMaxWidth(0.94f).padding(vertical = 16.dp)
+            modifier = Modifier
+                .semantics { testTagsAsResourceId = true }
+                .fillMaxWidth(0.94f)
+                .padding(vertical = 16.dp)
         ) {
             Column(
                 modifier = Modifier.fillMaxWidth().padding(16.dp),
@@ -316,8 +323,10 @@ fun MotionBrushDialog(
     val surfaceColor = MaterialTheme.colorScheme.surfaceVariant
     val outlineColor = MaterialTheme.colorScheme.outline
 
+    @OptIn(ExperimentalComposeUiApi::class)
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = Modifier.semantics { testTagsAsResourceId = true },
         title = { Text("Motion Brush & Vector Flow", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -414,8 +423,10 @@ fun BeatSyncDialog(
 ) {
     val barColor = MaterialTheme.colorScheme.primary
     val bgColor = MaterialTheme.colorScheme.surfaceVariant
+    @OptIn(ExperimentalComposeUiApi::class)
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = Modifier.semantics { testTagsAsResourceId = true },
         title = { Text("Beat-Sync Music Auto-Cut", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {

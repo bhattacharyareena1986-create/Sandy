@@ -79,6 +79,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -86,6 +87,8 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -937,6 +940,7 @@ fun LiveVoiceModeDialog(
     val pillBg = Color(0xFF1C2029)
     val pillBorder = Color(0x33FFFFFF)
 
+    @OptIn(ExperimentalComposeUiApi::class)
     Dialog(
         onDismissRequest = ::cleanupAndDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
@@ -944,6 +948,7 @@ fun LiveVoiceModeDialog(
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .semantics { testTagsAsResourceId = true }
                 .background(darkSurface)
                 .testTag("live_voice_mode_dialog")
         ) {
@@ -1439,10 +1444,12 @@ fun LiveVoiceModeDialog(
                                 )
                             }
                         }
+                        @OptIn(ExperimentalComposeUiApi::class)
                         DropdownMenu(
                             expanded = showShareMenu,
                             onDismissRequest = { showShareMenu = false },
-                            containerColor = Color(0xFF1A1F28)
+                            containerColor = Color(0xFF1A1F28),
+                            modifier = Modifier.semantics { testTagsAsResourceId = true }
                         ) {
                             DropdownMenuItem(
                                 text = { Text("Camera", color = Color.White) },

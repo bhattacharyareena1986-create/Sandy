@@ -65,6 +65,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
@@ -77,6 +78,8 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -121,8 +124,10 @@ fun BrandHexColorPickerDialog(
         )
     }
 
+    @OptIn(ExperimentalComposeUiApi::class)
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = Modifier.semantics { testTagsAsResourceId = true },
         title = {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Icon(Icons.Outlined.Palette, contentDescription = null)
@@ -197,10 +202,13 @@ fun StructuredPromptBuilderSheet(
     var cameraAngle by remember { mutableStateOf(initialSpec.cameraAngle) }
     var mood by remember { mutableStateOf(initialSpec.mood) }
 
+    @OptIn(ExperimentalComposeUiApi::class)
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        modifier = Modifier.testTag("structured_prompt_sheet")
+        modifier = Modifier
+            .semantics { testTagsAsResourceId = true }
+            .testTag("structured_prompt_sheet")
     ) {
         Column(
             modifier = Modifier
@@ -262,10 +270,13 @@ fun ProTuningBottomSheet(
     var strength by remember { mutableFloatStateOf(initialConfig.strength) }
     var negativePrompt by remember { mutableStateOf(initialConfig.negativePrompt) }
 
+    @OptIn(ExperimentalComposeUiApi::class)
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
-        modifier = Modifier.testTag("pro_tuning_sheet")
+        modifier = Modifier
+            .semantics { testTagsAsResourceId = true }
+            .testTag("pro_tuning_sheet")
     ) {
         Column(
             modifier = Modifier
@@ -362,8 +373,10 @@ fun BokehRelightDialog(
         onDispose { previewBmp?.let { if (!it.isRecycled) it.recycle() } }
     }
 
+    @OptIn(ExperimentalComposeUiApi::class)
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = Modifier.semantics { testTagsAsResourceId = true },
         title = { Text("Depth Bokeh & 2.5D Relighting") },
         text = {
             Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -452,8 +465,10 @@ fun BeforeAfterWipeDialog(
         }
     }
 
+    @OptIn(ExperimentalComposeUiApi::class)
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = Modifier.semantics { testTagsAsResourceId = true },
         title = {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Icon(Icons.Outlined.Compare, contentDescription = null)
@@ -533,8 +548,10 @@ fun CustomImageExportDialog(
     var stripExif by remember { mutableStateOf(true) }
     var exporting by remember { mutableStateOf(false) }
 
+    @OptIn(ExperimentalComposeUiApi::class)
     AlertDialog(
         onDismissRequest = { if (!exporting) onDismiss() },
+        modifier = Modifier.semantics { testTagsAsResourceId = true },
         title = {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Icon(Icons.Outlined.Download, contentDescription = null)
@@ -657,8 +674,10 @@ fun VisionQaInspectorDialog(
     DisposableEffect(bmp) { onDispose { bmp?.let { if (!it.isRecycled) it.recycle() } } }
     val boxColor = MaterialTheme.colorScheme.secondary
 
+    @OptIn(ExperimentalComposeUiApi::class)
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = Modifier.semantics { testTagsAsResourceId = true },
         title = { Text("Vision QA: ${report.overallScore}/100") },
         text = {
             Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -731,8 +750,10 @@ fun SemanticVaultSearchDialog(
     onSelectMatch: (VisualSimilarityMatch) -> Unit,
     onDismiss: () -> Unit
 ) {
+    @OptIn(ExperimentalComposeUiApi::class)
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = Modifier.semantics { testTagsAsResourceId = true },
         title = {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Icon(Icons.Outlined.Search, contentDescription = null)
@@ -802,8 +823,10 @@ fun SharedPresetPacksDialog(
     var importJsonText by remember { mutableStateOf("") }
     var exportedJson by remember { mutableStateOf<String?>(null) }
 
+    @OptIn(ExperimentalComposeUiApi::class)
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = Modifier.semantics { testTagsAsResourceId = true },
         title = { Text("Shared Preset Packs (Image & Video)") },
         text = {
             Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {

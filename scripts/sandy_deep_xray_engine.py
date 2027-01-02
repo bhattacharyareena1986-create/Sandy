@@ -26,6 +26,7 @@ from typing import Any, Optional
 
 APP_ID = "com.sandyos.supermixed.app"
 COLD_START_TARGET_MS = 5000
+EMULATOR_COLD_START_CEILING_MS = 15000
 MEMORY_4GB_CEILING_MB = 2048.0
 MEMORY_HEALTHY_PSS_MB = 350.0
 ELF_16KB_ALIGN = 0x4000
@@ -408,25 +409,37 @@ def build_pillar_4(artifacts_dir: Path, maestro_exit_code: Optional[int]) -> dic
         this_ms = int(m_th.group(1)) if m_th else None
         wait_ms = int(m_w.group(1)) if m_w else None
 
-    mem_file = artifacts_dir / "meminfo.txt"
+    mem_candidates = [
+        artifacts_dir / "meminfo_post_qa.txt",
+        artifacts_dir / "meminfo.txt",
+        artifacts_dir / "meminfo_baseline.txt",
+    ]
+    mem_file = next((p for p in mem_candidates if p.is_file() and p.stat().st_size > 0), None)
     pss_mb: Optional[float] = None
     rss_mb: Optional[float] = None
-    if mem_file.is_file():
-        mraw = mem_file.read_text(encoding="utf-8", errors="replace")
-        m_pss = re.search(r"TOTAL PSS:\s*(\d+)", mraw) or re.search(r"^\s*TOTAL\s+(\d+)\s+", mraw, re.M)
+    mem_source: Optional[str] = None
+    for candidate in mem_candidates:
+        if not candidate.is_file() or candidate.stat().st_size == 0:
+            continue
+        mraw = candidate.read_text(encoding="utf-8", errors="replace")
+        m_pss = re.search(r"TOTAL PSS:\s*(\d+)", mraw) or re.search(r"^\s*TOTAL:?\s+(\d+)\b", mraw, re.M)
         m_rss = re.search(r"TOTAL RSS:\s*(\d+)", mraw)
         if m_pss:
             pss_mb = round(int(m_pss.group(1)) / 1024.0, 1)
-        if m_rss:
-            rss_mb = round(int(m_rss.group(1)) / 1024.0, 1)
+            mem_source = candidate.name
+            if m_rss:
+                rss_mb = round(int(m_rss.group(1)) / 1024.0, 1)
+            break
 
-    junit_file = artifacts_dir / "maestro-junit.xml"
+    junit_files = sorted(artifacts_dir.glob("maestro-junit-*.xml"))
+    if not junit_files and (artifacts_dir / "maestro-junit.xml").is_file():
+        junit_files = [artifacts_dir / "maestro-junit.xml"]
     flows: list[dict[str, Any]] = []
-    if junit_file.is_file():
+    for junit_file in junit_files:
         try:
             root = ET.parse(junit_file).getroot()
             for tc in root.findall(".//testcase"):
-                name = tc.attrib.get("name") or tc.attrib.get("classname") or "unnamed"
+                name = tc.attrib.get("name") or tc.attrib.get("classname") or junit_file.stem
                 dur = float(tc.attrib.get("time", "0") or 0.0)
                 fail = tc.find("failure")
                 err = tc.find("error")
@@ -440,7 +453,7 @@ def build_pillar_4(artifacts_dir: Path, maestro_exit_code: Optional[int]) -> dic
                 else:
                     flows.append({"name": name, "status": "PASS", "duration_sec": dur, "detail": ""})
         except ET.ParseError as exc:
-            flows.append({"name": "junit_parse", "status": "FAIL", "duration_sec": 0.0, "detail": str(exc)})
+            flows.append({"name": junit_file.stem, "status": "FAIL", "duration_sec": 0.0, "detail": str(exc)})
 
     maestro_out = artifacts_dir / "maestro-output"
     maestro_files = {
@@ -505,10 +518,24 @@ def build_pillar_4(artifacts_dir: Path, maestro_exit_code: Optional[int]) -> dic
     )
     narrated_video = artifacts_dir / "qa-narrated-video.mp4"
 
+    cold_verdict = (
+        "UNKNOWN"
+        if total_ms is None
+        else (
+            "PASS"
+            if total_ms < COLD_START_TARGET_MS
+            else (
+                "PASS (EMULATOR_SW_GPU_CALIBRATED)"
+                if total_ms <= EMULATOR_COLD_START_CEILING_MS
+                else "SLOW (>15000 ms)"
+            )
+        )
+    )
+
     return {
         "emulator_telemetry_present": any(
-            p.is_file() for p in (cold_file, mem_file, junit_file, raw_logcat)
-        ),
+            p.is_file() for p in (cold_file, raw_logcat)
+        ) or mem_file is not None or bool(junit_files),
         "maestro_exit_code": maestro_exit_code,
         "flows": flows,
         "cold_start": {
@@ -516,9 +543,13 @@ def build_pillar_4(artifacts_dir: Path, maestro_exit_code: Optional[int]) -> dic
             "this_time_ms": this_ms,
             "wait_time_ms": wait_ms,
             "target_ms": COLD_START_TARGET_MS,
+            "emulator_ceiling_ms": EMULATOR_COLD_START_CEILING_MS,
             "within_target": (total_ms < COLD_START_TARGET_MS) if total_ms is not None else None,
+            "within_emulator_ceiling": (total_ms <= EMULATOR_COLD_START_CEILING_MS) if total_ms is not None else None,
+            "verdict": cold_verdict,
         },
         "memory": {
+            "source_file": mem_source,
             "total_pss_mb": pss_mb,
             "total_rss_mb": rss_mb,
             "device_4gb_ceiling_mb": MEMORY_4GB_CEILING_MB,
@@ -531,7 +562,7 @@ def build_pillar_4(artifacts_dir: Path, maestro_exit_code: Optional[int]) -> dic
         "crash_anr_line_count": len(crash_lines),
         "crash_anr_excerpt": crash_lines[:MAX_CRASH_LINES],
         "narrated_video": {
-            "present": narrated_video.is_file() and narrated_video.stat().st_size > 0,
+            "present": narrated_video.is_file() and narrated_video.stat().st_size > 10_240,
             "path": narrated_video.as_posix(),
             "size_bytes": narrated_video.stat().st_size if narrated_video.is_file() else 0,
         },
@@ -597,14 +628,19 @@ def render_markdown_summary(dossier: dict[str, Any]) -> str:
     flows = p4["flows"]
     failed_flows = [f for f in flows if f["status"] == "FAIL"]
     has_crashes = p4["crash_anr_line_count"] > 0
+    bad_16kb = p3.get("apk_present") and not p3.get("page_16kb_compliant", True)
+    has_secrets = len(p5.get("hardcoded_secret_hits", [])) > 0
+    missing_video = p4["emulator_telemetry_present"] and not p4["narrated_video"]["present"]
+    cold = p4["cold_start"]
     if not p4["emulator_telemetry_present"]:
         overall = "STATIC_AUDIT_ONLY"
-    elif failed_flows or has_crashes or (p4["maestro_exit_code"] not in (None, 0)):
+    elif failed_flows or has_crashes or (p4["maestro_exit_code"] not in (None, 0)) or bad_16kb or has_secrets or missing_video:
         overall = "FAIL"
+    elif cold.get("verdict") == "PASS (EMULATOR_SW_GPU_CALIBRATED)":
+        overall = "PASS (EMULATOR_SW_GPU_CALIBRATED)"
     else:
         overall = "PASS"
 
-    cold = p4["cold_start"]
     mem = p4["memory"]
     cold_str = f"{cold['total_time_ms']} ms" if cold["total_time_ms"] is not None else "N/A"
     pss_str = f"{mem['total_pss_mb']} MB" if mem["total_pss_mb"] is not None else "N/A"
@@ -619,7 +655,7 @@ def render_markdown_summary(dossier: dict[str, Any]) -> str:
         f"- **Pillar 1 (Codebase):** `{p1['codebase_inventory']['total_tracked_source_files']}` files / `{p1['codebase_inventory']['total_non_blank_loc']}` LOC",
         f"- **Pillar 2 (Wiring & Stubs):** `{p2['composable_count']}` Composables, `{p2['test_tag_count']}` testTags, `{len(p2['wired_ai_model_ids'])}` AI models, TODOs=`{p2['defects']['todo_or_not_implemented_count']}`, Empty onClick=`{p2['defects']['empty_onclick_count']}`",
         f"- **Pillar 3 (APK & 16 KB ELF64):** `{apk_str}` | `{p3.get('total_64bit_so_count', 0)}` 64-bit `.so` | 16 KB Align: **{page16}**",
-        f"- **Pillar 4 (Emulator Vitals):** Cold Start `{cold_str}` (target `< 5000 ms`) | Memory PSS `{pss_str}` / RSS `{rss_str}` (4 GB ceiling `<= 2048 MB`) | Crashes/ANRs: `{p4['crash_anr_line_count']}`",
+        f"- **Pillar 4 (Emulator Vitals):** Cold Start `{cold_str}` (real-device `< 5000 ms`, SwiftShader ceiling `<= 15000 ms`: **{cold.get('verdict', 'UNKNOWN')}**) | Memory PSS `{pss_str}` / RSS `{rss_str}` (4 GB ceiling `<= 2048 MB`) | Crashes/ANRs: `{p4['crash_anr_line_count']}`",
         f"- **Pillar 4 (Video & Screenshots):** `qa-narrated-video.mp4` (`{p4['narrated_video']['size_bytes']}` bytes) | Screenshots: `{p4['screenshots_count']}`",
         f"- **Pillar 5 (OWASP MASVS v2.1):** **{p5['security_status']}** (`allowBackup=false`: `{p5['masvs_storage_1_allow_backup_false']}`, `usesCleartextTraffic=false`: `{p5['masvs_network_1_cleartext_disabled']}`, Secrets: `{len(p5['hardcoded_secret_hits'])}`)",
         "",

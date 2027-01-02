@@ -80,9 +80,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -411,9 +414,11 @@ fun GameTestingScreen(
                                     )
                                     Icon(Icons.Outlined.KeyboardArrowDown, contentDescription = "Select thinking depth")
                                 }
+                                @OptIn(ExperimentalComposeUiApi::class)
                                 DropdownMenu(
                                     expanded = thinkingMenuExpanded,
-                                    onDismissRequest = { thinkingMenuExpanded = false }
+                                    onDismissRequest = { thinkingMenuExpanded = false },
+                                    modifier = Modifier.semantics { testTagsAsResourceId = true }
                                 ) {
                                     QaThinkingBudget.entries.forEach { budget ->
                                         DropdownMenuItem(
@@ -1053,8 +1058,10 @@ fun GameTestingScreen(
     }
 
     if (showModeDialog) {
+        @OptIn(ExperimentalComposeUiApi::class)
         AlertDialog(
             onDismissRequest = { showModeDialog = false },
+            modifier = Modifier.semantics { testTagsAsResourceId = true },
             title = { Text("Choose QA Execution Mode", fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -1129,8 +1136,10 @@ fun GameTestingScreen(
         var draftBranch by remember(uiState.gitHubBaseBranch) { mutableStateOf(uiState.gitHubBaseBranch) }
         var draftPat by remember { mutableStateOf("") }
 
+        @OptIn(ExperimentalComposeUiApi::class)
         AlertDialog(
             onDismissRequest = { showGitHubSettingsDialog = false },
+            modifier = Modifier.semantics { testTagsAsResourceId = true },
             title = { Text("GitHub Auto-Fix Configuration", fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {

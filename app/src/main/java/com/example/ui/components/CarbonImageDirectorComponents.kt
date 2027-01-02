@@ -60,6 +60,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
@@ -67,6 +68,8 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.text.AnnotatedString
 import com.example.R
 import androidx.compose.ui.text.TextStyle
@@ -135,7 +138,12 @@ fun CarbonImageVisualThinkingBar(
                     )
                 }
             }
-            DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            @OptIn(ExperimentalComposeUiApi::class)
+            DropdownMenu(
+                expanded = expanded,
+                onDismissRequest = { expanded = false },
+                modifier = Modifier.semantics { testTagsAsResourceId = true }
+            ) {
                 VisualThinkingMode.entries.forEach { mode ->
                     DropdownMenuItem(
                         text = {
@@ -507,8 +515,10 @@ fun CarbonImageCostApprovalDialog(
     onConfirm: (maxCapUsd: Double) -> Unit,
     onCancel: () -> Unit
 ) {
+    @OptIn(ExperimentalComposeUiApi::class)
     AlertDialog(
         onDismissRequest = onCancel,
+        modifier = Modifier.semantics { testTagsAsResourceId = true },
         icon = { Icon(Icons.Outlined.Shield, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
         title = { Text("Zero-Spend Billing Guard") },
         text = {
@@ -651,7 +661,11 @@ fun CarbonImageProjectsSheet(
     onDeleteProject: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
-    ModalBottomSheet(onDismissRequest = onDismiss) {
+    @OptIn(ExperimentalComposeUiApi::class)
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        modifier = Modifier.semantics { testTagsAsResourceId = true }
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()

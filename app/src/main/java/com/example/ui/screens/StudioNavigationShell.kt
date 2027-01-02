@@ -750,14 +750,16 @@ private fun SingleSuperModelDropdown(
             }
         }
 
+        @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
         DropdownMenu(
             expanded = expanded,
             onDismissRequest = { expanded = false },
-            containerColor = MaterialTheme.colorScheme.background
+            containerColor = MaterialTheme.colorScheme.background,
+            modifier = Modifier.semantics { testTagsAsResourceId = true }
         ) {
             DropdownMenuItem(
                 enabled = false,
-                onClick = {},
+                onClick = { /* intentional-noop: disabled section header */ },
                 text = {
                     Text(
                         text = "CARBON FUSION TRI-CORE ENGINES",
@@ -818,7 +820,7 @@ private fun SingleSuperModelDropdown(
             HorizontalDivider(color = MaterialTheme.colorScheme.outline)
             DropdownMenuItem(
                 enabled = false,
-                onClick = {},
+                onClick = { /* intentional-noop: disabled section header */ },
                 text = {
                     Text(
                         text = badgeSubtitle,
