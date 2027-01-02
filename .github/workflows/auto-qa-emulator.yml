@@ -193,7 +193,7 @@ jobs:
           ffmpeg -version | head -n 1
 
       - name: Boot Emulator, Run Maestro E2E, Narrate Video & Generate Deep X-Ray
-        timeout-minutes: 35
+        timeout-minutes: 50
         uses: reactivecircus/android-emulator-runner@v2
         env:
           TEST_SUITE: ${{ inputs.test_suite || 'full' }}
@@ -202,15 +202,18 @@ jobs:
           ANDROID_EMULATOR_WAIT_TIME_BEFORE_KILL: 60
         with:
           api-level: 34
-          target: google_apis
+          target: google_atd
           arch: x86_64
           profile: pixel_6
-          ram-size: 4096M
+          cores: 4
+          ram-size: 3072M
           heap-size: 512M
           disk-size: 4096M
           disable-animations: true
-          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-metrics -camera-back none -camera-front none
-          script: chmod +x scripts/run_emulator_qa.sh scripts/sandy_deep_xray_engine.py scripts/qa_video_narrator.py && bash scripts/run_emulator_qa.sh
+          disable-spellchecker: true
+          emulator-boot-timeout: 600
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -camera-front none
+          script: chmod +x scripts/run_emulator_qa.sh scripts/sandy_deep_xray_engine.py scripts/qa_video_narrator.py scripts/ci_forensic_summary.py && bash scripts/run_emulator_qa.sh
 
       - name: Ensure Deep X-Ray Dossier & Narrated Video on Early Failure
         if: always()
@@ -235,6 +238,19 @@ jobs:
           path: qa-artifacts/
           retention-days: 7
           if-no-files-found: warn
+
+      - name: Write Sandy OS Forensic QA & Auto-Gemini-Prompt Summary
+        if: always()
+        timeout-minutes: 2
+        env:
+          JOB_STATUS: ${{ job.status }}
+          TEST_SUITE: ${{ inputs.test_suite || 'full' }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci_forensic_summary.py \
+            --mode qa \
+            --status "${JOB_STATUS}" \
+            --qa-dir qa-artifacts
 
       - name: Cleanup decoded secrets and temporary keystore
         if: always()

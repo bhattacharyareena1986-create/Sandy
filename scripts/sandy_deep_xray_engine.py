@@ -400,14 +400,26 @@ def build_pillar_4(artifacts_dir: Path, maestro_exit_code: Optional[int]) -> dic
     total_ms: Optional[int] = None
     this_ms: Optional[int] = None
     wait_ms: Optional[int] = None
+    cold_source: Optional[str] = None
+    cold_status_raw: Optional[str] = None
     if cold_file.is_file():
         craw = cold_file.read_text(encoding="utf-8", errors="replace")
         m_t = re.search(r"TotalTime:\s*(\d+)", craw)
         m_th = re.search(r"ThisTime:\s*(\d+)", craw)
         m_w = re.search(r"WaitTime:\s*(\d+)", craw)
-        total_ms = int(m_t.group(1)) if m_t else (int(m_th.group(1)) if m_th else None)
+        m_st = re.search(r"Status:\s*([A-Za-z0-9_-]+)", craw)
+        cold_status_raw = m_st.group(1) if m_st else None
         this_ms = int(m_th.group(1)) if m_th else None
         wait_ms = int(m_w.group(1)) if m_w else None
+        if m_t:
+            total_ms = int(m_t.group(1))
+            cold_source = "TotalTime"
+        elif m_th:
+            total_ms = int(m_th.group(1))
+            cold_source = "ThisTime (TotalTime absent)"
+        elif m_w:
+            total_ms = int(m_w.group(1))
+            cold_source = f"WaitTime fallback (TotalTime absent{', Status: ' + cold_status_raw if cold_status_raw else ''})"
 
     mem_candidates = [
         artifacts_dir / "meminfo_post_qa.txt",
@@ -542,6 +554,8 @@ def build_pillar_4(artifacts_dir: Path, maestro_exit_code: Optional[int]) -> dic
             "total_time_ms": total_ms,
             "this_time_ms": this_ms,
             "wait_time_ms": wait_ms,
+            "source": cold_source,
+            "status_raw": cold_status_raw,
             "target_ms": COLD_START_TARGET_MS,
             "emulator_ceiling_ms": EMULATOR_COLD_START_CEILING_MS,
             "within_target": (total_ms < COLD_START_TARGET_MS) if total_ms is not None else None,
@@ -642,7 +656,16 @@ def render_markdown_summary(dossier: dict[str, Any]) -> str:
         overall = "PASS"
 
     mem = p4["memory"]
-    cold_str = f"{cold['total_time_ms']} ms" if cold["total_time_ms"] is not None else "N/A"
+    cold_src = cold.get("source")
+    cold_str = (
+        (
+            f"{cold['total_time_ms']} ms [{cold_src}]"
+            if cold_src and cold_src != "TotalTime"
+            else f"{cold['total_time_ms']} ms"
+        )
+        if cold["total_time_ms"] is not None
+        else "N/A"
+    )
     pss_str = f"{mem['total_pss_mb']} MB" if mem["total_pss_mb"] is not None else "N/A"
     rss_str = f"{mem['total_rss_mb']} MB" if mem["total_rss_mb"] is not None else "N/A"
     apk_str = f"{p3.get('apk_size_mb', 'N/A')} MB ({p3.get('dex_count', 0)} DEX)" if p3.get("apk_present") else "Not Built"

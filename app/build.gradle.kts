@@ -1,4 +1,6 @@
 import java.util.Properties
+import org.gradle.api.tasks.testing.logging.TestExceptionFormat
+import org.gradle.api.tasks.testing.logging.TestLogEvent
 
 
 plugins {
@@ -124,6 +126,17 @@ android {
     jniLibs {
       useLegacyPackaging = false
     }
+  }
+}
+
+tasks.withType(Test::class.java).configureEach {
+  testLogging {
+    events(TestLogEvent.FAILED, TestLogEvent.SKIPPED)
+    exceptionFormat = TestExceptionFormat.FULL
+    showExceptions = true
+    showCauses = true
+    showStackTraces = true
+    showStandardStreams = false
   }
 }
 

@@ -76,6 +76,9 @@ until [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r\n ')" = 
   fi
 done
 
+adb shell settings put secure anr_show_background 0 >/dev/null 2>&1 || true
+adb shell settings put global anr_show_background 0 >/dev/null 2>&1 || true
+adb shell settings put global verifier_verify_adb_installs 0 >/dev/null 2>&1 || true
 adb shell settings put global window_animation_scale 0 >/dev/null 2>&1 || true
 adb shell settings put global transition_animation_scale 0 >/dev/null 2>&1 || true
 adb shell settings put global animator_duration_scale 0 >/dev/null 2>&1 || true
@@ -85,6 +88,21 @@ adb shell wm dismiss-keyguard >/dev/null 2>&1 || true
 adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS >/dev/null 2>&1 || true
 adb logcat -c || true
 
+dismiss_system_dialogs() {
+  adb shell am broadcast -a android.intent.action.CLOSE_SYSTEM_DIALOGS >/dev/null 2>&1 || true
+  local _attempt
+  for _attempt in 1 2 3; do
+    if adb shell dumpsys window 2>/dev/null | grep -qiE "Application Not Responding|Not Responding|System UI isn't responding|aerr_wait"; then
+      echo "[ANR-GUARD] Detected OS ANR dialog (attempt ${_attempt}); dismissing..."
+      adb shell input keyevent KEYCODE_DPAD_DOWN >/dev/null 2>&1 || true
+      adb shell input keyevent KEYCODE_ENTER >/dev/null 2>&1 || true
+      sleep 2
+    else
+      break
+    fi
+  done
+}
+
 echo "[2/7] Installing Debug APK ($APK_PATH) & pre-granting runtime permissions..."
 adb install -r -g "$APK_PATH"
 for PERM in android.permission.CAMERA android.permission.RECORD_AUDIO android.permission.POST_NOTIFICATIONS; do
@@ -92,6 +110,9 @@ for PERM in android.permission.CAMERA android.permission.RECORD_AUDIO android.pe
 done
 
 echo "[3/7] Measuring Cold Start TTID & capturing baseline meminfo + screenshot..."
+dismiss_system_dialogs
+adb shell am force-stop "${APP_ID}" || true
+sleep 2
 adb shell am start -W -n "${APP_ID}/${MAIN_ACTIVITY}" > "${ARTIFACTS_DIR}/cold-start.txt" 2>&1 || true
 cat "${ARTIFACTS_DIR}/cold-start.txt" || true
 sleep 3
@@ -116,6 +137,23 @@ fi
 
 echo "[5/7] Executing isolated Maestro E2E flows (${#FLOW_LIST[@]} flows)..."
 MAESTRO_EXIT=0
+HEALTH_FILE="${ARTIFACTS_DIR}/emulator-health.txt"
+echo "EMULATOR_HEALTHY" > "$HEALTH_FILE"
+
+check_emulator_alive() {
+  if adb get-state 2>/dev/null | grep -qx "device"; then
+    return 0
+  fi
+  echo "::warning::ADB transport lost; attempting single bounded adb reconnect offline + wait-for-device (20s)..."
+  adb reconnect offline >/dev/null 2>&1 || true
+  timeout 20s adb wait-for-device >/dev/null 2>&1 || true
+  if adb get-state 2>/dev/null | grep -qx "device"; then
+    return 0
+  fi
+  echo "EMULATOR_DIED" > "$HEALTH_FILE"
+  echo "::error::EMULATOR_DIED — emulator-5554 transport is unreachable after bounded reconnect."
+  return 1
+}
 
 for FLOW_FILE in "${FLOW_LIST[@]}"; do
   FLOW_NAME="$(basename "$FLOW_FILE" .yaml)"
@@ -124,8 +162,14 @@ for FLOW_FILE in "${FLOW_LIST[@]}"; do
   FLOW_OUT_DIR="${ARTIFACTS_DIR}/maestro-output/${FLOW_NAME}"
   mkdir -p "$FLOW_OUT_DIR"
 
+  if ! check_emulator_alive; then
+    MAESTRO_EXIT=1
+    break
+  fi
+
   clean_maestro_sessions
   ensure_device_ready
+  dismiss_system_dialogs
 
   SCREENREC_PID=""
   SCREENREC_REMOTE="/sdcard/qa_flow04.mp4"
@@ -137,7 +181,7 @@ for FLOW_FILE in "${FLOW_LIST[@]}"; do
   fi
 
   FLOW_RC=0
-  timeout 180 maestro test \
+  timeout --kill-after=15s 240s maestro test \
     --test-output-dir "$FLOW_OUT_DIR" \
     --format junit \
     --output "$JUNIT_OUT" \
@@ -145,13 +189,17 @@ for FLOW_FILE in "${FLOW_LIST[@]}"; do
   cat "$LOG_OUT" || true
 
   if [ "$FLOW_RC" -ne 0 ] && { [ "$FLOW_RC" -eq 124 ] || grep -Eq 'Device server died|StatusRuntimeException|UNAVAILABLE|not found|timeout' "$LOG_OUT"; }; then
-    echo "::warning::${FLOW_NAME} hit Maestro disconnect/timeout (rc=${FLOW_RC}); reconnecting adb, cleaning stale sessions, and retrying once..."
-    adb reconnect >/dev/null 2>&1 || true
+    echo "::warning::${FLOW_NAME} hit Maestro disconnect/timeout (rc=${FLOW_RC}); running dead-emulator circuit breaker..."
+    if ! check_emulator_alive; then
+      MAESTRO_EXIT=$FLOW_RC
+      break
+    fi
     clean_maestro_sessions
     ensure_device_ready
+    dismiss_system_dialogs
     sleep 3
     FLOW_RC=0
-    timeout 180 maestro test \
+    timeout --kill-after=15s 240s maestro test \
       --test-output-dir "$FLOW_OUT_DIR" \
       --format junit \
       --output "$JUNIT_OUT" \

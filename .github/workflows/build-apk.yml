@@ -315,7 +315,7 @@ jobs:
           ATTEMPT=1
           while true; do
             echo "Running ${GRADLE_CMD} :app:testDebugUnitTest :app:assembleDebug (attempt ${ATTEMPT}/${MAX_ATTEMPTS})..."
-            if "$GRADLE_CMD" :app:testDebugUnitTest :app:assembleDebug --stacktrace --no-daemon; then
+            if "$GRADLE_CMD" :app:testDebugUnitTest :app:assembleDebug --stacktrace --no-daemon 2>&1 | tee /tmp/gradle-build.log; then
               break
             fi
             if [ "$ATTEMPT" -ge "$MAX_ATTEMPTS" ]; then
@@ -568,34 +568,19 @@ jobs:
           print("Summary Markdown GFM hyperlink self-check: PASS")
           PY
 
-      - name: Write cancellation or failure diagnostic summary
-        if: ${{ cancelled() || failure() }}
+      - name: Write forensic build & JVM test summary
+        if: ${{ always() && (cancelled() || failure() || success()) }}
         timeout-minutes: 2
         env:
           JOB_STATUS: ${{ job.status }}
-          RUN_NUMBER: ${{ github.run_number }}
-          RUN_ATTEMPT: ${{ github.run_attempt }}
-          REF_NAME: ${{ github.ref }}
-          COMMIT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          {
-            echo "## ⚠️ Sandy OS Build Did Not Complete (\`${JOB_STATUS}\`)"
-            echo ""
-            echo "| Field | Value |"
-            echo "| :--- | :--- |"
-            echo "| **Run** | \`#${RUN_NUMBER}\` (attempt \`${RUN_ATTEMPT}\`) |"
-            echo "| **Ref / SHA** | \`${REF_NAME}\` (\`${COMMIT_SHA:0:7}\`) |"
-            echo "| **Job Status** | \`${JOB_STATUS}\` |"
-            echo ""
-            if [ "${JOB_STATUS}" = "cancelled" ]; then
-              echo "- **Cause:** Cancelled manually or superseded by a newer commit on the same branch (\`concurrency.cancel-in-progress: true\`)."
-              echo "- **Recovery:** Use the latest active run on \`${REF_NAME}\`, or trigger **Run workflow** manually."
-            else
-              echo "- **Cause:** A workflow step failed or hit its timeout guard."
-              echo "- **Recovery:** Open the first red step above, fix the root cause (or re-run if it was a transient network stall)."
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
+          python3 scripts/ci_forensic_summary.py \
+            --mode build \
+            --status "${JOB_STATUS}" \
+            --gradle-log /tmp/gradle-build.log \
+            --junit-dir app/build/test-results/testDebugUnitTest \
+            --apk-path app/build/outputs/apk/debug/app-debug.apk
 
       - name: Cleanup temporary assets and decoded secrets
         if: always()

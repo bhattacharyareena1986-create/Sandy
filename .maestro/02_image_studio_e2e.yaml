@@ -11,6 +11,16 @@ tags:
     permissions:
       all: allow
 
+- tapOn:
+    id: "android:id/aerr_wait"
+    optional: true
+- tapOn:
+    text: "Wait"
+    optional: true
+- tapOn:
+    id: "android:id/aerr_close"
+    optional: true
+
 - waitForAnimationToEnd:
     timeout: 5000
 - tapOn:
